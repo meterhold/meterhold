@@ -5,7 +5,7 @@ import type { HttpEvent, HttpResponse } from "./types.js";
 
 export const PACKAGE_NAME = "@spendgate/lambda-api";
 export { createHandler, sharedKeysMatch, SERVICE_VERSION } from "./handler.js";
-export { route, MAX_BODY_BYTES } from "./router.js";
+export { route, MAX_BODY_BYTES, MAX_ENCODED_BODY_CHARS } from "./router.js";
 
 let cached: Promise<ReturnType<typeof createHandler>> | undefined;
 
@@ -33,6 +33,10 @@ async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
     rateCard: rateCardFromJson(process.env.RATE_CARD_JSON),
     tenantCaps: tenantCapsFromJson(process.env.TENANT_CAPS_JSON),
     breachAlertCooldownSeconds: Number(process.env.BREACH_ALERT_COOLDOWN_SECONDS ?? "300"),
+    softWarnPct: Number(process.env.SOFT_WARN_PCT ?? "80"),
+    ...(process.env.DEFAULT_RUN_HARD_CAP_MICRO_USD
+      ? { defaultRunHardCapMicroUsd: Number(process.env.DEFAULT_RUN_HARD_CAP_MICRO_USD) }
+      : {}),
   });
   const deps: HandlerDeps = {
     repo,

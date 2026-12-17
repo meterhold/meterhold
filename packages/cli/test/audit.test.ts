@@ -6,7 +6,7 @@ import { CloudWatchLogsClient } from "@aws-sdk/client-cloudwatch-logs";
 import { EC2Client } from "@aws-sdk/client-ec2";
 import { WAFV2Client } from "@aws-sdk/client-wafv2";
 import { beforeEach, describe, expect, it } from "vitest";
-import { audit } from "../src/commands/audit.js";
+import { audit, wafClientRegion } from "../src/commands/audit.js";
 import { USAGE, main } from "../src/index.js";
 
 const waf = mockClient(WAFV2Client);
@@ -23,7 +23,12 @@ describe("spendgate audit", () => {
     });
     ec2.on(DescribeNatGatewaysCommand).resolves({ NatGateways: [{ NatGatewayId: "nat-123" }] });
     ec2.on(DescribeVpcEndpointsCommand).resolves({ VpcEndpoints: [] });
-    logs.on(DescribeLogGroupsCommand).resolves({ logGroups: [{ logGroupName: "/aws/lambda/app" }] });
+    logs.on(DescribeLogGroupsCommand).callsFake((input) => {
+      if (input.nextToken === "page-2") {
+        return { logGroups: [{ logGroupName: "/aws/lambda/next", retentionInDays: undefined }] };
+      }
+      return { logGroups: [{ logGroupName: "/aws/lambda/app" }], nextToken: "page-2" };
+    });
   });
 
   it("flags WAF, NAT without gateway endpoints, and never-expire logs", async () => {
@@ -36,6 +41,14 @@ describe("spendgate audit", () => {
     expect(types).toContain("LOG_GROUP_NO_RETENTION");
     const parsed = JSON.parse(result.text) as { type: string }[];
     expect(parsed.some((finding) => finding.type === "REDUNDANT_WAF")).toBe(true);
+    const logNames = result.findings
+      .filter((finding) => finding.type === "LOG_GROUP_NO_RETENTION")
+      .map((finding) => finding.name);
+    expect(logNames).toEqual(["/aws/lambda/app", "/aws/lambda/next"]);
+    expect(wafClientRegion("CLOUDFRONT", "eu-west-1")).toBe("us-east-1");
+    expect(wafClientRegion("REGIONAL", "eu-west-1")).toBe("eu-west-1");
+    const scopes = waf.commandCalls(ListWebACLsCommand).map((call) => call.args[0]?.input.Scope);
+    expect(scopes).toEqual(["REGIONAL", "CLOUDFRONT"]);
   });
 
   it("rejects mcp and owasp flags", async () => {

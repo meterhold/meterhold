@@ -6,7 +6,7 @@ import { audit } from "./commands/audit.js";
 import { runDemo } from "./commands/demo.js";
 import { startDevServer } from "./commands/dev.js";
 import { init } from "./commands/init.js";
-import { status } from "./commands/status.js";
+import { resolveApiKey, status } from "./commands/status.js";
 
 export const PACKAGE_NAME = "spendgate";
 
@@ -16,7 +16,7 @@ Commands:
   init [--dir .]
   dev [--port 8787]
   demo
-  status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>]
+  status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>]
   audit [--region us-east-1] [--json]
 
 AWS FinOps audit only.
@@ -47,6 +47,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         period: { type: "string" },
         endpoint: { type: "string" },
         table: { type: "string" },
+        "api-key": { type: "string" },
         help: { type: "boolean", default: false },
       },
     });
@@ -83,6 +84,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         endpoint: parsed.values.endpoint,
         table: parsed.values.table,
         region: parsed.values.region,
+        apiKey: resolveApiKey(parsed.values["api-key"]),
       });
       io.stdout(`${result.text}\n`);
       return result.exitCode;

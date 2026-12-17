@@ -1,6 +1,8 @@
 import { IDENTIFIER_PATTERN, PERIOD_PATTERN } from "@spendgate/core";
 
 export const MAX_BODY_BYTES = 16_384;
+/** Reject oversized base64 before Buffer.from. 16_384 bytes encodes to 21_848 characters. */
+export const MAX_ENCODED_BODY_CHARS = 21_848;
 
 export interface HttpEvent {
   rawPath?: string;
@@ -26,10 +28,15 @@ export function route(event: HttpEvent): Routed {
 
   if (method === "GET") {
     const match = /^\/v1\/tenants\/([^/]+)\/status$/.exec(path);
-    const tenantId = match?.[1];
-    if (tenantId) {
+    const encodedTenant = match?.[1];
+    if (encodedTenant) {
+      const tenantId = decodeTenant(encodedTenant);
       const period = event.queryStringParameters?.period;
-      if (!IDENTIFIER_PATTERN.test(tenantId) || (period !== undefined && !PERIOD_PATTERN.test(period))) {
+      if (
+        tenantId === undefined ||
+        !IDENTIFIER_PATTERN.test(tenantId) ||
+        (period !== undefined && !PERIOD_PATTERN.test(period))
+      ) {
         return { kind: "error", status: 400, body: { error: "VALIDATION_ERROR" } };
       }
       return { kind: "status", tenantId, period };
@@ -58,9 +65,18 @@ function decodeBody(event: HttpEvent): { ok: true; text: string } | { ok: false 
     return { ok: false };
   }
   const raw = event.body ?? "";
+  if (event.isBase64Encoded && raw.length > MAX_ENCODED_BODY_CHARS) return { ok: false };
   const text = event.isBase64Encoded ? Buffer.from(raw, "base64").toString("utf8") : raw;
   if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) return { ok: false };
   return { ok: true, text };
+}
+
+function decodeTenant(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
 }
 
 function lowerHeaders(headers: HttpEvent["headers"]): Record<string, string> {

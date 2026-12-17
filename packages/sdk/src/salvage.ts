@@ -1,6 +1,9 @@
 import type { SpendGateDeniedError } from "./errors.js";
 import type { ReserveBody } from "./client.js";
 
+const SALVAGE_SUFFIX = ":salvage";
+const IDEMPOTENCY_LIMIT = 128;
+
 export function salvageReserveBody(
   request: ReserveBody,
   error: SpendGateDeniedError,
@@ -11,7 +14,9 @@ export function salvageReserveBody(
   const model =
     typeof suggested === "string" && suggested.length > 0 ? suggested : (fallbackModel ?? request.model);
   const idempotencyKey =
-    request.idempotencyKey === undefined ? undefined : truncateId(`${request.idempotencyKey}:salvage`);
+    request.idempotencyKey === undefined
+      ? undefined
+      : `${truncate(request.idempotencyKey, IDEMPOTENCY_LIMIT - SALVAGE_SUFFIX.length)}${SALVAGE_SUFFIX}`;
   return {
     tenantId: request.tenantId,
     model,
@@ -19,13 +24,12 @@ export function salvageReserveBody(
     estimatedInputTokens: request.estimatedInputTokens,
     cacheReadTokens: request.cacheReadTokens,
     cacheWriteTokens: request.cacheWriteTokens,
-    reasoningTokens: request.reasoningTokens,
-    estMicroUsd: request.estMicroUsd,
+    reasoningTokens: Math.min(request.reasoningTokens ?? 0, 512),
+    ...(model === request.model && request.estMicroUsd !== undefined ? { estMicroUsd: request.estMicroUsd } : {}),
     ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
   };
 }
 
-function truncateId(value: string): string {
-  if (value.length <= 128) return value;
-  return value.slice(0, 128);
+function truncate(value: string, max: number): string {
+  return value.length <= max ? value : value.slice(0, max);
 }

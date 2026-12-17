@@ -162,6 +162,36 @@ describe("DynamoBudgetRepository reserve", () => {
     expect(denied.events.map((event) => event.detailType)).toEqual(["BudgetBreached"]);
   });
 
+  it("seeds a zero-spend cap and alerts when the first call of the month cannot fit", async () => {
+    mock.on(TransactWriteCommand).rejects(canceled([{ Code: "ConditionalCheckFailed" }, { Code: "None" }]));
+    mock.on(QueryCommand).resolves({ Items: [] });
+    mock.on(GetCommand).resolves({});
+    const updates: string[] = [];
+    mock.on(UpdateCommand).callsFake((input) => {
+      updates.push(String(input.ConditionExpression));
+      return {
+        Attributes: {
+          hardCapMicroUsd: 50,
+          spentMicroUsd: 0,
+          reservedMicroUsd: 0,
+          softWarnPct: 80,
+        },
+      };
+    });
+    const denied = await repo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 1_000_000,
+    });
+    expect(denied.ok).toBe(false);
+    if (denied.ok) return;
+    expect(denied.error).toBe("BUDGET_EXCEEDED");
+    expect(denied.events.map((event) => event.detailType)).toEqual(["BudgetBreached"]);
+    expect(updates[0]).toBe("attribute_not_exists(PK)");
+    expect(updates.some((expression) => expression.includes("lastBreachAlertEpoch"))).toBe(true);
+  });
+
   it("rejects an unknown model before writing", async () => {
     const result = await repo.reserve({ tenantId: "acme", model: "missing-model", maxOutputTokens: 10 });
     expect(result.ok).toBe(false);

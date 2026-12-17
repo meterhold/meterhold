@@ -52,6 +52,19 @@ variable "control_plane_event_bus_arn" {
   nullable    = true
 }
 
+variable "soft_warn_pct" {
+  description = "Utilization percentage that emits BudgetThresholdReached."
+  type        = number
+  default     = 80
+}
+
+variable "default_run_hard_cap_usd" {
+  description = "Optional per-run cap applied when a reserve sends runId without runHardCapMicroUsd. Null leaves runs uncapped unless the caller sets one."
+  type        = number
+  default     = null
+  nullable    = true
+}
+
 variable "alert_webhook_sns_arn" {
   description = "Optional SNS topic for the monthly BudgetBreached rule."
   type        = string

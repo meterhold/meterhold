@@ -1,9 +1,14 @@
+import { readFile } from "node:fs/promises";
 import http from "node:http";
+import path from "node:path";
 import {
   DEFAULT_RATE_CARD,
+  IDENTIFIER_PATTERN,
   InMemoryBudgetRepository,
+  PERIOD_PATTERN,
   periodOf,
   type RateCard,
+  type TenantCapSeed,
 } from "@spendgate/core";
 
 export interface DevServer {
@@ -15,10 +20,13 @@ export async function startDevServer(options: {
   port?: number;
   hardCapMicroUsd?: number;
   rateCard?: RateCard;
+  dir?: string;
 } = {}): Promise<DevServer> {
+  const config = await loadDevConfig(options.dir ?? process.cwd());
   const repo = new InMemoryBudgetRepository({
-    defaultHardCapMicroUsd: options.hardCapMicroUsd ?? 500_000_000,
-    rateCard: options.rateCard ?? DEFAULT_RATE_CARD,
+    defaultHardCapMicroUsd: options.hardCapMicroUsd ?? config.defaultHardCapMicroUsd ?? 500_000_000,
+    rateCard: options.rateCard ?? config.rateCard ?? DEFAULT_RATE_CARD,
+    ...(config.tenantCaps ? { tenantCaps: config.tenantCaps } : {}),
     ids: {
       newReservationId: () => `res_dev_${crypto.randomUUID().replaceAll("-", "")}`,
     },
@@ -56,9 +64,17 @@ async function routeDev(
     return { status: 200, body: { ok: true, service: "spendgate", version: "0.2.0" } };
   }
   const statusMatch = /^\/v1\/tenants\/([^/]+)\/status$/.exec(url.pathname);
-  const tenantId = statusMatch?.[1];
-  if (method === "GET" && tenantId) {
+  const encodedTenant = statusMatch?.[1];
+  if (method === "GET" && encodedTenant) {
+    const tenantId = decodeTenant(encodedTenant);
     const period = url.searchParams.get("period") ?? periodOf(new Date());
+    if (
+      tenantId === undefined ||
+      !IDENTIFIER_PATTERN.test(tenantId) ||
+      !PERIOD_PATTERN.test(period)
+    ) {
+      return { status: 400, body: { error: "VALIDATION_ERROR" } };
+    }
     const status = await repo.getStatus(tenantId, period);
     return { status: status.httpStatus, body: status.body };
   }
@@ -113,6 +129,39 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { "content-type": "application/json" });
   res.end(payload);
+}
+
+async function loadDevConfig(dir: string): Promise<{
+  defaultHardCapMicroUsd?: number;
+  rateCard?: RateCard;
+  tenantCaps?: Record<string, TenantCapSeed>;
+}> {
+  try {
+    const raw = await readFile(path.join(dir, "spendgate.config.json"), "utf8");
+    const parsed = JSON.parse(raw) as {
+      defaultHardCapMicroUsd?: unknown;
+      rateCard?: RateCard;
+      tenants?: Record<string, TenantCapSeed>;
+    };
+    return {
+      ...(typeof parsed.defaultHardCapMicroUsd === "number"
+        ? { defaultHardCapMicroUsd: parsed.defaultHardCapMicroUsd }
+        : {}),
+      ...(parsed.rateCard ? { rateCard: parsed.rateCard } : {}),
+      ...(parsed.tenants ? { tenantCaps: parsed.tenants } : {}),
+    };
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return {};
+    throw error;
+  }
+}
+
+function decodeTenant(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {

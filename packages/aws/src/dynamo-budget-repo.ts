@@ -220,7 +220,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       window = appendFingerprint(recent, prepared.stepFingerprint);
     }
 
-    const warnAt = await this.warnAtFor(prepared.tenantId, ctx);
+    const warnAt = this.warnThreshold(ctx);
     const primaryWrite = this.reserveTransact({
       ctx,
       prepared,
@@ -348,6 +348,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     cap: Item | undefined,
     primary: number,
   ): Promise<ReserveResult> {
+    if (!cap && ctx.seedCap > 0) await this.seedDeniedCap(prepared.tenantId, ctx);
     const events = await this.maybeBreach(prepared.tenantId, ctx, primary);
     return {
       ok: false,
@@ -366,13 +367,41 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     };
   }
 
-  private async warnAtFor(tenantId: string, ctx: Engine): Promise<number | undefined> {
-    if (ctx.seedCap > 0) return softWarnHeadroom(ctx.seedCap, ctx.softWarnPct);
-    const cap = await this.getItem(tenantPk(tenantId), capSk(ctx.period));
-    const hard = num(cap ?? {}, "hardCapMicroUsd");
-    if (hard === undefined || hard <= 0) return undefined;
-    const pct = num(cap ?? {}, "softWarnPct") ?? ctx.softWarnPct;
-    return softWarnHeadroom(hard, pct);
+  private warnThreshold(ctx: Engine): number | undefined {
+    if (ctx.seedCap <= 0) return undefined;
+    return softWarnHeadroom(ctx.seedCap, ctx.softWarnPct);
+  }
+
+  private async seedDeniedCap(tenantId: string, ctx: Engine): Promise<void> {
+    const values: Record<string, unknown> = {
+      ":tenant": tenantId,
+      ":period": ctx.period,
+      ":seed": ctx.seedCap,
+      ":zero": 0,
+      ":active": "ACTIVE",
+      ":pct": ctx.softWarnPct,
+      ":now": ctx.now.toISOString(),
+    };
+    let update =
+      "SET tenantId = :tenant, period = :period, hardCapMicroUsd = :seed, spentMicroUsd = :zero, reservedMicroUsd = :zero, headroomMicroUsd = :seed, #status = :active, softWarnPct = :pct, updatedAt = :now";
+    if (ctx.seedFallback) {
+      values[":fallback"] = ctx.seedFallback;
+      update += ", fallbackModel = :fallback";
+    }
+    try {
+      await this.options.doc.send(
+        new UpdateCommand({
+          TableName: this.options.tableName,
+          Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
+          ConditionExpression: "attribute_not_exists(PK)",
+          UpdateExpression: update,
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: values,
+        }),
+      );
+    } catch (error) {
+      if (!isConditionalFailure(error)) throw error;
+    }
   }
 
   private reserved(
@@ -684,6 +713,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       this.settleTransact(item, request, actual, settledAt, ctx.nowEpoch, includeRun),
     );
     if (!outcome.ok) {
+      if (!replay && outcome.reasons?.[0]?.Code === "ConditionalCheckFailed") {
+        return this.settlePrepared(request, true);
+      }
       if (includeRun && onlyIndexFailed(outcome.reasons, 3)) {
         const retry = await this.write(
           this.settleTransact(item, request, actual, settledAt, ctx.nowEpoch, false),
@@ -696,8 +728,6 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
             body: { error: "INTERNAL", reservationId: request.reservationId },
           };
         }
-      } else if (!replay && onlyIndexFailed(outcome.reasons, 0)) {
-        return this.settlePrepared(request, true);
       } else {
         return {
           ok: false,
@@ -959,9 +989,7 @@ function named(error: unknown, name: string): boolean {
   return typeof error === "object" && error !== null && "name" in error && error.name === name;
 }
 
-function statusClause(allowThrottled: boolean, seeded: boolean): string {
-  if (seeded && allowThrottled) return "(attribute_not_exists(#status) OR #status = :active OR #status = :throttled)";
-  if (seeded) return "(attribute_not_exists(#status) OR #status = :active)";
+function statusClause(allowThrottled: boolean): string {
   if (allowThrottled) return "(#status = :active OR #status = :throttled)";
   return "#status = :active";
 }
@@ -993,11 +1021,8 @@ function capReserveClause(input: ReserveWrite): {
 function seededCapCondition(input: ReserveWrite, values: Record<string, unknown>): string {
   values[":seedCap"] = input.ctx.seedCap;
   values[":warnAt"] = input.warnAt ?? softWarnHeadroom(input.ctx.seedCap, input.ctx.softWarnPct);
-  const headroomOk =
-    input.est <= input.ctx.seedCap
-      ? "(attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
-      : "headroomMicroUsd >= :est";
-  return `${statusClause(input.allowThrottled, true)} AND ${headroomOk}`;
+  const live = `${statusClause(input.allowThrottled)} AND headroomMicroUsd >= :est`;
+  return `(attribute_not_exists(PK) AND :est <= :seedCap) OR (${live})`;
 }
 
 function seededCapUpdate(input: ReserveWrite, values: Record<string, unknown>): string {
@@ -1007,7 +1032,7 @@ function seededCapUpdate(input: ReserveWrite, values: Record<string, unknown>): 
 }
 
 function existingCapCondition(input: ReserveWrite): string {
-  return `attribute_exists(PK) AND ${statusClause(input.allowThrottled, false)} AND headroomMicroUsd >= :est`;
+  return `attribute_exists(PK) AND ${statusClause(input.allowThrottled)} AND headroomMicroUsd >= :est`;
 }
 
 function existingCapUpdate(input: ReserveWrite, values: Record<string, unknown>): string {

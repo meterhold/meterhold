@@ -21,21 +21,32 @@ export interface Finding {
   monthlyUsd?: number;
 }
 
+export function wafClientRegion(scope: "REGIONAL" | "CLOUDFRONT", region: string): string {
+  return scope === "CLOUDFRONT" ? "us-east-1" : region;
+}
+
 export async function audit(options: {
   region: string;
   json: boolean;
   clients?: {
-    waf: WAFV2Client;
+    waf?: WAFV2Client;
+    wafCloudFront?: WAFV2Client;
     ec2: EC2Client;
     logs: CloudWatchLogsClient;
   };
 }): Promise<{ exitCode: number; text: string; findings: Finding[] }> {
-  const waf = options.clients?.waf ?? new WAFV2Client({ region: options.region });
+  const regional =
+    options.clients?.waf ?? new WAFV2Client({ region: wafClientRegion("REGIONAL", options.region) });
+  const cloudfront =
+    options.clients?.wafCloudFront ??
+    options.clients?.waf ??
+    new WAFV2Client({ region: wafClientRegion("CLOUDFRONT", options.region) });
   const ec2 = options.clients?.ec2 ?? new EC2Client({ region: options.region });
   const logs = options.clients?.logs ?? new CloudWatchLogsClient({ region: options.region });
   const findings: Finding[] = [];
 
   for (const scope of ["REGIONAL", "CLOUDFRONT"] as const) {
+    const waf = scope === "CLOUDFRONT" ? cloudfront : regional;
     const listed = await waf.send(new ListWebACLsCommand({ Scope: scope, Limit: 100 }));
     for (const acl of listed.WebACLs ?? []) {
       findings.push({
@@ -81,16 +92,20 @@ export async function audit(options: {
     }
   }
 
-  const groups = await logs.send(new DescribeLogGroupsCommand({ limit: 50 }));
-  for (const group of groups.logGroups ?? []) {
-    if (group.retentionInDays === undefined) {
-      findings.push({
-        type: "LOG_GROUP_NO_RETENTION",
-        name: group.logGroupName ?? "log-group",
-        detail: "CloudWatch log group has no retention",
-      });
+  let nextToken: string | undefined;
+  do {
+    const groups = await logs.send(new DescribeLogGroupsCommand({ limit: 50, nextToken }));
+    for (const group of groups.logGroups ?? []) {
+      if (group.retentionInDays === undefined) {
+        findings.push({
+          type: "LOG_GROUP_NO_RETENTION",
+          name: group.logGroupName ?? "log-group",
+          detail: "CloudWatch log group has no retention",
+        });
+      }
     }
-  }
+    nextToken = groups.nextToken;
+  } while (nextToken);
 
   const text = options.json
     ? JSON.stringify(findings, null, 2)

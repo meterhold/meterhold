@@ -16,4 +16,18 @@ describe("hashStep", () => {
     expect(first).not.toContain("upsert");
     expect(hashStep({ toolName: "crm.upsert", canonicalArgs: { id: 2 }, errorCode: "E" })).not.toBe(first);
   });
+
+  it("canonicalizes nested object keys before hashing", () => {
+    const left = hashStep({
+      toolName: "crm.upsert",
+      canonicalArgs: { b: 1, a: { d: true, c: [2, { z: 1, y: 0 }] } },
+      errorCode: "E",
+    });
+    const right = hashStep({
+      toolName: "crm.upsert",
+      canonicalArgs: { a: { c: [2, { y: 0, z: 1 }], d: true }, b: 1 },
+      errorCode: "E",
+    });
+    expect(left).toBe(right);
+  });
 });

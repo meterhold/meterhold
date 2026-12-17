@@ -228,6 +228,27 @@ describe("lambda handler", () => {
       }),
     );
     expect(badPeriod.statusCode).toBe(400);
+    const encoded = await handler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/tenants/acme%2Dcorp/status",
+      }),
+    );
+    expect(encoded.statusCode).toBe(404);
+    expect(JSON.parse(encoded.body)).toMatchObject({ error: "TENANT_CAP_NOT_FOUND", tenantId: "acme-corp" });
+  });
+
+  it("rejects a base64 body before decoding when the raw text exceeds 21848 characters", async () => {
+    const { handler } = gate();
+    const fat = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        isBase64Encoded: true,
+        body: "A".repeat(21_849),
+      }),
+    );
+    expect(fat.statusCode).toBe(413);
   });
 });
 

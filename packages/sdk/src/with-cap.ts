@@ -1,7 +1,6 @@
-import type { SettlementReceipt } from "@spendgate/core";
-import type { ReserveBody, ReserveResponse, SpendGateClient, UnavailablePolicy } from "./client.js";
+import type { ReserveBody, SpendGateClient, UnavailablePolicy } from "./client.js";
 import { SpendGateDeniedError, SpendGateUnavailableError, isLoopOrRunCap } from "./errors.js";
-import { usageFrom, type ReservationLease, type Usage } from "./lease.js";
+import { usageFrom, type ReservationLease, type SettlementReceipt, type Usage } from "./lease.js";
 import { salvageReserveBody } from "./salvage.js";
 
 export type LoopPolicy = "throw" | "salvage-final-answer";
@@ -37,25 +36,15 @@ export interface CapSuccess<T> {
   receipt: SettlementReceipt;
 }
 
-export async function withCap<T>(
-  client: SpendGateClient,
-  request: CapRequest,
-  fn: (view: LeaseView) => Promise<CapFnResult<T>>,
-): Promise<CapSuccess<T>> {
-  let salvageUsed = false;
+export async function openGovernedLease(client: SpendGateClient, request: CapRequest): Promise<LeaseView> {
   try {
-    return await runReserved(client, request, fn, false);
+    return await reservedView(client, request, false);
   } catch (error) {
-    if (error instanceof SpendGateUnavailableError) {
-      return degrade(client, request, fn, error);
-    }
-    if (!salvageUsed && request.onLoopOrRunCap === "salvage-final-answer" && isLoopOrRunCap(error)) {
-      salvageUsed = true;
+    if (error instanceof SpendGateUnavailableError) return degradedView(client, request, error);
+    if (request.onLoopOrRunCap === "salvage-final-answer" && isLoopOrRunCap(error)) {
       try {
-        const body = salvageReserveBody(request, error, request.fallbackModel);
-        return await runReserved(client, body, fn, true);
+        return await reservedView(client, salvageReserveBody(request, error, request.fallbackModel), true);
       } catch (salvageError) {
-        // Preserve the caller's own failure during the salvage turn.
         if (!(salvageError instanceof SpendGateDeniedError) && !(salvageError instanceof SpendGateUnavailableError)) {
           throw salvageError;
         }
@@ -66,43 +55,50 @@ export async function withCap<T>(
   }
 }
 
-async function runReserved<T>(
+export async function withCap<T>(
   client: SpendGateClient,
-  request: ReserveBody,
+  request: CapRequest,
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
-  salvage: boolean,
 ): Promise<CapSuccess<T>> {
+  try {
+    const view = await openGovernedLease(client, request);
+    return await execute(view, fn);
+  } catch (error) {
+    if (error instanceof SpendGateUnavailableError) return degrade(client, request, fn, error);
+    throw error;
+  }
+}
+
+async function reservedView(client: SpendGateClient, request: ReserveBody, salvage: boolean): Promise<LeaseView> {
   const reserved = await client.reserve(request);
   const lease = client.openLease({
     ...reserved,
     downgraded: salvage || reserved.downgraded,
   });
-  return execute(lease, reserved, fn, salvage);
+  return {
+    reservationId: reserved.reservationId,
+    approvedModel: reserved.approvedModel,
+    downgraded: salvage || reserved.downgraded,
+    estMicroUsd: reserved.estMicroUsd,
+    expiresAt: reserved.expiresAt,
+    isSalvageTurn: salvage,
+    disableTools: salvage,
+    lease,
+  };
 }
 
 async function execute<T>(
-  lease: ReservationLease,
-  reserved: ReserveResponse,
+  view: LeaseView,
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
-  salvage: boolean,
 ): Promise<CapSuccess<T>> {
   try {
-    const value = await fn({
-      reservationId: reserved.reservationId,
-      approvedModel: reserved.approvedModel,
-      downgraded: salvage || reserved.downgraded,
-      estMicroUsd: reserved.estMicroUsd,
-      expiresAt: reserved.expiresAt,
-      isSalvageTurn: salvage,
-      disableTools: salvage,
-      lease,
-    });
+    const value = await fn(view);
     const usage: Usage = usageFrom(value);
-    const receipt = await lease.settle(usage);
+    const receipt = await view.lease.settle(usage);
     return { output: value.output, receipt };
   } catch (error) {
     try {
-      await lease.cancel();
+      await view.lease.cancel();
     } catch {
       // Keep the original failure.
     }
@@ -116,31 +112,41 @@ async function degrade<T>(
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
   error: SpendGateUnavailableError,
 ): Promise<CapSuccess<T>> {
+  const view = degradedView(client, request, error);
+  const value = await fn(view);
+  return {
+    output: value.output,
+    receipt: unavailableReceipt(request, view),
+  };
+}
+
+function degradedView(client: SpendGateClient, request: CapRequest, error: SpendGateUnavailableError): LeaseView {
   const policy: UnavailablePolicy = client.onUnavailable;
   if (policy === "fail-closed") throw error;
   const model = policy === "fail-open" ? request.model : policy.fallbackModel;
   client.onDegraded?.(error);
-  const lease = client.noopLease(model);
-  const value = await fn({
+  const downgraded = model !== request.model;
+  const lease = client.noopLease(model, downgraded);
+  return {
     reservationId: lease.reservationId,
     approvedModel: model,
-    downgraded: model !== request.model,
+    downgraded,
     estMicroUsd: 0,
     expiresAt: new Date(0).toISOString(),
     isSalvageTurn: false,
     disableTools: false,
     lease,
-  });
+  };
+}
+
+function unavailableReceipt(request: CapRequest, view: LeaseView): SettlementReceipt {
   return {
-    output: value.output,
-    receipt: {
-      reservationId: lease.reservationId,
-      tenantId: request.tenantId,
-      period: "",
-      requestedModel: request.model,
-      approvedModel: model,
-      actualMicroUsd: 0,
-      settledAt: new Date(0).toISOString(),
-    },
+    reservationId: view.reservationId,
+    tenantId: request.tenantId,
+    period: "",
+    requestedModel: request.model,
+    approvedModel: view.approvedModel,
+    actualMicroUsd: 0,
+    settledAt: new Date(0).toISOString(),
   };
 }

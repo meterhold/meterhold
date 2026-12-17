@@ -544,6 +544,7 @@ function fallbackReserve(
 }
 
 function budgetExceeded(
+  db: MemoryDb,
   cap: CapRecord | undefined,
   seed: Seed,
   prepared: ReserveRequest,
@@ -551,9 +552,26 @@ function budgetExceeded(
   primary: number,
   nowEpoch: number,
   cooldown: number,
+  softWarnPct: number,
 ): ReserveResult {
+  let active = cap;
+  if (!active && seed.hardCap > 0) {
+    active = {
+      tenantId: prepared.tenantId,
+      period,
+      hardCapMicroUsd: seed.hardCap,
+      spentMicroUsd: 0,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: seed.hardCap,
+      ...(seed.fallback === undefined ? {} : { fallbackModel: seed.fallback }),
+      status: "ACTIVE",
+      softWarnPct,
+      updatedAt: new Date(nowEpoch * 1000).toISOString(),
+    };
+    db.caps.set(capMapKey(prepared.tenantId, period), active);
+  }
   const events: DomainEvent[] = [];
-  if (cap && claimBreachAlert(cap, nowEpoch, cooldown)) events.push(breachEvent(cap, primary));
+  if (active && claimBreachAlert(active, nowEpoch, cooldown)) events.push(breachEvent(active, primary));
   return failure(
     429,
     "BUDGET_EXCEEDED",
@@ -625,7 +643,17 @@ export function applyReserve(
       prepared,
       nowEpoch,
     }) ??
-    budgetExceeded(cap, seed, prepared, period, primary, nowEpoch, config.breachAlertCooldownSeconds)
+    budgetExceeded(
+      db,
+      cap,
+      seed,
+      prepared,
+      period,
+      primary,
+      nowEpoch,
+      config.breachAlertCooldownSeconds,
+      config.softWarnPct,
+    )
   );
 }
 

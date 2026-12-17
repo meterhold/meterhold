@@ -85,6 +85,37 @@ describe("DynamoBudgetRepository settle", () => {
     expect(calls).toBe(2);
   });
 
+  it("re-reads when a concurrent reclaim fails the reservation, cap, and run together", async () => {
+    let reads = 0;
+    mock.on(GetCommand).callsFake(() => {
+      reads += 1;
+      if (reads === 1) return { Item: openItem };
+      return {
+        Item: {
+          ...openItem,
+          status: "SETTLED",
+          actualMicroUsd: 4,
+          settledAt: "2027-01-02T00:00:01.000Z",
+        },
+      };
+    });
+    mock.on(TransactWriteCommand).callsFake(() => {
+      throw canceled([
+        { Code: "ConditionalCheckFailed" },
+        { Code: "ConditionalCheckFailed" },
+        { Code: "None" },
+        { Code: "ConditionalCheckFailed" },
+      ]);
+    });
+    const result = await repo.settle({ reservationId: "res_open", actualMicroUsd: 4 });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.idempotent).toBe(true);
+    expect(result.receipt.actualMicroUsd).toBe(4);
+    expect(reads).toBe(2);
+    expect(mock.commandCalls(TransactWriteCommand)).toHaveLength(1);
+  });
+
   it("is idempotent once settled and does not write again", async () => {
     mock.on(GetCommand).resolves({
       Item: {

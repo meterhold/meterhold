@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./sha256.js";
+
+export { sha256Hex };
 
 export interface FingerprintInput {
   tenantId: string;
@@ -13,10 +15,6 @@ export interface FingerprintInput {
   runHardCapMicroUsd?: number;
   stepFingerprint?: string;
   maxIdenticalStepRepeats?: number;
-}
-
-export function sha256Hex(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 /** Period is intentionally absent so a UTC-midnight retry keeps the same reservation. */

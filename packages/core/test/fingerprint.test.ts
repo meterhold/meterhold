@@ -4,6 +4,7 @@ import {
   idempotencyMaterial,
   requestFingerprint,
   reservationIdFor,
+  sha256Hex,
 } from "../src/domain/fingerprint.js";
 
 const raw = {
@@ -18,6 +19,11 @@ const raw = {
 };
 
 describe("fingerprints", () => {
+  it("matches the SHA-256 test vectors without node:crypto", () => {
+    expect(sha256Hex("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    expect(sha256Hex("abc")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  });
+
   it("hashes raw inputs stably and ignores period and approved model", () => {
     expect(requestFingerprint(raw)).toBe(requestFingerprint({ ...raw }));
     expect(requestFingerprint({ ...raw, model: "other-model" })).not.toBe(requestFingerprint(raw));

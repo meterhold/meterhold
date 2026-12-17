@@ -26,12 +26,35 @@ describe("spendgate args", () => {
       tenant: "acme",
       period: "2026-12",
       endpoint: "https://gate.test",
-      fetchImpl: async (input) => {
+      apiKey: "secret",
+      fetchImpl: async (input, init) => {
         expect(String(input)).toContain("/v1/tenants/acme/status?period=2026-12");
-        return new Response('{"remainingMicroUsd":1}', { status: 200 });
+        expect(new Headers(init?.headers).get("x-spendgate-key")).toBe("secret");
+        return new Response(
+          JSON.stringify({
+            tenantId: "acme",
+            period: "2026-12",
+            hardCapMicroUsd: 5,
+            spentMicroUsd: 1,
+            reservedMicroUsd: 1,
+            remainingMicroUsd: 3,
+            status: "ACTIVE",
+            extra: "drop-me",
+          }),
+          { status: 200 },
+        );
       },
     });
     expect(result.exitCode).toBe(0);
-    expect(result.text).toContain("remainingMicroUsd");
+    expect(JSON.parse(result.text)).toEqual({
+      tenantId: "acme",
+      period: "2026-12",
+      hardCapMicroUsd: 5,
+      spentMicroUsd: 1,
+      reservedMicroUsd: 1,
+      remainingMicroUsd: 3,
+      status: "ACTIVE",
+    });
+    expect(USAGE).toContain("--api-key");
   });
 });

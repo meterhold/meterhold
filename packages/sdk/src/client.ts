@@ -1,6 +1,5 @@
-import type { SettlementReceipt } from "@spendgate/core";
 import { SpendGateDeniedError, SpendGateUnavailableError } from "./errors.js";
-import { ReservationLease } from "./lease.js";
+import { ReservationLease, type SettlementReceipt } from "./lease.js";
 import { withCap, type CapFnResult, type CapRequest, type CapSuccess, type LeaseView } from "./with-cap.js";
 
 export type UnavailablePolicy = "fail-closed" | "fail-open" | { fallbackModel: string };
@@ -85,7 +84,7 @@ export class SpendGateClient {
     );
   }
 
-  noopLease(model: string): ReservationLease {
+  noopLease(model: string, downgraded = false): ReservationLease {
     const receipt: SettlementReceipt = {
       reservationId: "res_unavailable",
       tenantId: "",
@@ -95,7 +94,7 @@ export class SpendGateClient {
       actualMicroUsd: 0,
       settledAt: new Date(0).toISOString(),
     };
-    return new ReservationLease("res_unavailable", model, model !== "", async () => receipt);
+    return new ReservationLease("res_unavailable", model, downgraded, async () => receipt);
   }
 
   async #request<T>(path: string, body: unknown): Promise<T> {
@@ -108,7 +107,7 @@ export class SpendGateClient {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      const payload = (await response.json()) as Record<string, unknown>;
+      const payload = await readPayload(response);
       if (!response.ok) {
         const code = typeof payload.error === "string" ? payload.error : "INTERNAL";
         if (response.status >= 500) throw new SpendGateUnavailableError(code, response.status, payload);
@@ -123,4 +122,22 @@ export class SpendGateClient {
       clearTimeout(timer);
     }
   }
+}
+
+async function readPayload(response: Response): Promise<Record<string, unknown>> {
+  const text = await response.text();
+  if (text.length === 0) return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON bodies are classified from the status below.
+  }
+  if (!response.ok && response.status < 500) {
+    throw new SpendGateDeniedError("INTERNAL", response.status, {});
+  }
+  if (!response.ok) throw new SpendGateUnavailableError("UNAVAILABLE", response.status, {});
+  throw new SpendGateUnavailableError("UNAVAILABLE", response.status, {});
 }

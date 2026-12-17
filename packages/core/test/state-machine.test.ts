@@ -88,7 +88,13 @@ describe("state machine", () => {
     expect(denied.ok).toBe(false);
     if (denied.ok) return;
     expect(denied.error).toBe("BUDGET_EXCEEDED");
-    expect(denied.events.map((event) => event.detailType)).toEqual([]);
+    expect(denied.events.map((event) => event.detailType)).toEqual(["BudgetBreached"]);
+    expect(blocked.caps.get(capMapKey("acme", "2026-12"))).toMatchObject({
+      hardCapMicroUsd: 5,
+      spentMicroUsd: 0,
+      reservedMicroUsd: 0,
+      status: "ACTIVE",
+    });
   });
 
   it("settles an OPEN hold, forces cancel to zero, and is idempotent", () => {

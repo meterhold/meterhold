@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 describe("DynamoDB ConditionExpression safety", () => {
   it("uses headroom comparisons instead of arithmetic conditions", () => {
     const source = readFileSync(new URL("../src/dynamo-budget-repo.ts", import.meta.url), "utf8");
+    expect(source).toContain("attribute_not_exists(PK)");
     expect(source).toContain("headroomMicroUsd");
     expect(source).toContain("#ttl");
     expect(source).toContain("softWarnHeadroomMicroUsd");

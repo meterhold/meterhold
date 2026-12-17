@@ -26,6 +26,8 @@ describe("availability policy", () => {
     }, { onUnavailable: "fail-open" });
     const result = await client.withCap(request, async (view) => {
       expect(view.approvedModel).toBe("flagship");
+      expect(view.downgraded).toBe(false);
+      expect(view.lease.downgraded).toBe(false);
       return { output: "passed" };
     });
     expect(result.output).toBe("passed");
@@ -46,5 +48,10 @@ describe("availability policy", () => {
     });
     expect(result.output).toBe("fallback");
     expect(seen).toEqual(["degraded"]);
+  });
+
+  it("treats a non-JSON 4xx body as a denial", async () => {
+    const { client } = clientWith(async () => new Response("<html>nope</html>", { status: 429 }));
+    await expect(client.reserve(request)).rejects.toMatchObject({ name: "SpendGateDeniedError", status: 429 });
   });
 });

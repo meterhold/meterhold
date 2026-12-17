@@ -1,4 +1,7 @@
 import { readFileSync } from "node:fs";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { startDevServer } from "../src/commands/dev.js";
 
@@ -71,6 +74,30 @@ describe("spendgate dev", () => {
       await tight.close();
       await mid.close();
       await loop.close();
+    }
+  });
+
+  it("loads spendgate.config.json and decodes the status tenant id", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "spendgate-dev-"));
+    await writeFile(
+      path.join(dir, "spendgate.config.json"),
+      JSON.stringify({ defaultHardCapMicroUsd: 1 }),
+      "utf8",
+    );
+    const server = await startDevServer({ port: 0, dir });
+    try {
+      const over = await post(server.port, {
+        tenantId: "acme",
+        model: "gpt-5.2",
+        maxOutputTokens: 0,
+        estimatedInputTokens: 1000,
+      });
+      expect(over.status).toBe(429);
+      const status = await fetch(`http://127.0.0.1:${server.port}/v1/tenants/acme%2Dcorp/status`);
+      expect(status.status).toBe(404);
+      expect(await status.json()).toMatchObject({ tenantId: "acme-corp" });
+    } finally {
+      await server.close();
     }
   });
 });

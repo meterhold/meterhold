@@ -1,6 +1,12 @@
-import type { SettlementReceipt } from "@spendgate/core";
-
-export type { SettlementReceipt };
+export interface SettlementReceipt {
+  reservationId: string;
+  tenantId: string;
+  period: string;
+  requestedModel: string;
+  approvedModel: string;
+  actualMicroUsd: number;
+  settledAt: string;
+}
 
 export interface Usage {
   inputTokens?: number;

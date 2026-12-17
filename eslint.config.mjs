@@ -47,6 +47,10 @@ export default tseslint.config(
               name: "undici",
               message: "@spendgate/core cannot import undici",
             },
+            {
+              name: "node:crypto",
+              message: "@spendgate/core cannot import node:crypto",
+            },
           ],
           patterns: [
             {
@@ -64,6 +68,12 @@ export default tseslint.config(
       "no-restricted-imports": [
         "error",
         {
+          paths: [
+            {
+              name: "node:crypto",
+              message: "@spendgate/sdk cannot import node:crypto",
+            },
+          ],
           patterns: [
             {
               group: ["@aws-sdk/*"],

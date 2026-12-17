@@ -1,12 +1,23 @@
 import type { SpendGateClient } from "../client.js";
-import type { Usage } from "../lease.js";
-import type { CapRequest } from "../with-cap.js";
-import { withCap } from "../with-cap.js";
+import type { FinalizeAction, Usage } from "../lease.js";
+import { openGovernedLease, withCap, type CapRequest, type LeaseView } from "../with-cap.js";
 
 export interface LanguageModelMiddlewareParams {
   providerOptions?: {
     spendgate?: CapRequest;
   };
+  tools?: unknown;
+  maxOutputTokens?: number;
+  maxTokens?: number;
+}
+
+export interface LanguageModelCall {
+  params: LanguageModelMiddlewareParams;
+}
+
+export interface LanguageModelLike {
+  doGenerate: (options: LanguageModelCall) => Promise<unknown>;
+  doStream: (options: LanguageModelCall) => Promise<unknown>;
 }
 
 export interface LanguageModelV1Middleware {
@@ -22,28 +33,36 @@ export interface LanguageModelV1Middleware {
 
 export type LanguageModelV2Middleware = LanguageModelV1Middleware;
 
+export interface SpendGateMiddlewareOptions {
+  models?: Record<string, LanguageModelLike>;
+}
+
+type LeaseFinalizer = {
+  finalize: (action: FinalizeAction) => Promise<unknown>;
+};
+
 export function spendgateMiddleware(
   client: SpendGateClient,
   defaults: Partial<CapRequest> = {},
+  options: SpendGateMiddlewareOptions = {},
 ): LanguageModelV2Middleware {
   return {
     async wrapGenerate({ doGenerate, params }) {
       const request = mergeRequest(defaults, params);
-      const result = await withCap(client, request, async () => {
-        const generated = await doGenerate();
+      const result = await withCap(client, request, async (view) => {
+        const generated = await invokeModel("generate", doGenerate, params, view, request.model, options.models);
         return { output: generated, ...usageFromModelResult(generated) };
       });
       return result.output;
     },
     async wrapStream({ doStream, params }) {
       const request = mergeRequest(defaults, params);
-      const reserved = await client.reserve(request);
-      const lease = client.openLease(reserved);
+      const view = await openGovernedLease(client, request);
       try {
-        const streamed = await doStream();
-        return wrapStreamedResult(lease, streamed);
+        const streamed = await invokeModel("stream", doStream, params, view, request.model, options.models);
+        return wrapStreamedResult(view.lease, streamed);
       } catch (error) {
-        await lease.cancel().catch(() => undefined);
+        await view.lease.cancel().catch(() => undefined);
         throw error;
       }
     },
@@ -58,6 +77,27 @@ function mergeRequest(defaults: Partial<CapRequest>, params: LanguageModelMiddle
     ...defaults,
     ...spendgate,
   };
+}
+
+async function invokeModel(
+  kind: "generate" | "stream",
+  original: () => Promise<unknown>,
+  params: LanguageModelMiddlewareParams,
+  view: LeaseView,
+  requestedModel: string,
+  models: Record<string, LanguageModelLike> | undefined,
+): Promise<unknown> {
+  const redirected = view.isSalvageTurn || view.downgraded || view.approvedModel !== requestedModel;
+  const target = models?.[view.approvedModel];
+  if (!redirected || !target) return original();
+  const next = view.isSalvageTurn ? salvageParams(params) : params;
+  return kind === "generate" ? target.doGenerate({ params: next }) : target.doStream({ params: next });
+}
+
+function salvageParams(params: LanguageModelMiddlewareParams): LanguageModelMiddlewareParams {
+  const current = params.maxOutputTokens ?? params.maxTokens ?? 512;
+  const capped = Math.min(current, 512);
+  return { ...params, tools: undefined, maxOutputTokens: capped, maxTokens: capped };
 }
 
 export function usageFromModelResult(value: unknown): Usage {
@@ -101,49 +141,82 @@ function numberField(record: Record<string, unknown>, key: string): number | und
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function wrapStreamedResult(
-  lease: { finalize: (action: { outcome: "COMPLETED"; usage?: Usage } | { outcome: "CANCELLED" }) => Promise<unknown> },
-  streamed: unknown,
-): unknown {
-  if (isAsyncIterable(streamed)) {
-    return wrapAsyncParts(lease, streamed);
-  }
+function wrapStreamedResult(lease: LeaseFinalizer, streamed: unknown): unknown {
+  if (isReadable(streamed)) return wrapReadable(lease, streamed);
+  if (isAsyncIterable(streamed)) return wrapAsyncParts(lease, streamed);
   if (typeof streamed === "object" && streamed !== null && "stream" in streamed) {
     const record = streamed as { stream: unknown };
-    if (isAsyncIterable(record.stream)) {
-      return { ...record, stream: wrapAsyncParts(lease, record.stream) };
-    }
+    if (isReadable(record.stream)) return { ...record, stream: wrapReadable(lease, record.stream) };
+    if (isAsyncIterable(record.stream)) return { ...record, stream: wrapAsyncParts(lease, record.stream) };
   }
-  // Unknown shape: settle with zero usage so the hold is released.
   void lease.finalize({ outcome: "COMPLETED", usage: {} });
   return streamed;
 }
 
-async function* wrapAsyncParts(
-  lease: { finalize: (action: { outcome: "COMPLETED"; usage?: Usage } | { outcome: "CANCELLED" }) => Promise<unknown> },
-  source: AsyncIterable<unknown>,
-): AsyncGenerator<unknown> {
+function wrapReadable(lease: LeaseFinalizer, stream: ReadableStream<unknown>): ReadableStream<unknown> {
+  const reader = stream.getReader();
   let usage: Usage = {};
+  let settled = false;
+  const finish = (action: FinalizeAction): Promise<void> => {
+    if (settled) return Promise.resolve();
+    settled = true;
+    return lease.finalize(action).then(
+      () => undefined,
+      () => undefined,
+    );
+  };
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+          await finish({ outcome: "COMPLETED", usage });
+          return;
+        }
+        usage = { ...usage, ...usageFromStreamPart(next.value) };
+        controller.enqueue(next.value);
+      } catch (error) {
+        await finish({ outcome: "CANCELLED" });
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => undefined);
+      await finish({ outcome: "CANCELLED" });
+    },
+  });
+}
+
+async function* wrapAsyncParts(lease: LeaseFinalizer, source: AsyncIterable<unknown>): AsyncGenerator<unknown> {
+  let usage: Usage = {};
+  let settled = false;
   try {
     for await (const part of source) {
       usage = { ...usage, ...usageFromStreamPart(part) };
       yield part;
     }
+    settled = true;
     await lease.finalize({ outcome: "COMPLETED", usage });
   } catch (error) {
+    settled = true;
     await lease.finalize({ outcome: "CANCELLED" });
     throw error;
+  } finally {
+    if (!settled) await lease.finalize({ outcome: "CANCELLED" });
   }
 }
 
 function usageFromStreamPart(part: unknown): Usage {
   if (typeof part !== "object" || part === null) return {};
   const record = part as Record<string, unknown>;
-  if (record.type === "finish" || record.type === "finish-step") {
-    return usageFromModelResult(record);
-  }
+  if (record.type === "finish" || record.type === "finish-step") return usageFromModelResult(record);
   if ("usage" in record) return usageFromModelResult(record);
   return {};
+}
+
+function isReadable(value: unknown): value is ReadableStream<unknown> {
+  return typeof ReadableStream !== "undefined" && value instanceof ReadableStream;
 }
 
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {

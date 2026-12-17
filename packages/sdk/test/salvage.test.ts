@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { SpendGateDeniedError } from "../src/errors.js";
+import { salvageReserveBody } from "../src/salvage.js";
 import { clientWith, jsonResponse, receipt, reserveOk } from "./support.js";
 
 function scripted(responses: Response[]) {
@@ -22,6 +24,25 @@ const request = {
 };
 
 describe("salvage-final-answer", () => {
+  it("drops the flagship estimate, clamps reasoning, and keeps the salvage key inside 128 characters", () => {
+    const body = salvageReserveBody(
+      {
+        tenantId: "acme",
+        model: "flagship",
+        estMicroUsd: 90_000,
+        reasoningTokens: 4000,
+        idempotencyKey: "k".repeat(128),
+        maxOutputTokens: 4096,
+      },
+      new SpendGateDeniedError("LOOP_DETECTED", 429, { suggestedRescueModel: "cheap" }),
+    );
+    expect(body.model).toBe("cheap");
+    expect(body.estMicroUsd).toBeUndefined();
+    expect(body.reasoningTokens).toBe(512);
+    expect(body.idempotencyKey).toBe(`${"k".repeat(120)}:salvage`);
+    expect(body.idempotencyKey?.length).toBeLessThanOrEqual(128);
+  });
+
   it("issues one tool-free salvage and never a second", async () => {
     const { client, calls } = scripted([
       jsonResponse(429, { error: "LOOP_DETECTED", pattern: "IDENTICAL_RETRY", suggestedRescueModel: "cheap" }),

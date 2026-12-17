@@ -29,7 +29,7 @@ describe("core import guardrails", () => {
     expect(messages).toMatch(/fetch/);
   });
 
-  it("allows node:crypto for deterministic hashing", async () => {
+  it("rejects node:crypto so hashing stays portable", async () => {
     const messages = await lint(
       `
         import { createHash } from "node:crypto";
@@ -37,6 +37,6 @@ describe("core import guardrails", () => {
       `,
       path.join(root, "packages/core/src/hash-fixture.ts"),
     );
-    expect(messages).toBe("");
+    expect(messages).toMatch(/node:crypto/);
   });
 });

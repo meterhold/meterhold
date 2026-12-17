@@ -28,6 +28,8 @@ resource "aws_lambda_function" "api" {
       EVENT_BUS_NAME                  = aws_cloudwatch_event_bus.cap_bus.name
       DEFAULT_HARD_CAP_MICRO_USD      = tostring(floor(var.default_hard_cap_usd * 1000000))
       BREACH_ALERT_COOLDOWN_SECONDS   = "300"
+      SOFT_WARN_PCT                   = tostring(var.soft_warn_pct)
+      DEFAULT_RUN_HARD_CAP_MICRO_USD  = var.default_run_hard_cap_usd == null ? "" : tostring(floor(var.default_run_hard_cap_usd * 1000000))
       NODE_OPTIONS                    = "--enable-source-maps"
       CONTROL_PLANE_EVENT_BUS_ARN     = var.control_plane_event_bus_arn == null ? "" : var.control_plane_event_bus_arn
       SPENDGATE_SHARED_KEY_SECRET_ARN = var.shared_key_secret_arn == null ? "" : var.shared_key_secret_arn
