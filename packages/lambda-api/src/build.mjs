@@ -19,6 +19,10 @@ await build({
   target: "node22",
   outfile,
   sourcemap: true,
+  // AWS SDK v3 is CJS and calls require("node:https") while initializing.
+  banner: {
+    js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
+  },
   alias: {
     "@spendgate/core": path.join(packages, "core/src/index.ts"),
     "@spendgate/aws": path.join(packages, "aws/src/index.ts"),
