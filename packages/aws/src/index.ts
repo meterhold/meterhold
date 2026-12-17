@@ -9,6 +9,7 @@ export const PACKAGE_NAME = "@spendgate/aws";
 export { DynamoBudgetRepository, type DynamoBudgetOptions } from "./dynamo-budget-repo.js";
 export { EventBridgeBus } from "./eventbridge-bus.js";
 export { classifyCancellation, onlyIndexFailed, type CancellationKind, type CancellationReason } from "./cancellation-reasons.js";
+export { resolveSharedKey, type SecretReader } from "./shared-key.js";
 export {
   META_SK,
   tenantPk,

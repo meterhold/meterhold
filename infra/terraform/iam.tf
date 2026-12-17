@@ -39,6 +39,16 @@ data "aws_iam_policy_document" "lambda" {
   }
 
   dynamic "statement" {
+    for_each = var.shared_key_secret_arn == null ? [] : [var.shared_key_secret_arn]
+
+    content {
+      sid       = "SharedKeySecret"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = [statement.value]
+    }
+  }
+
+  dynamic "statement" {
     for_each = var.control_plane_event_bus_arn == null ? [] : [var.control_plane_event_bus_arn]
 
     content {

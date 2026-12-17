@@ -32,6 +32,9 @@ importers:
       '@aws-sdk/client-eventbridge':
         specifier: ^3.716.0
         version: 3.1193.0
+      '@aws-sdk/client-secrets-manager':
+        specifier: ^3.716.0
+        version: 3.1193.0
       '@aws-sdk/lib-dynamodb':
         specifier: ^3.716.0
         version: 3.1193.0
@@ -109,6 +112,10 @@ packages:
 
   '@aws-sdk/client-eventbridge@3.1193.0':
     resolution: {integrity: sha512-FshjlzMST5IrVMlqA6ONqpxPxpkSCtog3E82RVnRGM/tZ+qrWG+B+Z5BEQEKJs3RPfO+DwM8VwNLSg9kKZGDJg==}
+    engines: {node: '>=20.0.0'}
+
+  '@aws-sdk/client-secrets-manager@3.1193.0':
+    resolution: {integrity: sha512-nrlxCJN26mIIS4rOFxMo0pYuA/016L9fM+MVFoFyVBd2sSwWTKh/MgQS/GmaPqT8lgqVxhLZJrXWLoapxvHoLA==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-wafv2@3.1192.0':
@@ -1465,6 +1472,17 @@ snapshots:
       '@aws-sdk/core': 3.982.2
       '@aws-sdk/credential-provider-node': 3.973.2
       '@aws-sdk/signature-v4-multi-region': 3.996.53
+      '@aws-sdk/types': 3.975.2
+      '@smithy/core': 3.43.2
+      '@smithy/fetch-http-handler': 5.8.1
+      '@smithy/node-http-handler': 4.14.2
+      '@smithy/types': 4.21.0
+      tslib: 2.9.1
+
+  '@aws-sdk/client-secrets-manager@3.1193.0':
+    dependencies:
+      '@aws-sdk/core': 3.982.2
+      '@aws-sdk/credential-provider-node': 3.973.2
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.43.2
       '@smithy/fetch-http-handler': 5.8.1

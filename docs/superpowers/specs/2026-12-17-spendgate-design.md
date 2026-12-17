@@ -402,7 +402,7 @@ Provider `hashicorp/aws` `>= 5.0, < 7.0`. Terraform `>= 1.7`.
 | `default_hard_cap_usd` | `500` | Seed cap when a tenant has no static override. |
 | `ingress_type` | `http_api` | `http_api` or `function_url`. |
 | `api_auth_mode` | `AWS_IAM` | `AWS_IAM` or `NONE`. |
-| `api_shared_key` | `null` | Optional Lambda shared key. |
+| `shared_key_secret_arn` | `null` | Secrets Manager ARN. The Lambda reads the key at cold start. The value is not an environment variable and is not written to Terraform state. |
 | `control_plane_event_bus_arn` | `null` | Day-1 Pro seam. Null disables the extra `events:PutEvents` grant. |
 | `alert_webhook_sns_arn` | `null` | Optional target for the breach rule. |
 

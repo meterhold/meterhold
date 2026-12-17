@@ -38,11 +38,10 @@ variable "api_auth_mode" {
   }
 }
 
-variable "api_shared_key" {
-  description = "Optional Lambda shared key checked with a constant-time digest compare."
+variable "shared_key_secret_arn" {
+  description = "Optional Secrets Manager ARN whose SecretString is the shared key. The value is read at cold start and is not a Lambda environment variable, so it is not stored in Terraform state."
   type        = string
   default     = null
-  sensitive   = true
   nullable    = true
 }
 

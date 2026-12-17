@@ -113,7 +113,7 @@ terraform init
 terraform apply -var="environment=prod" -var="default_hard_cap_usd=500"
 ```
 
-Use `-var="api_auth_mode=NONE"` or `-var="api_shared_key=..."` when you want header auth instead of IAM. `-var="ingress_type=function_url"` skips API Gateway.
+Use `-var="api_auth_mode=NONE"` for a public Function URL, or `-var="shared_key_secret_arn=arn:aws:secretsmanager:..."` when the key lives in Secrets Manager. The module never puts that key in a Lambda environment variable or in Terraform state. `-var="ingress_type=function_url"` skips API Gateway.
 
 ```ts
 import { SpendGateClient, hashStep } from "@spendgate/sdk";

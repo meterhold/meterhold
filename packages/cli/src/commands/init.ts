@@ -16,6 +16,7 @@ export async function init(options: { dir: string }): Promise<void> {
     api_auth_mode: "AWS_IAM",
     alert_webhook_sns_arn: null,
     control_plane_event_bus_arn: null,
+    shared_key_secret_arn: null,
   };
   await writeFile(path.join(options.dir, "spendgate.config.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8");
   await writeFile(path.join(options.dir, "spendgate.auto.tfvars.json"), `${JSON.stringify(tfvars, null, 2)}\n`, "utf8");

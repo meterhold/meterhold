@@ -210,6 +210,25 @@ describe("lambda handler", () => {
     expect((await reserve(20)).statusCode).toBe(429);
     expect(published.filter((name) => name === "BudgetBreached")).toHaveLength(2);
   });
+
+  it("rejects a status tenant id or period that could inject a key", async () => {
+    const { handler } = gate();
+    const badTenant = await handler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/tenants/acme%23other/status",
+      }),
+    );
+    expect(badTenant.statusCode).toBe(400);
+    const badPeriod = await handler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/tenants/acme/status",
+        queryStringParameters: { period: "2026/12" },
+      }),
+    );
+    expect(badPeriod.statusCode).toBe(400);
+  });
 });
 
 describe("esbuild script", () => {

@@ -1,4 +1,4 @@
-import { createSpendGate } from "@spendgate/aws";
+import { createSpendGate, resolveSharedKey } from "@spendgate/aws";
 import { rateCardFromJson, tenantCapsFromJson } from "@spendgate/core";
 import { createHandler, type HandlerDeps } from "./handler.js";
 import type { HttpEvent, HttpResponse } from "./types.js";
@@ -7,13 +7,23 @@ export const PACKAGE_NAME = "@spendgate/lambda-api";
 export { createHandler, sharedKeysMatch, SERVICE_VERSION } from "./handler.js";
 export { route, MAX_BODY_BYTES } from "./router.js";
 
-let cached: ReturnType<typeof createHandler> | undefined;
+let cached: Promise<ReturnType<typeof createHandler>> | undefined;
 
 /** Cached for the life of the execution environment. Key and cap env changes apply on the next cold start. */
-function defaultHandler(): ReturnType<typeof createHandler> {
-  if (cached) return cached;
+function defaultHandler(): Promise<ReturnType<typeof createHandler>> {
+  if (!cached) {
+    cached = loadHandler().catch((error: unknown) => {
+      cached = undefined;
+      throw error;
+    });
+  }
+  return cached;
+}
+
+async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
   const controlPlane =
     process.env.CONTROL_PLANE_EVENT_BUS_ARN || process.env.CONTROL_PLANE_EVENT_BUS_NAME || undefined;
+  const sharedKey = await resolveSharedKey(process.env);
   const { repo, bus } = createSpendGate({
     tableName: process.env.TABLE_NAME ?? "spendgate",
     eventBusName: process.env.EVENT_BUS_NAME ?? "spendgate",
@@ -27,14 +37,13 @@ function defaultHandler(): ReturnType<typeof createHandler> {
   const deps: HandlerDeps = {
     repo,
     bus,
-    ...(process.env.SPENDGATE_SHARED_KEY ? { sharedKey: process.env.SPENDGATE_SHARED_KEY } : {}),
+    ...(sharedKey ? { sharedKey } : {}),
   };
-  cached = createHandler(deps);
-  return cached;
+  return createHandler(deps);
 }
 
 export async function handler(event: HttpEvent): Promise<HttpResponse> {
-  return defaultHandler()(event);
+  return (await defaultHandler())(event);
 }
 
 export type { HttpEvent, HttpResponse };

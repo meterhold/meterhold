@@ -22,10 +22,12 @@ describe("spendgate init", () => {
       default_hard_cap_usd: number;
       ingress_type: string;
       control_plane_event_bus_arn: string | null;
+      shared_key_secret_arn: string | null;
     };
     expect(tfvars.environment).toBe("dev");
     expect(tfvars.default_hard_cap_usd).toBe(500);
     expect(tfvars.ingress_type).toBe("http_api");
     expect(tfvars.control_plane_event_bus_arn).toBeNull();
+    expect(tfvars.shared_key_secret_arn).toBeNull();
   });
 });

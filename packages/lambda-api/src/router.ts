@@ -1,3 +1,5 @@
+import { IDENTIFIER_PATTERN, PERIOD_PATTERN } from "@spendgate/core";
+
 export const MAX_BODY_BYTES = 16_384;
 
 export interface HttpEvent {
@@ -26,7 +28,11 @@ export function route(event: HttpEvent): Routed {
     const match = /^\/v1\/tenants\/([^/]+)\/status$/.exec(path);
     const tenantId = match?.[1];
     if (tenantId) {
-      return { kind: "status", tenantId, period: event.queryStringParameters?.period };
+      const period = event.queryStringParameters?.period;
+      if (!IDENTIFIER_PATTERN.test(tenantId) || (period !== undefined && !PERIOD_PATTERN.test(period))) {
+        return { kind: "error", status: 400, body: { error: "VALIDATION_ERROR" } };
+      }
+      return { kind: "status", tenantId, period };
     }
   }
 
