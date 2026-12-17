@@ -159,6 +159,7 @@ describe("lambda handler", () => {
       hardCapMicroUsd: 100,
       spentMicroUsd: 0,
       reservedMicroUsd: 0,
+      headroomMicroUsd: 100,
       status: "FROZEN",
       softWarnPct: 80,
       updatedAt: "2026-12-17T00:00:00.000Z",

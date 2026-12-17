@@ -59,3 +59,25 @@ variable "alert_webhook_sns_arn" {
   default     = null
   nullable    = true
 }
+
+variable "rate_card_json" {
+  description = "Optional RATE_CARD_JSON override for the Lambda."
+  type        = string
+  default     = null
+  nullable    = true
+  sensitive   = true
+}
+
+variable "tenant_caps_json" {
+  description = "Optional TENANT_CAPS_JSON map of static per-tenant caps."
+  type        = string
+  default     = null
+  nullable    = true
+}
+
+variable "function_url_principal" {
+  description = "IAM principal allowed to invoke the Function URL when api_auth_mode is AWS_IAM. Defaults to the current account root."
+  type        = string
+  default     = null
+  nullable    = true
+}

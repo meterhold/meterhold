@@ -25,3 +25,9 @@ export function crossesSoftWarn(spent: number, reserved: number, hard: number, p
   if (hard <= 0) return false;
   return (BigInt(spent) + BigInt(reserved)) * 100n >= BigInt(hard) * BigInt(pct);
 }
+
+/** Headroom at or below this value means utilization has crossed softWarnPct. */
+export function softWarnHeadroom(hardCapMicroUsd: number, softWarnPct: number): number {
+  if (hardCapMicroUsd <= 0) return 0;
+  return Number((BigInt(hardCapMicroUsd) * BigInt(100 - softWarnPct)) / 100n);
+}

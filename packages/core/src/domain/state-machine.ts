@@ -197,6 +197,7 @@ function attemptCommit(db: MemoryDb, input: CommitInput): { ok: true; cap: CapRe
       hardCapMicroUsd: input.seed.hardCap,
       spentMicroUsd: 0,
       reservedMicroUsd: input.est,
+      headroomMicroUsd: input.seed.hardCap - input.est,
       ...(input.seed.fallback === undefined ? {} : { fallbackModel: input.seed.fallback }),
       status: "ACTIVE",
       softWarnPct: input.softWarnPct,
@@ -208,19 +209,17 @@ function attemptCommit(db: MemoryDb, input: CommitInput): { ok: true; cap: CapRe
     if (input.allowThrottled && existingCap.status !== "ACTIVE" && existingCap.status !== "THROTTLED") {
       return { ok: false, reason: "cap" };
     }
-    if (
-      !fitsBudget(
-        existingCap.spentMicroUsd,
-        existingCap.reservedMicroUsd,
-        input.est,
-        existingCap.hardCapMicroUsd,
-      )
-    ) {
+    const headroom =
+      existingCap.headroomMicroUsd ??
+      existingCap.hardCapMicroUsd - existingCap.spentMicroUsd - existingCap.reservedMicroUsd;
+    if (headroom < input.est) {
       return { ok: false, reason: "cap" };
     }
     nextCap = {
       ...existingCap,
       reservedMicroUsd: existingCap.reservedMicroUsd + input.est,
+      headroomMicroUsd: headroom - input.est,
+      softWarnPct: existingCap.softWarnPct || input.softWarnPct,
       updatedAt: nowIso,
       ...(existingCap.fallbackModel === undefined && input.seed.fallback !== undefined
         ? { fallbackModel: input.seed.fallback }
@@ -242,23 +241,22 @@ function attemptCommit(db: MemoryDb, input: CommitInput): { ok: true; cap: CapRe
         hardCapMicroUsd: input.prepared.runHardCapMicroUsd,
         spentMicroUsd: 0,
         reservedMicroUsd: input.est,
+        headroomMicroUsd: input.prepared.runHardCapMicroUsd - input.est,
         recentFingerprints: input.window ?? [],
         lastEstInputTokens: input.prepared.estimatedInputTokens,
         ttl: nowEpoch + 86_400,
       };
-    } else if (
-      !fitsBudget(
-        existingRun.spentMicroUsd,
-        existingRun.reservedMicroUsd,
-        input.est,
-        existingRun.hardCapMicroUsd,
-      )
-    ) {
-      return { ok: false, reason: "run" };
     } else {
+      const runHeadroom =
+        existingRun.headroomMicroUsd ??
+        existingRun.hardCapMicroUsd - existingRun.spentMicroUsd - existingRun.reservedMicroUsd;
+      if (runHeadroom < input.est) {
+        return { ok: false, reason: "run" };
+      }
       nextRun = {
         ...existingRun,
         reservedMicroUsd: existingRun.reservedMicroUsd + input.est,
+        headroomMicroUsd: runHeadroom - input.est,
         recentFingerprints: input.window ?? existingRun.recentFingerprints,
         lastEstInputTokens: input.prepared.estimatedInputTokens,
         ttl: nowEpoch + 86_400,
@@ -431,11 +429,13 @@ export function reclaimReservation(
   res.status = "EXPIRED";
   res.ttl = nowEpoch + 604_800;
   cap.reservedMicroUsd -= res.estMicroUsd;
+  cap.headroomMicroUsd = (cap.headroomMicroUsd ?? 0) + res.estMicroUsd;
   cap.updatedAt = nowIso;
   if (res.runId) {
     const run = db.runs.get(runMapKey(res.tenantId, res.runId));
     if (run && run.reservedMicroUsd >= res.estMicroUsd) {
       run.reservedMicroUsd -= res.estMicroUsd;
+      run.headroomMicroUsd = (run.headroomMicroUsd ?? 0) + res.estMicroUsd;
     }
   }
   return "reclaimed";
@@ -638,20 +638,28 @@ export function applySettle(db: MemoryDb, request: SettleRequest, config: Engine
     }
     cap.reservedMicroUsd -= reservation.estMicroUsd;
     cap.spentMicroUsd += actual;
+    cap.headroomMicroUsd =
+      (cap.headroomMicroUsd ?? 0) + (reservation.estMicroUsd - actual);
     cap.updatedAt = nowIso;
     if (reservation.runId) {
       const run = db.runs.get(runMapKey(reservation.tenantId, reservation.runId));
       if (run && run.reservedMicroUsd >= reservation.estMicroUsd) {
         run.reservedMicroUsd -= reservation.estMicroUsd;
         run.spentMicroUsd += actual;
+        run.headroomMicroUsd =
+          (run.headroomMicroUsd ?? 0) + (reservation.estMicroUsd - actual);
       }
     }
   } else if (reservation.status === "EXPIRED") {
     cap.spentMicroUsd += actual;
+    cap.headroomMicroUsd = (cap.headroomMicroUsd ?? 0) - actual;
     cap.updatedAt = nowIso;
     if (reservation.runId) {
       const run = db.runs.get(runMapKey(reservation.tenantId, reservation.runId));
-      if (run) run.spentMicroUsd += actual;
+      if (run) {
+        run.spentMicroUsd += actual;
+        run.headroomMicroUsd = (run.headroomMicroUsd ?? 0) - actual;
+      }
     }
   } else {
     return settleFailure(500, "INTERNAL", { reservationId: reservation.reservationId });

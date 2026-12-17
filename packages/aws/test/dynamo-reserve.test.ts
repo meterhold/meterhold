@@ -85,6 +85,9 @@ describe("DynamoBudgetRepository reserve", () => {
     mock.on(TransactWriteCommand).rejects(
       canceled([{ Code: "None" }, { Code: "None" }, { Code: "ConditionalCheckFailed" }]),
     );
+    mock.on(GetCommand).resolves({
+      Item: { hardCapMicroUsd: 5, spentMicroUsd: 2, reservedMicroUsd: 3 },
+    });
     const result = await repo.reserve({
       ...raw,
       runId: "run-1",
@@ -94,6 +97,8 @@ describe("DynamoBudgetRepository reserve", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toBe("RUN_BUDGET_EXCEEDED");
+    expect(result.body.spentMicroUsd).toBe(2);
+    expect(result.body.reservedMicroUsd).toBe(3);
     expect(result.events).toEqual([]);
     expect(mock.commandCalls(UpdateCommand)).toHaveLength(0);
     expect(mock.commandCalls(QueryCommand)).toHaveLength(0);

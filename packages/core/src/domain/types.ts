@@ -48,6 +48,8 @@ export interface CapRecord {
   hardCapMicroUsd: number;
   spentMicroUsd: number;
   reservedMicroUsd: number;
+  /** hardCap - spent - reserved. Kept as an explicit counter so DynamoDB conditions stay comparison-only. */
+  headroomMicroUsd: number;
   fallbackModel?: string;
   status: TenantStatus;
   softWarnPct: number;
@@ -80,6 +82,7 @@ export interface RunRecord {
   hardCapMicroUsd: number;
   spentMicroUsd: number;
   reservedMicroUsd: number;
+  headroomMicroUsd: number;
   recentFingerprints: string[];
   lastEstInputTokens?: number;
   ttl: number;

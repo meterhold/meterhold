@@ -92,13 +92,15 @@ Node.js 22 or newer, Terraform 1.7 or newer, and pnpm 9 (`npm i -g pnpm` if you 
 pnpm install
 pnpm -r test
 pnpm -r build
+node packages/lambda-api/src/build.mjs
 ```
 
 Try the loop locally with no AWS credentials:
 
 ```bash
-pnpm --filter spendgate exec spendgate dev
-pnpm --filter spendgate exec spendgate demo
+pnpm -r --filter spendgate build
+node packages/cli/dist/index.js demo
+node packages/cli/dist/index.js dev --port 8787
 ```
 
 `spendgate dev` serves the HTTP API on an in-memory budget. `spendgate demo` prints an unguarded snowball next to a protected run that stops on the third identical step and answers once on the fallback model.
@@ -273,8 +275,9 @@ pnpm -r lint
 pnpm -r typecheck
 pnpm -r test
 pnpm -r build
-pnpm --filter spendgate exec spendgate init
-pnpm --filter spendgate exec spendgate audit --region us-east-1
+node packages/lambda-api/src/build.mjs
+node packages/cli/dist/index.js init
+node packages/cli/dist/index.js audit --region us-east-1
 ```
 
 `spendgate audit` is a read-only AWS cost check: redundant WAFv2 WebACLs, NAT gateways, NAT without S3 or DynamoDB gateway endpoints, and CloudWatch log groups with no retention.

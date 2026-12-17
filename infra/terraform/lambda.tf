@@ -1,17 +1,26 @@
+data "aws_caller_identity" "current" {}
+
+data "archive_file" "lambda" {
+  type        = "zip"
+  source_file = "${path.module}/build/index.mjs"
+  output_path = "${path.module}/build/lambda.zip"
+}
+
 resource "aws_cloudwatch_log_group" "lambda" {
   name              = "/aws/lambda/spendgate-${var.environment}"
   retention_in_days = 14
 }
 
 resource "aws_lambda_function" "api" {
-  function_name = "spendgate-${var.environment}"
-  role          = aws_iam_role.lambda.arn
-  runtime       = "nodejs22.x"
-  handler       = "index.handler"
-  architectures = ["arm64"]
-  filename      = "${path.module}/lambda.zip"
-  timeout       = 10
-  memory_size   = 256
+  function_name    = "spendgate-${var.environment}"
+  role             = aws_iam_role.lambda.arn
+  runtime          = "nodejs22.x"
+  handler          = "index.handler"
+  architectures    = ["arm64"]
+  filename         = data.archive_file.lambda.output_path
+  source_code_hash = data.archive_file.lambda.output_base64sha256
+  timeout          = 10
+  memory_size      = 256
 
   environment {
     variables = {
@@ -22,6 +31,8 @@ resource "aws_lambda_function" "api" {
       NODE_OPTIONS                  = "--enable-source-maps"
       SPENDGATE_SHARED_KEY          = var.api_shared_key == null ? "" : var.api_shared_key
       CONTROL_PLANE_EVENT_BUS_ARN   = var.control_plane_event_bus_arn == null ? "" : var.control_plane_event_bus_arn
+      RATE_CARD_JSON                = var.rate_card_json == null ? "" : var.rate_card_json
+      TENANT_CAPS_JSON              = var.tenant_caps_json == null ? "" : var.tenant_caps_json
     }
   }
 

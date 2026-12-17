@@ -9,6 +9,8 @@ import {
 import {
   DEFAULT_RATE_CARD,
   EVENT_SOURCE,
+  IDENTIFIER_PATTERN,
+  PERIOD_PATTERN,
   ReserveRequestSchema,
   SettleRequestSchema,
   applyRunCapDefault,
@@ -23,6 +25,7 @@ import {
   requestFingerprint,
   reservationIdFor,
   shouldRetryAfterReclaim,
+  softWarnHeadroom,
   systemClock,
   createRandomIdGenerator,
   type BudgetRepositoryPort,
@@ -109,6 +112,14 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
   }
 
   async getStatus(tenantId: string, period: string): Promise<StatusResult> {
+    if (!IDENTIFIER_PATTERN.test(tenantId) || !PERIOD_PATTERN.test(period)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        error: "VALIDATION_ERROR",
+        body: { error: "VALIDATION_ERROR", tenantId, period },
+      };
+    }
     const item = await this.getItem(tenantPk(tenantId), capSk(period));
     if (!item) {
       return {
@@ -153,7 +164,11 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     };
   }
 
-  private async reservePrepared(prepared: ReserveRequest, retried: boolean): Promise<ReserveResult> {
+  private async reservePrepared(
+    prepared: ReserveRequest,
+    retried: boolean,
+    reusedWindow?: string[],
+  ): Promise<ReserveResult> {
     const ctx = this.engine(prepared.tenantId);
     const primary = quotePrimary(prepared, ctx.rateCard);
     if (primary === undefined) {
@@ -170,8 +185,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       ? reservationIdFor(prepared.tenantId, prepared.idempotencyKey)
       : this.ids.newReservationId();
 
-    let window: string[] | undefined;
-    if (loopApplies(prepared.stepFingerprint) && prepared.runId) {
+    let window = reusedWindow;
+    if (window === undefined && loopApplies(prepared.stepFingerprint) && prepared.runId) {
       const run = await this.getItem(runPk(prepared.tenantId, prepared.runId), META_SK);
       const recent = strings(run?.recentFingerprints);
       const verdict = evaluateLoop(recent, prepared.stepFingerprint, prepared.maxIdenticalStepRepeats);
@@ -212,11 +227,11 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     if (primaryResult.kind === "validation" || primaryResult.kind === "unknown") {
       return internal();
     }
-    if (primaryResult.kind === "run") return this.runDenied(prepared, primary);
+    if (primaryResult.kind === "run") return await this.runDenied(prepared, primary);
     if (!retried) {
       const reclaimed = await this.reclaimExpired(prepared.tenantId, ctx);
       if (shouldRetryAfterReclaim(reclaimed.reclaimedCount, reclaimed.racedCount)) {
-        return this.reservePrepared(prepared, true);
+        return this.reservePrepared(prepared, true, window);
       }
     }
     return this.fallbackOrDeny(prepared, ctx, reservationId, fingerprint, primary, window);
@@ -280,7 +295,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         if (fallbackResult.kind === "idempotency") {
           return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId);
         }
-        if (fallbackResult.kind === "run") return this.runDenied(prepared, fallbackEst);
+        if (fallbackResult.kind === "run") return await this.runDenied(prepared, fallbackEst);
       }
     }
     const events = await this.maybeBreach(prepared.tenantId, ctx, primary);
@@ -363,7 +378,11 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     };
   }
 
-  private runDenied(prepared: ReserveRequest, est: number): ReserveResult {
+  private async runDenied(prepared: ReserveRequest, est: number): Promise<ReserveResult> {
+    const run =
+      prepared.runId === undefined
+        ? undefined
+        : await this.getItem(runPk(prepared.tenantId, prepared.runId), META_SK);
     return {
       ok: false,
       httpStatus: 429,
@@ -372,9 +391,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         error: "RUN_BUDGET_EXCEEDED",
         tenantId: prepared.tenantId,
         runId: prepared.runId ?? null,
-        hardCapMicroUsd: prepared.runHardCapMicroUsd ?? 0,
-        spentMicroUsd: 0,
-        reservedMicroUsd: 0,
+        hardCapMicroUsd: num(run ?? {}, "hardCapMicroUsd") ?? prepared.runHardCapMicroUsd ?? 0,
+        spentMicroUsd: num(run ?? {}, "spentMicroUsd") ?? 0,
+        reservedMicroUsd: num(run ?? {}, "reservedMicroUsd") ?? 0,
         requestedMicroUsd: est,
       },
       events: [],
@@ -397,7 +416,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
   }): TransactWriteCommandInput {
     const { ctx, prepared, est } = input;
     const nowIso = ctx.now.toISOString();
-    const names: Record<string, string> = { "#status": "status" };
+    const names: Record<string, string> = { "#status": "status", "#ttl": "ttl" };
     const values: Record<string, unknown> = {
       ":est": est,
       ":zero": 0,
@@ -409,19 +428,27 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     let update: string;
     if (ctx.seedCap > 0) {
       values[":seedCap"] = ctx.seedCap;
-      condition = input.allowThrottled
-        ? "(attribute_not_exists(#status) OR #status = :active OR #status = :throttled) AND (if_not_exists(spentMicroUsd, :zero) + if_not_exists(reservedMicroUsd, :zero) + :est) <= if_not_exists(hardCapMicroUsd, :seedCap)"
-        : "(attribute_not_exists(#status) OR #status = :active) AND (if_not_exists(spentMicroUsd, :zero) + if_not_exists(reservedMicroUsd, :zero) + :est) <= if_not_exists(hardCapMicroUsd, :seedCap)";
+      const statusOk = input.allowThrottled
+        ? "(attribute_not_exists(#status) OR #status = :active OR #status = :throttled)"
+        : "(attribute_not_exists(#status) OR #status = :active)";
       if (input.allowThrottled) values[":throttled"] = "THROTTLED";
+      // First write may omit headroom only when the seed itself covers :est.
+      const headroomOk =
+        est <= ctx.seedCap
+          ? "(attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
+          : "headroomMicroUsd >= :est";
+      condition = `${statusOk} AND ${headroomOk}`;
+      values[":warnAt"] = softWarnHeadroom(ctx.seedCap, ctx.softWarnPct);
       update =
-        "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :seedCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, #status = if_not_exists(#status, :active), softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
+        "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :seedCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, headroomMicroUsd = if_not_exists(headroomMicroUsd, :seedCap) - :est, softWarnHeadroomMicroUsd = if_not_exists(softWarnHeadroomMicroUsd, :warnAt), #status = if_not_exists(#status, :active), softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
     } else {
-      condition = input.allowThrottled
-        ? "attribute_exists(PK) AND (#status = :active OR #status = :throttled) AND (spentMicroUsd + reservedMicroUsd + :est) <= hardCapMicroUsd"
-        : "attribute_exists(PK) AND #status = :active AND (spentMicroUsd + reservedMicroUsd + :est) <= hardCapMicroUsd";
+      const statusOk = input.allowThrottled
+        ? "(#status = :active OR #status = :throttled)"
+        : "#status = :active";
       if (input.allowThrottled) values[":throttled"] = "THROTTLED";
+      condition = `attribute_exists(PK) AND ${statusOk} AND headroomMicroUsd >= :est`;
       update =
-        "SET spentMicroUsd = spentMicroUsd, reservedMicroUsd = reservedMicroUsd + :est, updatedAt = :now";
+        "SET reservedMicroUsd = reservedMicroUsd + :est, headroomMicroUsd = headroomMicroUsd - :est, softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
     }
     if (ctx.seedFallback) {
       values[":seedFallback"] = ctx.seedFallback;
@@ -470,6 +497,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       ],
     };
     if (prepared.runId !== undefined && prepared.runHardCapMicroUsd !== undefined) {
+      const runNames: Record<string, string> = { "#ttl": "ttl" };
       const runValues: Record<string, unknown> = {
         ":est": est,
         ":zero": 0,
@@ -480,18 +508,22 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         ":runId": prepared.runId,
       };
       let runUpdate =
-        "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :runCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, lastEstInputTokens = :estInput, ttl = :runTtl, tenantId = :tenantId, runId = :runId";
+        "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :runCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, headroomMicroUsd = if_not_exists(headroomMicroUsd, :runCap) - :est, lastEstInputTokens = :estInput, #ttl = :runTtl, tenantId = :tenantId, runId = :runId";
       if (input.window) {
         runValues[":window"] = input.window;
         runUpdate += ", recentFingerprints = :window";
       }
+      const runHeadroomOk =
+        est <= prepared.runHardCapMicroUsd
+          ? "(attribute_not_exists(PK) OR attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
+          : "(attribute_exists(PK) AND headroomMicroUsd >= :est)";
       transact.TransactItems?.push({
         Update: {
           TableName: this.options.tableName,
           Key: { PK: runPk(prepared.tenantId, prepared.runId), SK: META_SK },
-          ConditionExpression:
-            "attribute_not_exists(PK) OR (if_not_exists(spentMicroUsd, :zero) + if_not_exists(reservedMicroUsd, :zero) + :est) <= if_not_exists(hardCapMicroUsd, :runCap)",
+          ConditionExpression: runHeadroomOk,
           UpdateExpression: runUpdate,
+          ExpressionAttributeNames: runNames,
           ExpressionAttributeValues: runValues,
         },
       });
@@ -533,8 +565,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
                   TableName: this.options.tableName,
                   Key: { PK: reservationPk(reservationId), SK: META_SK },
                   ConditionExpression: "#status = :open AND expiresAtEpoch <= :nowEpoch",
-                  UpdateExpression: "SET #status = :expired, ttl = :closedTtl REMOVE GSI1PK, GSI1SK",
-                  ExpressionAttributeNames: { "#status": "status" },
+                  UpdateExpression: "SET #status = :expired, #ttl = :closedTtl REMOVE GSI1PK, GSI1SK",
+                  ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
                   ExpressionAttributeValues: {
                     ":open": "OPEN",
                     ":expired": "EXPIRED",
@@ -548,7 +580,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
                   TableName: this.options.tableName,
                   Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
                   ConditionExpression: "reservedMicroUsd >= :est",
-                  UpdateExpression: "SET reservedMicroUsd = reservedMicroUsd - :est, updatedAt = :nowIso",
+                  UpdateExpression:
+                    "SET reservedMicroUsd = reservedMicroUsd - :est, headroomMicroUsd = headroomMicroUsd + :est, updatedAt = :nowIso",
                   ExpressionAttributeValues: {
                     ":est": est,
                     ":nowIso": ctx.now.toISOString(),
@@ -576,7 +609,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           TableName: this.options.tableName,
           Key: { PK: runPk(tenantId, runId), SK: META_SK },
           ConditionExpression: "attribute_exists(PK) AND reservedMicroUsd >= :est",
-          UpdateExpression: "SET reservedMicroUsd = reservedMicroUsd - :est",
+          UpdateExpression:
+            "SET reservedMicroUsd = reservedMicroUsd - :est, headroomMicroUsd = headroomMicroUsd + :est",
           ExpressionAttributeValues: { ":est": est },
         }),
       );
@@ -592,9 +626,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           TableName: this.options.tableName,
           Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
           ConditionExpression:
-            "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND (spentMicroUsd + reservedMicroUsd) * :hundred >= hardCapMicroUsd * softWarnPct",
+            "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd",
           UpdateExpression: "SET lastWarnAlertEpoch = :now",
-          ExpressionAttributeValues: { ":hundred": 100, ":now": ctx.nowEpoch },
+          ExpressionAttributeValues: { ":now": ctx.nowEpoch },
           ReturnValues: "ALL_NEW",
         }),
       );
@@ -736,12 +770,13 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const status = str(item, "status");
     const open = status === "OPEN";
     const nextStatus = request.outcome === "CANCELLED" ? "CANCELLED" : "SETTLED";
+    const refund = est - actual;
     const resUpdate = open
-      ? "SET #status = :next, actualMicroUsd = :actual, settledAt = :now, ttl = :ttl REMOVE GSI1PK, GSI1SK"
-      : "SET #status = :next, actualMicroUsd = :actual, settledAt = :now, ttl = :ttl";
+      ? "SET #status = :next, actualMicroUsd = :actual, settledAt = :now, #ttl = :ttl REMOVE GSI1PK, GSI1SK"
+      : "SET #status = :next, actualMicroUsd = :actual, settledAt = :now, #ttl = :ttl";
     const capUpdate = open
-      ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual, updatedAt = :now"
-      : "SET spentMicroUsd = spentMicroUsd + :actual, updatedAt = :now";
+      ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd + :refund, updatedAt = :now"
+      : "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual, updatedAt = :now";
     const capCondition = open ? "reservedMicroUsd >= :est" : "attribute_exists(PK)";
     const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       {
@@ -750,7 +785,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           Key: { PK: reservationPk(request.reservationId), SK: META_SK },
           ConditionExpression: open ? "#status = :open" : "#status = :expired",
           UpdateExpression: resUpdate,
-          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
           ExpressionAttributeValues: {
             ":next": nextStatus,
             ":actual": actual,
@@ -769,7 +804,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           ExpressionAttributeValues: {
             ":actual": actual,
             ":now": settledAt,
-            ...(open ? { ":est": est } : {}),
+            ...(open ? { ":est": est, ":refund": refund } : {}),
           },
         },
       },
@@ -806,9 +841,11 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           Key: { PK: runPk(tenantId, runId), SK: META_SK },
           ConditionExpression: open ? "attribute_exists(PK) AND reservedMicroUsd >= :est" : "attribute_exists(PK)",
           UpdateExpression: open
-            ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual"
-            : "SET spentMicroUsd = spentMicroUsd + :actual",
-          ExpressionAttributeValues: open ? { ":est": est, ":actual": actual } : { ":actual": actual },
+            ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd + :refund"
+            : "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual",
+          ExpressionAttributeValues: open
+            ? { ":est": est, ":actual": actual, ":refund": refund }
+            : { ":actual": actual },
         },
       });
     }
@@ -826,7 +863,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       if (!isCanceled(error)) throw error;
       const kind = classifyCancellation(error.CancellationReasons);
       if (kind === "retry" && attempt < 2) {
-        await this.sleep(attempt * 5);
+        const base = 10 * 2 ** attempt;
+        const jitter = Math.floor(Math.random() * base);
+        await this.sleep(base + jitter);
         return this.write(input, attempt + 1);
       }
       if (kind === "retry") return { ok: false, kind, reasons: error.CancellationReasons };

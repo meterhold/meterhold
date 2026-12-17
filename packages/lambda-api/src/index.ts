@@ -1,5 +1,5 @@
 import { createSpendGate } from "@spendgate/aws";
-import { rateCardFromJson } from "@spendgate/core";
+import { rateCardFromJson, tenantCapsFromJson } from "@spendgate/core";
 import { createHandler, type HandlerDeps } from "./handler.js";
 import type { HttpEvent, HttpResponse } from "./types.js";
 
@@ -11,13 +11,16 @@ let cached: ReturnType<typeof createHandler> | undefined;
 
 function defaultHandler(): ReturnType<typeof createHandler> {
   if (cached) return cached;
+  const controlPlane =
+    process.env.CONTROL_PLANE_EVENT_BUS_ARN || process.env.CONTROL_PLANE_EVENT_BUS_NAME || undefined;
   const { repo, bus } = createSpendGate({
     tableName: process.env.TABLE_NAME ?? "spendgate",
     eventBusName: process.env.EVENT_BUS_NAME ?? "spendgate",
     region: process.env.AWS_REGION ?? "us-east-1",
-    controlPlaneBusName: process.env.CONTROL_PLANE_EVENT_BUS_NAME,
+    ...(controlPlane ? { controlPlaneBusName: controlPlane } : {}),
     defaultHardCapMicroUsd: Number(process.env.DEFAULT_HARD_CAP_MICRO_USD ?? "0"),
     rateCard: rateCardFromJson(process.env.RATE_CARD_JSON),
+    tenantCaps: tenantCapsFromJson(process.env.TENANT_CAPS_JSON),
     breachAlertCooldownSeconds: Number(process.env.BREACH_ALERT_COOLDOWN_SECONDS ?? "300"),
   });
   const deps: HandlerDeps = {

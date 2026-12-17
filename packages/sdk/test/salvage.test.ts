@@ -55,4 +55,18 @@ describe("salvage-final-answer", () => {
       expect(calls.filter((call) => call.url.endsWith("/v1/reserve"))).toHaveLength(2);
     }
   });
+
+  it("surfaces a caller error thrown during the salvage turn", async () => {
+    const { client } = scripted([
+      jsonResponse(429, { error: "LOOP_DETECTED", suggestedRescueModel: "cheap" }),
+      jsonResponse(200, { ...reserveOk, approvedModel: "cheap", downgraded: true }),
+      jsonResponse(200, { receipt }),
+    ]);
+    await expect(
+      client.withCap(request, async (view) => {
+        if (view.isSalvageTurn) throw new Error("salvage callback failed");
+        return { output: "nope" };
+      }),
+    ).rejects.toThrow("salvage callback failed");
+  });
 });

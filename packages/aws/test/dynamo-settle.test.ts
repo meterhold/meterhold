@@ -38,11 +38,13 @@ describe("DynamoBudgetRepository settle", () => {
     const items = mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems;
     expect(items?.[1]?.Update?.UpdateExpression).toContain("reservedMicroUsd = reservedMicroUsd - :est");
     expect(items?.[1]?.Update?.UpdateExpression).toContain("spentMicroUsd = spentMicroUsd + :actual");
+    expect(items?.[1]?.Update?.UpdateExpression).toContain("headroomMicroUsd = headroomMicroUsd + :refund");
     expect(items?.[1]?.Update?.Key).toEqual({ PK: "TENANT#acme", SK: "CAP#2026-12" });
     expect(items?.[2]?.Put?.Item?.PK).toBe(ledgerPk("acme", "2026-12"));
     expect(items?.[3]?.Update?.ConditionExpression).toContain("reservedMicroUsd >= :est");
     expect(items?.[3]?.Update?.UpdateExpression).toContain("reservedMicroUsd = reservedMicroUsd - :est");
     expect(items?.[3]?.Update?.UpdateExpression).toContain("spentMicroUsd = spentMicroUsd + :actual");
+    expect(items?.[3]?.Update?.UpdateExpression).toContain("headroomMicroUsd = headroomMicroUsd + :refund");
   });
 
   it("adds EXPIRED actual spend without subtracting the estimate again", async () => {
@@ -52,11 +54,13 @@ describe("DynamoBudgetRepository settle", () => {
     expect(result.ok).toBe(true);
     const items = mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems;
     expect(items?.[1]?.Update?.UpdateExpression).toBe(
-      "SET spentMicroUsd = spentMicroUsd + :actual, updatedAt = :now",
+      "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual, updatedAt = :now",
     );
     expect(items?.[1]?.Update?.ConditionExpression).toBe("attribute_exists(PK)");
     expect(items?.[3]?.Update?.ConditionExpression).toBe("attribute_exists(PK)");
-    expect(items?.[3]?.Update?.UpdateExpression).toBe("SET spentMicroUsd = spentMicroUsd + :actual");
+    expect(items?.[3]?.Update?.UpdateExpression).toBe(
+      "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual",
+    );
     expect(items?.[3]?.Update?.UpdateExpression).not.toContain("reservedMicroUsd");
   });
 

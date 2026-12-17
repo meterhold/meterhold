@@ -34,6 +34,9 @@ jobs:
       - name: Build
         run: pnpm -r build
 
+      - name: Bundle Lambda
+        run: node packages/lambda-api/src/build.mjs
+
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.8
@@ -44,5 +47,8 @@ jobs:
       - name: Terraform fmt
         run: terraform -chdir=infra/terraform fmt -check
 
-      - name: Terraform validate
-        run: terraform -chdir=infra/terraform validate
+      - name: Terraform validate http_api
+        run: terraform -chdir=infra/terraform validate -var="ingress_type=http_api"
+
+      - name: Terraform validate function_url
+        run: terraform -chdir=infra/terraform validate -var="ingress_type=function_url"

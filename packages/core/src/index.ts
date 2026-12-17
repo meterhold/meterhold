@@ -45,8 +45,15 @@ export type {
   StatusResult,
 } from "./domain/types.js";
 
-export { ceilMicroUsd, estimateMicroUsd, fitsBudget, crossesSoftWarn } from "./domain/estimator.js";
+export {
+  ceilMicroUsd,
+  estimateMicroUsd,
+  fitsBudget,
+  crossesSoftWarn,
+  softWarnHeadroom,
+} from "./domain/estimator.js";
 export { DEFAULT_RATE_CARD, rateCardFromJson, lookupRate } from "./domain/rate-card.js";
+export { TenantCapsSchema, tenantCapsFromJson } from "./domain/tenant-caps.js";
 export {
   sha256Hex,
   idempotencyMaterial,

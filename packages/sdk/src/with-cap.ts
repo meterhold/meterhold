@@ -1,6 +1,6 @@
 import type { SettlementReceipt } from "@spendgate/core";
 import type { ReserveBody, ReserveResponse, SpendGateClient, UnavailablePolicy } from "./client.js";
-import { SpendGateUnavailableError, isLoopOrRunCap } from "./errors.js";
+import { SpendGateDeniedError, SpendGateUnavailableError, isLoopOrRunCap } from "./errors.js";
 import { usageFrom, type ReservationLease, type Usage } from "./lease.js";
 import { salvageReserveBody } from "./salvage.js";
 
@@ -54,7 +54,11 @@ export async function withCap<T>(
       try {
         const body = salvageReserveBody(request, error, request.fallbackModel);
         return await runReserved(client, body, fn, true);
-      } catch {
+      } catch (salvageError) {
+        // Preserve the caller's own failure during the salvage turn.
+        if (!(salvageError instanceof SpendGateDeniedError) && !(salvageError instanceof SpendGateUnavailableError)) {
+          throw salvageError;
+        }
         throw error;
       }
     }
