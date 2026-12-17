@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+/** Node's crypto. Edge runtimes should hash the same canonical JSON with Web Crypto. */
+
 export interface StepIdentity {
   toolName: string;
   canonicalArgs?: unknown;

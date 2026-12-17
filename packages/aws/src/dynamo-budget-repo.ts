@@ -1,9 +1,9 @@
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import {
   GetCommand,
   QueryCommand,
   TransactWriteCommand,
   UpdateCommand,
+  type DynamoDBDocumentClient,
   type TransactWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
 import {
@@ -68,6 +68,18 @@ export interface DynamoBudgetOptions {
   softWarnPct?: number;
   defaultRunHardCapMicroUsd?: number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+interface ReserveWrite {
+  ctx: Engine;
+  prepared: ReserveRequest;
+  reservationId: string;
+  fingerprint: string;
+  approvedModel: string;
+  est: number;
+  allowThrottled: boolean;
+  window?: string[];
+  warnAt?: number;
 }
 
 interface Engine {
@@ -208,6 +220,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       window = appendFingerprint(recent, prepared.stepFingerprint);
     }
 
+    const warnAt = await this.warnAtFor(prepared.tenantId, ctx);
     const primaryWrite = this.reserveTransact({
       ctx,
       prepared,
@@ -217,6 +230,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       est: primary,
       allowThrottled: false,
       window,
+      warnAt,
     });
     const primaryResult = await this.write(primaryWrite);
     if (primaryResult.ok) {
@@ -234,7 +248,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         return this.reservePrepared(prepared, true, window);
       }
     }
-    return this.fallbackOrDeny(prepared, ctx, reservationId, fingerprint, primary, window);
+    return this.fallbackOrDeny(prepared, ctx, reservationId, fingerprint, primary, window, warnAt);
   }
 
   private async fallbackOrDeny(
@@ -244,8 +258,26 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     fingerprint: string,
     primary: number,
     window: string[] | undefined,
+    warnAt: number | undefined,
   ): Promise<ReserveResult> {
     const cap = await this.getItem(tenantPk(prepared.tenantId), capSk(ctx.period));
+    const blocked = this.blockedCap(prepared, ctx, cap);
+    if (blocked) return blocked;
+    const downgraded = await this.writeFallback(
+      prepared,
+      ctx,
+      cap,
+      reservationId,
+      fingerprint,
+      primary,
+      window,
+      warnAt,
+    );
+    if (downgraded) return downgraded;
+    return this.budgetDenied(prepared, ctx, cap, primary);
+  }
+
+  private blockedCap(prepared: ReserveRequest, ctx: Engine, cap: Item | undefined): ReserveResult | undefined {
     if (!cap && ctx.seedCap <= 0) {
       return {
         ok: false,
@@ -255,49 +287,66 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         events: [],
       };
     }
-    const status = str(cap ?? {}, "status");
-    if (status === "FROZEN") {
-      return {
-        ok: false,
-        httpStatus: 429,
-        error: "TENANT_FROZEN",
-        body: { error: "TENANT_FROZEN", tenantId: prepared.tenantId, period: ctx.period },
-        events: [],
-      };
-    }
+    if (str(cap ?? {}, "status") !== "FROZEN") return undefined;
+    return {
+      ok: false,
+      httpStatus: 429,
+      error: "TENANT_FROZEN",
+      body: { error: "TENANT_FROZEN", tenantId: prepared.tenantId, period: ctx.period },
+      events: [],
+    };
+  }
+
+  private async writeFallback(
+    prepared: ReserveRequest,
+    ctx: Engine,
+    cap: Item | undefined,
+    reservationId: string,
+    fingerprint: string,
+    primary: number,
+    window: string[] | undefined,
+    warnAt: number | undefined,
+  ): Promise<ReserveResult | undefined> {
     const fallbackModel = this.suggest(prepared.model, ctx, str(cap ?? {}, "fallbackModel"));
+    if (!fallbackModel || fallbackModel === prepared.model) return undefined;
+    const fallbackEst = quoteModel(fallbackModel, prepared, ctx.rateCard);
     const spent = num(cap ?? {}, "spentMicroUsd") ?? 0;
     const reserved = num(cap ?? {}, "reservedMicroUsd") ?? 0;
     const hard = num(cap ?? {}, "hardCapMicroUsd") ?? ctx.seedCap;
-    if (fallbackModel && fallbackModel !== prepared.model) {
-      const fallbackEst = quoteModel(fallbackModel, prepared, ctx.rateCard);
-      const throttled = status === "THROTTLED";
-      if (
-        fallbackEst !== undefined &&
-        (throttled || fallbackEst < primary) &&
-        fitsBudget(spent, reserved, fallbackEst, hard)
-      ) {
-        const fallbackWrite = this.reserveTransact({
-          ctx,
-          prepared,
-          reservationId,
-          fingerprint,
-          approvedModel: fallbackModel,
-          est: fallbackEst,
-          allowThrottled: true,
-          window,
-        });
-        const fallbackResult = await this.write(fallbackWrite);
-        if (fallbackResult.ok) {
-          const events = await this.maybeSoftWarn(prepared.tenantId, ctx);
-          return this.reserved(prepared, ctx, reservationId, fallbackModel, fallbackEst, true, events);
-        }
-        if (fallbackResult.kind === "idempotency") {
-          return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId);
-        }
-        if (fallbackResult.kind === "run") return await this.runDenied(prepared, fallbackEst);
-      }
+    const throttled = str(cap ?? {}, "status") === "THROTTLED";
+    const eligible =
+      fallbackEst !== undefined && (throttled || fallbackEst < primary) && fitsBudget(spent, reserved, fallbackEst, hard);
+    if (!eligible || fallbackEst === undefined) return undefined;
+    const fallbackResult = await this.write(
+      this.reserveTransact({
+        ctx,
+        prepared,
+        reservationId,
+        fingerprint,
+        approvedModel: fallbackModel,
+        est: fallbackEst,
+        allowThrottled: true,
+        window,
+        warnAt,
+      }),
+    );
+    if (fallbackResult.ok) {
+      const events = await this.maybeSoftWarn(prepared.tenantId, ctx);
+      return this.reserved(prepared, ctx, reservationId, fallbackModel, fallbackEst, true, events);
     }
+    if (fallbackResult.kind === "idempotency") {
+      return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId);
+    }
+    if (fallbackResult.kind === "run") return this.runDenied(prepared, fallbackEst);
+    return undefined;
+  }
+
+  private async budgetDenied(
+    prepared: ReserveRequest,
+    ctx: Engine,
+    cap: Item | undefined,
+    primary: number,
+  ): Promise<ReserveResult> {
     const events = await this.maybeBreach(prepared.tenantId, ctx, primary);
     return {
       ok: false,
@@ -307,13 +356,22 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         error: "BUDGET_EXCEEDED",
         tenantId: prepared.tenantId,
         period: ctx.period,
-        hardCapMicroUsd: hard,
-        spentMicroUsd: spent,
-        reservedMicroUsd: reserved,
+        hardCapMicroUsd: num(cap ?? {}, "hardCapMicroUsd") ?? ctx.seedCap,
+        spentMicroUsd: num(cap ?? {}, "spentMicroUsd") ?? 0,
+        reservedMicroUsd: num(cap ?? {}, "reservedMicroUsd") ?? 0,
         requestedMicroUsd: primary,
       },
       events,
     };
+  }
+
+  private async warnAtFor(tenantId: string, ctx: Engine): Promise<number | undefined> {
+    if (ctx.seedCap > 0) return softWarnHeadroom(ctx.seedCap, ctx.softWarnPct);
+    const cap = await this.getItem(tenantPk(tenantId), capSk(ctx.period));
+    const hard = num(cap ?? {}, "hardCapMicroUsd");
+    if (hard === undefined || hard <= 0) return undefined;
+    const pct = num(cap ?? {}, "softWarnPct") ?? ctx.softWarnPct;
+    return softWarnHeadroom(hard, pct);
   }
 
   private reserved(
@@ -404,131 +462,41 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     return capFallback ?? ctx.seedFallback ?? ctx.rateCard[model]?.fallbackModel ?? null;
   }
 
-  private reserveTransact(input: {
-    ctx: Engine;
-    prepared: ReserveRequest;
-    reservationId: string;
-    fingerprint: string;
-    approvedModel: string;
-    est: number;
-    allowThrottled: boolean;
-    window?: string[];
-  }): TransactWriteCommandInput {
-    const { ctx, prepared, est } = input;
-    const nowIso = ctx.now.toISOString();
-    const names: Record<string, string> = { "#status": "status", "#ttl": "ttl" };
-    const values: Record<string, unknown> = {
-      ":est": est,
-      ":zero": 0,
-      ":active": "ACTIVE",
-      ":now": nowIso,
-      ":softWarn": ctx.softWarnPct,
-    };
-    let condition: string;
-    let update: string;
-    if (ctx.seedCap > 0) {
-      values[":seedCap"] = ctx.seedCap;
-      const statusOk = input.allowThrottled
-        ? "(attribute_not_exists(#status) OR #status = :active OR #status = :throttled)"
-        : "(attribute_not_exists(#status) OR #status = :active)";
-      if (input.allowThrottled) values[":throttled"] = "THROTTLED";
-      // First write may omit headroom only when the seed itself covers :est.
-      const headroomOk =
-        est <= ctx.seedCap
-          ? "(attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
-          : "headroomMicroUsd >= :est";
-      condition = `${statusOk} AND ${headroomOk}`;
-      values[":warnAt"] = softWarnHeadroom(ctx.seedCap, ctx.softWarnPct);
-      update =
-        "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :seedCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, headroomMicroUsd = if_not_exists(headroomMicroUsd, :seedCap) - :est, softWarnHeadroomMicroUsd = if_not_exists(softWarnHeadroomMicroUsd, :warnAt), #status = if_not_exists(#status, :active), softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
-    } else {
-      const statusOk = input.allowThrottled
-        ? "(#status = :active OR #status = :throttled)"
-        : "#status = :active";
-      if (input.allowThrottled) values[":throttled"] = "THROTTLED";
-      condition = `attribute_exists(PK) AND ${statusOk} AND headroomMicroUsd >= :est`;
-      update =
-        "SET reservedMicroUsd = reservedMicroUsd + :est, headroomMicroUsd = headroomMicroUsd - :est, softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
-    }
-    if (ctx.seedFallback) {
-      values[":seedFallback"] = ctx.seedFallback;
-      update += ", fallbackModel = if_not_exists(fallbackModel, :seedFallback)";
-    }
-    const expiresAtEpoch = ctx.nowEpoch + 900;
-    const item: Item = {
-      PK: reservationPk(input.reservationId),
-      SK: META_SK,
-      reservationId: input.reservationId,
-      tenantId: prepared.tenantId,
-      period: ctx.period,
-      requestedModel: prepared.model,
-      approvedModel: input.approvedModel,
-      estMicroUsd: est,
-      requestFingerprint: input.fingerprint,
-      status: "OPEN",
-      expiresAtEpoch,
-      ttl: Math.max(expiresAtEpoch + 3600, endOfBillingMonthEpoch(ctx.period) + 3600),
-      createdAt: nowIso,
-      GSI1PK: openGsiPk(prepared.tenantId, ctx.period),
-      GSI1SK: expiresAtEpoch,
-    };
-    if (prepared.runId) item.runId = prepared.runId;
-    if (prepared.idempotencyKey) item.idempotencyKey = prepared.idempotencyKey;
-
-    const transact: TransactWriteCommandInput = {
-      TransactItems: [
-        {
-          Update: {
-            TableName: this.options.tableName,
-            Key: { PK: tenantPk(prepared.tenantId), SK: capSk(ctx.period) },
-            ConditionExpression: condition,
-            UpdateExpression: update,
-            ExpressionAttributeNames: names,
-            ExpressionAttributeValues: values,
-          },
-        },
-        {
-          Put: {
-            TableName: this.options.tableName,
-            Item: item,
-            ConditionExpression: "attribute_not_exists(PK)",
-          },
-        },
-      ],
-    };
-    if (prepared.runId !== undefined && prepared.runHardCapMicroUsd !== undefined) {
-      const runNames: Record<string, string> = { "#ttl": "ttl" };
-      const runValues: Record<string, unknown> = {
-        ":est": est,
-        ":zero": 0,
-        ":runCap": prepared.runHardCapMicroUsd,
-        ":estInput": prepared.estimatedInputTokens,
-        ":runTtl": ctx.nowEpoch + 86_400,
-        ":tenantId": prepared.tenantId,
-        ":runId": prepared.runId,
-      };
-      let runUpdate =
-        "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :runCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, headroomMicroUsd = if_not_exists(headroomMicroUsd, :runCap) - :est, lastEstInputTokens = :estInput, #ttl = :runTtl, tenantId = :tenantId, runId = :runId";
-      if (input.window) {
-        runValues[":window"] = input.window;
-        runUpdate += ", recentFingerprints = :window";
-      }
-      const runHeadroomOk =
-        est <= prepared.runHardCapMicroUsd
-          ? "(attribute_not_exists(PK) OR attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
-          : "(attribute_exists(PK) AND headroomMicroUsd >= :est)";
-      transact.TransactItems?.push({
+  private reserveTransact(input: ReserveWrite): TransactWriteCommandInput {
+    const cap = capReserveClause(input);
+    const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
+      {
         Update: {
           TableName: this.options.tableName,
-          Key: { PK: runPk(prepared.tenantId, prepared.runId), SK: META_SK },
-          ConditionExpression: runHeadroomOk,
-          UpdateExpression: runUpdate,
-          ExpressionAttributeNames: runNames,
-          ExpressionAttributeValues: runValues,
+          Key: { PK: tenantPk(input.prepared.tenantId), SK: capSk(input.ctx.period) },
+          ConditionExpression: cap.condition,
+          UpdateExpression: cap.update,
+          ExpressionAttributeNames: cap.names,
+          ExpressionAttributeValues: cap.values,
+        },
+      },
+      {
+        Put: {
+          TableName: this.options.tableName,
+          Item: reservationItem(input),
+          ConditionExpression: "attribute_not_exists(PK)",
+        },
+      },
+    ];
+    const run = runReserveClause(input);
+    if (run && input.prepared.runId) {
+      items.push({
+        Update: {
+          TableName: this.options.tableName,
+          Key: { PK: runPk(input.prepared.tenantId, input.prepared.runId), SK: META_SK },
+          ConditionExpression: run.condition,
+          UpdateExpression: run.update,
+          ExpressionAttributeNames: run.names,
+          ExpressionAttributeValues: run.values,
         },
       });
     }
-    return transact;
+    return { TransactItems: items };
   }
 
   private async reclaimExpired(
@@ -988,4 +956,118 @@ function isConditionalFailure(error: unknown): boolean {
 
 function named(error: unknown, name: string): boolean {
   return typeof error === "object" && error !== null && "name" in error && error.name === name;
+}
+
+function statusClause(allowThrottled: boolean, seeded: boolean): string {
+  if (seeded && allowThrottled) return "(attribute_not_exists(#status) OR #status = :active OR #status = :throttled)";
+  if (seeded) return "(attribute_not_exists(#status) OR #status = :active)";
+  if (allowThrottled) return "(#status = :active OR #status = :throttled)";
+  return "#status = :active";
+}
+
+function capReserveClause(input: ReserveWrite): {
+  condition: string;
+  update: string;
+  names: Record<string, string>;
+  values: Record<string, unknown>;
+} {
+  const values: Record<string, unknown> = {
+    ":est": input.est,
+    ":zero": 0,
+    ":active": "ACTIVE",
+    ":now": input.ctx.now.toISOString(),
+    ":softWarn": input.ctx.softWarnPct,
+  };
+  if (input.allowThrottled) values[":throttled"] = "THROTTLED";
+  const seeded = input.ctx.seedCap > 0;
+  let update = seeded ? seededCapUpdate(input, values) : existingCapUpdate(input, values);
+  if (input.ctx.seedFallback) {
+    values[":seedFallback"] = input.ctx.seedFallback;
+    update += ", fallbackModel = if_not_exists(fallbackModel, :seedFallback)";
+  }
+  const condition = seeded ? seededCapCondition(input, values) : existingCapCondition(input);
+  return { condition, update, names: { "#status": "status" }, values };
+}
+
+function seededCapCondition(input: ReserveWrite, values: Record<string, unknown>): string {
+  values[":seedCap"] = input.ctx.seedCap;
+  values[":warnAt"] = input.warnAt ?? softWarnHeadroom(input.ctx.seedCap, input.ctx.softWarnPct);
+  const headroomOk =
+    input.est <= input.ctx.seedCap
+      ? "(attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
+      : "headroomMicroUsd >= :est";
+  return `${statusClause(input.allowThrottled, true)} AND ${headroomOk}`;
+}
+
+function seededCapUpdate(input: ReserveWrite, values: Record<string, unknown>): string {
+  values[":seedCap"] = input.ctx.seedCap;
+  values[":warnAt"] = input.warnAt ?? softWarnHeadroom(input.ctx.seedCap, input.ctx.softWarnPct);
+  return "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :seedCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, headroomMicroUsd = if_not_exists(headroomMicroUsd, :seedCap) - :est, softWarnHeadroomMicroUsd = if_not_exists(softWarnHeadroomMicroUsd, :warnAt), #status = if_not_exists(#status, :active), softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
+}
+
+function existingCapCondition(input: ReserveWrite): string {
+  return `attribute_exists(PK) AND ${statusClause(input.allowThrottled, false)} AND headroomMicroUsd >= :est`;
+}
+
+function existingCapUpdate(input: ReserveWrite, values: Record<string, unknown>): string {
+  let update =
+    "SET reservedMicroUsd = reservedMicroUsd + :est, headroomMicroUsd = headroomMicroUsd - :est, softWarnPct = if_not_exists(softWarnPct, :softWarn), updatedAt = :now";
+  if (input.warnAt === undefined) return update;
+  values[":warnAt"] = input.warnAt;
+  update += ", softWarnHeadroomMicroUsd = if_not_exists(softWarnHeadroomMicroUsd, :warnAt)";
+  return update;
+}
+
+function reservationItem(input: ReserveWrite): Item {
+  const expiresAtEpoch = input.ctx.nowEpoch + 900;
+  const item: Item = {
+    PK: reservationPk(input.reservationId),
+    SK: META_SK,
+    reservationId: input.reservationId,
+    tenantId: input.prepared.tenantId,
+    period: input.ctx.period,
+    requestedModel: input.prepared.model,
+    approvedModel: input.approvedModel,
+    estMicroUsd: input.est,
+    requestFingerprint: input.fingerprint,
+    status: "OPEN",
+    expiresAtEpoch,
+    ttl: Math.max(expiresAtEpoch + 3600, endOfBillingMonthEpoch(input.ctx.period) + 3600),
+    createdAt: input.ctx.now.toISOString(),
+    GSI1PK: openGsiPk(input.prepared.tenantId, input.ctx.period),
+    GSI1SK: expiresAtEpoch,
+  };
+  if (input.prepared.runId) item.runId = input.prepared.runId;
+  if (input.prepared.idempotencyKey) item.idempotencyKey = input.prepared.idempotencyKey;
+  return item;
+}
+
+function runReserveClause(input: ReserveWrite): {
+  condition: string;
+  update: string;
+  names: Record<string, string>;
+  values: Record<string, unknown>;
+} | undefined {
+  const { prepared, est, ctx } = input;
+  if (prepared.runId === undefined || prepared.runHardCapMicroUsd === undefined) return undefined;
+  const values: Record<string, unknown> = {
+    ":est": est,
+    ":zero": 0,
+    ":runCap": prepared.runHardCapMicroUsd,
+    ":estInput": prepared.estimatedInputTokens,
+    ":runTtl": ctx.nowEpoch + 86_400,
+    ":tenantId": prepared.tenantId,
+    ":runId": prepared.runId,
+  };
+  let update =
+    "SET hardCapMicroUsd = if_not_exists(hardCapMicroUsd, :runCap), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero) + :est, headroomMicroUsd = if_not_exists(headroomMicroUsd, :runCap) - :est, lastEstInputTokens = :estInput, #ttl = :runTtl, tenantId = :tenantId, runId = :runId";
+  if (input.window) {
+    values[":window"] = input.window;
+    update += ", recentFingerprints = :window";
+  }
+  const condition =
+    est <= prepared.runHardCapMicroUsd
+      ? "(attribute_not_exists(PK) OR attribute_not_exists(headroomMicroUsd) OR headroomMicroUsd >= :est)"
+      : "(attribute_exists(PK) AND headroomMicroUsd >= :est)";
+  return { condition, update, names: { "#ttl": "ttl" }, values };
 }

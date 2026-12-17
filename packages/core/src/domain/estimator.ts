@@ -22,12 +22,12 @@ export function fitsBudget(spent: number, reserved: number, est: number, hard: n
 }
 
 export function crossesSoftWarn(spent: number, reserved: number, hard: number, pct: number): boolean {
-  if (hard <= 0) return false;
+  if (hard <= 0 || pct <= 0) return false;
   return (BigInt(spent) + BigInt(reserved)) * 100n >= BigInt(hard) * BigInt(pct);
 }
 
-/** Headroom at or below this value means utilization has crossed softWarnPct. */
+/** Headroom at or below this value means utilization has crossed softWarnPct. Negative disables the alert. */
 export function softWarnHeadroom(hardCapMicroUsd: number, softWarnPct: number): number {
-  if (hardCapMicroUsd <= 0) return 0;
+  if (hardCapMicroUsd <= 0 || softWarnPct <= 0) return -1;
   return Number((BigInt(hardCapMicroUsd) * BigInt(100 - softWarnPct)) / 100n);
 }

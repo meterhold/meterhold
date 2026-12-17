@@ -78,7 +78,7 @@ Loop and run denies stay on the request. They do not page the tenant channel.
 
 ## Trust boundary
 
-spendgate stores tenant ids, model ids, token counts, and integer micro-USD. It does not store prompts, completions, tool arguments, or provider API keys. Step fingerprints are hashes computed in your process.
+spendgate stores tenant ids, model ids, token counts, and integer micro-USD. It does not store prompts, completions, tool arguments, or provider API keys. Step fingerprints are hashes computed in your process. `hashStep` uses Node's `node:crypto`; on an Edge runtime, hash that same canonical JSON with Web Crypto.
 
 There is no DynamoDB `Scan` in the runtime or in the Lambda policy. There is no Postgres, no Redis, and no customer-managed KMS key. Amounts are integers: `1 USD = 1,000,000` micro-USD.
 

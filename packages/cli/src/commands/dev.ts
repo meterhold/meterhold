@@ -20,44 +20,14 @@ export async function startDevServer(options: {
     defaultHardCapMicroUsd: options.hardCapMicroUsd ?? 500_000_000,
     rateCard: options.rateCard ?? DEFAULT_RATE_CARD,
     ids: {
-      newReservationId: () => `res_dev_${crypto.randomUUID().replace(/-/g, "")}`,
+      newReservationId: () => `res_dev_${crypto.randomUUID().replaceAll("-", "")}`,
     },
   });
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      const method = req.method ?? "GET";
-      if (method === "GET" && url.pathname === "/health") {
-        send(res, 200, { ok: true, service: "spendgate", version: "0.2.0" });
-        return;
-      }
-      const statusMatch = /^\/v1\/tenants\/([^/]+)\/status$/.exec(url.pathname);
-      if (method === "GET" && statusMatch?.[1]) {
-        const period = url.searchParams.get("period") ?? periodOf(new Date());
-        const status = await repo.getStatus(statusMatch[1], period);
-        send(res, status.httpStatus, status.body);
-        return;
-      }
-      if (method === "POST" && (url.pathname === "/v1/reserve" || url.pathname === "/v1/settle")) {
-        const raw = await readBody(req);
-        let parsed: unknown = {};
-        if (raw.length > 0) parsed = JSON.parse(raw) as unknown;
-        if (url.pathname === "/v1/reserve") {
-          const result = await repo.reserve(parsed);
-          send(res, result.httpStatus, result.ok ? publicReserve(result) : result.body);
-          return;
-        }
-        const settled = await repo.settle(parsed);
-        send(
-          res,
-          settled.httpStatus,
-          settled.ok
-            ? { status: settled.status, idempotent: settled.idempotent, receipt: settled.receipt }
-            : settled.body,
-        );
-        return;
-      }
-      send(res, 404, { error: "NOT_FOUND" });
+      const outcome = await routeDev(repo, req.method ?? "GET", url, () => readBody(req));
+      send(res, outcome.status, outcome.body);
     } catch {
       send(res, 400, { error: "VALIDATION_ERROR" });
     }
@@ -74,6 +44,45 @@ export async function startDevServer(options: {
         server.close((error) => (error ? reject(error) : resolve()));
       }),
   };
+}
+
+async function routeDev(
+  repo: InMemoryBudgetRepository,
+  method: string,
+  url: URL,
+  read: () => Promise<string>,
+): Promise<{ status: number; body: unknown }> {
+  if (method === "GET" && url.pathname === "/health") {
+    return { status: 200, body: { ok: true, service: "spendgate", version: "0.2.0" } };
+  }
+  const statusMatch = /^\/v1\/tenants\/([^/]+)\/status$/.exec(url.pathname);
+  const tenantId = statusMatch?.[1];
+  if (method === "GET" && tenantId) {
+    const period = url.searchParams.get("period") ?? periodOf(new Date());
+    const status = await repo.getStatus(tenantId, period);
+    return { status: status.httpStatus, body: status.body };
+  }
+  if (method === "POST" && (url.pathname === "/v1/reserve" || url.pathname === "/v1/settle")) {
+    return writeDev(repo, url.pathname, await read());
+  }
+  return { status: 404, body: { error: "NOT_FOUND" } };
+}
+
+async function writeDev(
+  repo: InMemoryBudgetRepository,
+  pathname: string,
+  raw: string,
+): Promise<{ status: number; body: unknown }> {
+  const parsed: unknown = raw.length > 0 ? (JSON.parse(raw) as unknown) : {};
+  if (pathname === "/v1/reserve") {
+    const result = await repo.reserve(parsed);
+    return { status: result.httpStatus, body: result.ok ? publicReserve(result) : result.body };
+  }
+  const settled = await repo.settle(parsed);
+  const body = settled.ok
+    ? { status: settled.status, idempotent: settled.idempotent, receipt: settled.receipt }
+    : settled.body;
+  return { status: settled.httpStatus, body };
 }
 
 function publicReserve(result: {

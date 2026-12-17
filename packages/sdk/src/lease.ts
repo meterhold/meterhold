@@ -51,10 +51,11 @@ export class ReservationLease implements AsyncDisposable {
       return this.#inflight ?? Promise.reject(new Error("settlement missing"));
     }
     this.#settlement = "pending";
-    const body: Record<string, unknown> =
-      action.outcome === "CANCELLED"
-        ? { reservationId: this.reservationId, outcome: "CANCELLED" }
-        : { reservationId: this.reservationId, outcome: "COMPLETED", ...(action.usage ?? {}) };
+    const body: Record<string, unknown> = {
+      reservationId: this.reservationId,
+      outcome: action.outcome === "CANCELLED" ? "CANCELLED" : "COMPLETED",
+    };
+    if (action.outcome === "COMPLETED") Object.assign(body, action.usage);
     const inflight = this.postSettle(body).then(
       (receipt) => {
         this.#settlement = "done";

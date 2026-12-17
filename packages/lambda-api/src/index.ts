@@ -9,6 +9,7 @@ export { route, MAX_BODY_BYTES } from "./router.js";
 
 let cached: ReturnType<typeof createHandler> | undefined;
 
+/** Cached for the life of the execution environment. Key and cap env changes apply on the next cold start. */
 function defaultHandler(): ReturnType<typeof createHandler> {
   if (cached) return cached;
   const controlPlane =

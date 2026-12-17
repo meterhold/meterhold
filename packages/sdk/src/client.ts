@@ -60,9 +60,9 @@ export class SpendGateClient {
     this.onDegraded = config.onDegraded;
     this.#headers = {
       "content-type": "application/json",
-      ...(config.headers ?? {}),
-      ...(config.apiKey === undefined ? {} : { "x-spendgate-key": config.apiKey }),
+      ...config.headers,
     };
+    if (config.apiKey !== undefined) this.#headers["x-spendgate-key"] = config.apiKey;
   }
 
   reserve(body: ReserveBody): Promise<ReserveResponse> {

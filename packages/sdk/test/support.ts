@@ -36,7 +36,7 @@ export const receipt = {
 
 export function clientWith(fetchImpl: typeof fetch, extra: { timeoutMs?: number; onUnavailable?: SpendGateClient["onUnavailable"]; onDegraded?: (error: Error) => void } = {}) {
   const calls: RecordedCall[] = [];
-  const wrapped: typeof fetch = async (input, init) => {
+  const wrapped: typeof fetch = (input, init) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     calls.push({ url: String(input), body });
     return fetchImpl(input, init);

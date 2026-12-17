@@ -121,6 +121,15 @@ describe("lambda handler", () => {
       }),
     );
     expect(missing.statusCode).toBe(401);
+    const oversized = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { "content-length": "99999" },
+        body: "x".repeat(16_385),
+      }),
+    );
+    expect(oversized.statusCode).toBe(401);
     const wrong = await handler(
       event({
         requestContext: { http: { method: "POST" } },

@@ -23,16 +23,21 @@ export function sharedKeysMatch(presented: string, expected: string): boolean {
   return timingSafeEqual(left, right);
 }
 
+function isHealth(event: HttpEvent): boolean {
+  const method = event.requestContext?.http?.method?.toUpperCase() ?? "";
+  return method === "GET" && (event.rawPath ?? "") === "/health";
+}
+
 export function createHandler(deps: HandlerDeps) {
   return async function handle(event: HttpEvent): Promise<HandlerResponse> {
-    const routed = route(event);
-    if (routed.kind === "error") return json(routed.status, routed.body);
-    if (routed.kind !== "health" && deps.sharedKey) {
+    if (!isHealth(event) && deps.sharedKey) {
       const presented = header(event, "x-spendgate-key");
       if (!presented || !sharedKeysMatch(presented, deps.sharedKey)) {
         return json(401, { error: "UNAUTHORIZED" });
       }
     }
+    const routed = route(event);
+    if (routed.kind === "error") return json(routed.status, routed.body);
     if (routed.kind === "health") {
       return json(200, { ok: true, service: "spendgate", version: SERVICE_VERSION });
     }

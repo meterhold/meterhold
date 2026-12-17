@@ -49,7 +49,7 @@ export function canonicalFingerprintPayload(input: FingerprintInput): Record<str
 }
 
 function stableStringify(payload: Record<string, string | number>): string {
-  const keys = Object.keys(payload).sort();
+  const keys = Object.keys(payload).sort((left, right) => left.localeCompare(right, "en"));
   const ordered: Record<string, string | number> = {};
   for (const key of keys) {
     const value = payload[key];
