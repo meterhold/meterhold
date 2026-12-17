@@ -1,0 +1,174 @@
+export type TenantStatus = "ACTIVE" | "THROTTLED" | "FROZEN";
+export type ReservationStatus = "OPEN" | "SETTLED" | "CANCELLED" | "EXPIRED";
+export type SettlementOutcome = "COMPLETED" | "CANCELLED";
+export type LoopPattern = "IDENTICAL_RETRY" | "PING_PONG";
+
+export type SpendGateErrorCode =
+  | "UNKNOWN_MODEL"
+  | "VALIDATION_ERROR"
+  | "UNAUTHORIZED"
+  | "TENANT_CAP_NOT_FOUND"
+  | "RESERVATION_NOT_FOUND"
+  | "IDEMPOTENCY_CONFLICT"
+  | "PAYLOAD_TOO_LARGE"
+  | "BUDGET_EXCEEDED"
+  | "RUN_BUDGET_EXCEEDED"
+  | "LOOP_DETECTED"
+  | "TENANT_FROZEN"
+  | "INTERNAL";
+
+export interface TokenCounts {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+}
+
+export interface RateCardEntry {
+  inputMicroUsdPer1M: number;
+  outputMicroUsdPer1M: number;
+  cacheReadMicroUsdPer1M: number;
+  cacheWriteMicroUsdPer1M: number;
+  reasoningMicroUsdPer1M: number;
+  fallbackModel?: string;
+}
+
+export type RateCard = Record<string, RateCardEntry>;
+
+export interface DomainEvent {
+  source: "compositelogic.spendgate";
+  detailType: "BudgetBreached" | "BudgetThresholdReached";
+  detail: Record<string, unknown>;
+}
+
+export interface CapRecord {
+  tenantId: string;
+  period: string;
+  hardCapMicroUsd: number;
+  spentMicroUsd: number;
+  reservedMicroUsd: number;
+  fallbackModel?: string;
+  status: TenantStatus;
+  softWarnPct: number;
+  lastBreachAlertEpoch?: number;
+  lastWarnAlertEpoch?: number;
+  updatedAt: string;
+}
+
+export interface ReservationRecord {
+  reservationId: string;
+  tenantId: string;
+  period: string;
+  requestedModel: string;
+  approvedModel: string;
+  estMicroUsd: number;
+  requestFingerprint: string;
+  runId?: string;
+  actualMicroUsd?: number;
+  status: ReservationStatus;
+  expiresAtEpoch: number;
+  ttl: number;
+  createdAt: string;
+  settledAt?: string;
+  idempotencyKey?: string;
+}
+
+export interface RunRecord {
+  tenantId: string;
+  runId: string;
+  hardCapMicroUsd: number;
+  spentMicroUsd: number;
+  reservedMicroUsd: number;
+  recentFingerprints: string[];
+  lastEstInputTokens?: number;
+  ttl: number;
+}
+
+export interface LedgerRecord {
+  pk: string;
+  sk: string;
+  reservationId: string;
+  tenantId: string;
+  period: string;
+  requestedModel: string;
+  approvedModel: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  estMicroUsd: number;
+  actualMicroUsd: number;
+  outcome: SettlementOutcome;
+  createdAt: string;
+}
+
+export interface SettlementReceipt {
+  reservationId: string;
+  tenantId: string;
+  period: string;
+  requestedModel: string;
+  approvedModel: string;
+  actualMicroUsd: number;
+  settledAt: string;
+}
+
+export interface ReserveSuccess {
+  ok: true;
+  httpStatus: 200;
+  reservationId: string;
+  tenantId: string;
+  period: string;
+  requestedModel: string;
+  approvedModel: string;
+  estMicroUsd: number;
+  downgraded: boolean;
+  expiresAt: string;
+  idempotent: boolean;
+  events: DomainEvent[];
+}
+
+export interface ReserveFailure {
+  ok: false;
+  httpStatus: 400 | 404 | 409 | 429 | 500;
+  error: SpendGateErrorCode;
+  body: Record<string, unknown>;
+  events: DomainEvent[];
+}
+
+export type ReserveResult = ReserveSuccess | ReserveFailure;
+
+export interface SettleSuccess {
+  ok: true;
+  httpStatus: 200;
+  idempotent: boolean;
+  status: "SETTLED" | "CANCELLED";
+  receipt: SettlementReceipt;
+}
+
+export interface SettleFailure {
+  ok: false;
+  httpStatus: 400 | 404 | 500;
+  error: SpendGateErrorCode;
+  body: Record<string, unknown>;
+}
+
+export type SettleResult = SettleSuccess | SettleFailure;
+
+export interface TenantStatusBody {
+  tenantId: string;
+  period: string;
+  hardCapMicroUsd: number;
+  spentMicroUsd: number;
+  reservedMicroUsd: number;
+  remainingMicroUsd: number;
+  status: TenantStatus;
+  fallbackModel?: string;
+}
+
+export type StatusResult =
+  | { ok: true; httpStatus: 200; body: TenantStatusBody }
+  | { ok: false; httpStatus: 400 | 404; error: SpendGateErrorCode; body: Record<string, unknown> };
+
+export const EVENT_SOURCE = "compositelogic.spendgate" as const;
