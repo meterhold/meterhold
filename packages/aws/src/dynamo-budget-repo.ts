@@ -93,9 +93,19 @@ interface Engine {
   softWarnPct: number;
 }
 
+interface WarnMemory {
+  alreadyWarned: boolean;
+  headroomMicroUsd: number;
+  softWarnHeadroomMicroUsd: number;
+  hardCapMicroUsd: number;
+  refreshedAtEpoch: number;
+}
+
 export class DynamoBudgetRepository implements BudgetRepositoryPort {
   private readonly ids: IdGeneratorPort;
   private readonly sleep: (ms: number) => Promise<void>;
+  /** Process-local. A cold start probes again. It never authorizes spend. */
+  private readonly warnMemory = new Map<string, WarnMemory>();
 
   constructor(private readonly options: DynamoBudgetOptions) {
     this.ids = options.ids ?? createRandomIdGenerator();
@@ -234,7 +244,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     });
     const primaryResult = await this.write(primaryWrite);
     if (primaryResult.ok) {
-      const events = await this.maybeSoftWarn(prepared.tenantId, ctx);
+      const events = await this.maybeSoftWarn(prepared.tenantId, ctx, primary);
       return this.reserved(prepared, ctx, reservationId, prepared.model, primary, false, events);
     }
     if (primaryResult.kind === "idempotency") return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId);
@@ -332,7 +342,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       }),
     );
     if (fallbackResult.ok) {
-      const events = await this.maybeSoftWarn(prepared.tenantId, ctx);
+      const events = await this.maybeSoftWarn(prepared.tenantId, ctx, fallbackEst);
       return this.reserved(prepared, ctx, reservationId, fallbackModel, fallbackEst, true, events);
     }
     if (fallbackResult.kind === "idempotency") {
@@ -617,7 +627,12 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     }
   }
 
-  private async maybeSoftWarn(tenantId: string, ctx: Engine): Promise<DomainEvent[]> {
+  private async maybeSoftWarn(tenantId: string, ctx: Engine, est: number): Promise<DomainEvent[]> {
+    const key = warnKey(tenantId, ctx.period);
+    if (this.skipSoftWarn(key, ctx.nowEpoch, est)) {
+      this.debitWarnHeadroom(key, est);
+      return [];
+    }
     try {
       const updated = await this.options.doc.send(
         new UpdateCommand({
@@ -628,8 +643,10 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           UpdateExpression: "SET lastWarnAlertEpoch = :now",
           ExpressionAttributeValues: { ":now": ctx.nowEpoch },
           ReturnValues: "ALL_NEW",
+          ReturnValuesOnConditionCheckFailure: "ALL_OLD",
         }),
       );
+      this.warnMemory.set(key, warnedMemory(ctx.nowEpoch));
       const attrs = updated.Attributes ?? {};
       return [
         {
@@ -647,8 +664,46 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       ];
     } catch (error) {
       if (!isConditionalFailure(error)) return [];
+      this.rememberWarnFailure(key, ctx.nowEpoch, conditionalItem(error));
       return [];
     }
+  }
+
+  private skipSoftWarn(key: string, nowEpoch: number, est: number): boolean {
+    const cached = this.warnMemory.get(key);
+    if (!cached) return false;
+    if (cached.alreadyWarned) return true;
+    const projected = cached.headroomMicroUsd - est;
+    if (projected <= cached.softWarnHeadroomMicroUsd) return false;
+    const hard = cached.hardCapMicroUsd;
+    const utilization = hard > 0 ? (hard - projected) / hard : 1;
+    const ttlSeconds = utilization < 0.6 ? 60 : 10;
+    return nowEpoch - cached.refreshedAtEpoch < ttlSeconds;
+  }
+
+  private debitWarnHeadroom(key: string, est: number): void {
+    const cached = this.warnMemory.get(key);
+    if (!cached || cached.alreadyWarned) return;
+    this.warnMemory.set(key, { ...cached, headroomMicroUsd: cached.headroomMicroUsd - est });
+  }
+
+  private rememberWarnFailure(key: string, nowEpoch: number, item: Item | undefined): void {
+    if (!item) return;
+    if (num(item, "lastWarnAlertEpoch") !== undefined) {
+      this.warnMemory.set(key, warnedMemory(nowEpoch));
+      return;
+    }
+    const headroom = num(item, "headroomMicroUsd");
+    const warnAt = num(item, "softWarnHeadroomMicroUsd");
+    const hard = num(item, "hardCapMicroUsd");
+    if (headroom === undefined || warnAt === undefined || hard === undefined) return;
+    this.warnMemory.set(key, {
+      alreadyWarned: false,
+      headroomMicroUsd: headroom,
+      softWarnHeadroomMicroUsd: warnAt,
+      hardCapMicroUsd: hard,
+      refreshedAtEpoch: nowEpoch,
+    });
   }
 
   private async maybeBreach(tenantId: string, ctx: Engine, requested: number): Promise<DomainEvent[]> {
@@ -983,6 +1038,27 @@ function isCanceled(error: unknown): error is { CancellationReasons?: Cancellati
 
 function isConditionalFailure(error: unknown): boolean {
   return named(error, "ConditionalCheckFailedException") || named(error, "TransactionCanceledException");
+}
+
+function warnKey(tenantId: string, period: string): string {
+  return `${tenantId}#${period}`;
+}
+
+function warnedMemory(nowEpoch: number): WarnMemory {
+  return {
+    alreadyWarned: true,
+    headroomMicroUsd: 0,
+    softWarnHeadroomMicroUsd: 0,
+    hardCapMicroUsd: 0,
+    refreshedAtEpoch: nowEpoch,
+  };
+}
+
+function conditionalItem(error: unknown): Item | undefined {
+  if (typeof error !== "object" || error === null || !("Item" in error)) return undefined;
+  const item = error.Item;
+  if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
+  return item as Item;
 }
 
 function named(error: unknown, name: string): boolean {

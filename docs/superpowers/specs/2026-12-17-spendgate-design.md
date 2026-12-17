@@ -291,7 +291,7 @@ Prices are integer micro-USD per 1,000,000 tokens. Defaults are list-price-shape
    4. `TransactionConflict`, `ThrottlingError`, or `ProvisionedThroughputExceeded` → bounded jittered retry. `ValidationError` → `500 INTERNAL`.
 5. **Fallback.** Consistent `GetItem` of the cap. Missing and `seedCap == 0` → `404 TENANT_CAP_NOT_FOUND`. `FROZEN` → `429 TENANT_FROZEN` with no `BudgetBreached`. Resolve `fallbackModel` from the cap, the static seed, then the rate card. When a fallback exists and (`status == THROTTLED` or `fallbackEst < primaryEst`) and the fallback fits, transact again allowing `ACTIVE` or `THROTTLED`, with `approvedModel = fallbackModel` and `estMicroUsd = fallbackEst`. The stored fingerprint remains the raw pre-downgrade fingerprint. Response `200` includes `downgraded: true`.
 6. **Deny.** `429 BUDGET_EXCEEDED` plus a conditional cooldown update of `lastBreachAlertEpoch`. Only the winner of the 300s window emits `BudgetBreached`. Bus errors are logged and never block the `429`.
-7. **Soft-warn.** After a non-idempotent commit, if `(spent + reserved) * 100 >= hardCap * softWarnPct` and `lastWarnAlertEpoch` is absent, set it and emit `BudgetThresholdReached` once.
+7. **Soft-warn.** After a non-idempotent commit, if `(spent + reserved) * 100 >= hardCap * softWarnPct` and `lastWarnAlertEpoch` is absent, set it and emit `BudgetThresholdReached` once. The DynamoDB adapter may skip that extra `UpdateItem` inside one process: permanently after `ALL_OLD` shows `lastWarnAlertEpoch`, otherwise while a local headroom estimate stays above the warn line. Refresh is 60 seconds below 60% utilization and 10 seconds from 60% until the line. A reserve that would cross the line probes immediately. The cache never authorizes spend. A cold start probes again.
 
 ```mermaid
 flowchart TD
@@ -408,7 +408,7 @@ Provider `hashicorp/aws` `>= 5.0, < 7.0`. Terraform `>= 1.7`.
 
 `function_url.tf` (only when `ingress_type = function_url`) sets `authorization_type` from `api_auth_mode` and grants **both** `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction` (`invoked_via_function_url = true`). `api_gateway.tf` is created only for `http_api`.
 
-Lambda: `architectures = ["arm64"]`, `runtime = nodejs22.x`, 14-day log retention, `NODE_OPTIONS=--enable-source-maps`.
+Lambda: `architectures = ["arm64"]`, `runtime = nodejs22.x`, 14-day log retention. The zip contains `index.mjs` only, so `NODE_OPTIONS=--enable-source-maps` is not set.
 
 IAM on the function role, and nothing broader:
 
