@@ -110,7 +110,7 @@ describe.skipIf(!endpoint)("DynamoDB Local expression parsing", () => {
     expect(denied.ok).toBe(true);
     const over = await repo.reserve({
       tenantId: "tight",
-      model: "flagship",
+      model: "cheap",
       maxOutputTokens: 1,
       estMicroUsd: 1,
       idempotencyKey: "over",
