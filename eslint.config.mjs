@@ -1,0 +1,77 @@
+import tseslint from "typescript-eslint";
+
+export default tseslint.config(
+  {
+    ignores: [
+      "**/dist/**",
+      "**/node_modules/**",
+      "**/.terraform/**",
+      "**/coverage/**",
+    ],
+  },
+  ...tseslint.configs.recommended,
+  {
+    files: ["**/*.ts"],
+    rules: {
+      "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/consistent-type-imports": "error",
+      "@typescript-eslint/no-unused-vars": [
+        "error",
+        { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
+      ],
+    },
+  },
+  {
+    files: ["packages/core/**/*.ts"],
+    rules: {
+      "no-restricted-globals": [
+        "error",
+        {
+          name: "fetch",
+          message: "@spendgate/core cannot use fetch",
+        },
+      ],
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "node:http",
+              message: "@spendgate/core cannot import node:http",
+            },
+            {
+              name: "node:https",
+              message: "@spendgate/core cannot import node:https",
+            },
+            {
+              name: "undici",
+              message: "@spendgate/core cannot import undici",
+            },
+          ],
+          patterns: [
+            {
+              group: ["@aws-sdk/*"],
+              message: "@spendgate/core cannot import @aws-sdk/*",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["packages/sdk/**/*.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["@aws-sdk/*"],
+              message: "@spendgate/sdk cannot import @aws-sdk/*",
+            },
+          ],
+        },
+      ],
+    },
+  },
+);
