@@ -29,6 +29,8 @@ override.tf.json
 *_override.tf.json
 .terraformrc
 terraform.rc
+infra/terraform/build/lambda.zip
+infra/terraform/build/index.mjs.map
 
 # OS & editor
 .DS_Store

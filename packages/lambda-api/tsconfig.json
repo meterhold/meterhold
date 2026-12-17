@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@spendgate/core": ["../core/src/index.ts"],
+      "@spendgate/aws": ["../aws/src/index.ts"]
+    }
+  },
+  "include": ["src", "test"]
+}
