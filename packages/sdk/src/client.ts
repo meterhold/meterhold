@@ -4,8 +4,19 @@ import { withCap, type CapFnResult, type CapRequest, type CapSuccess, type Lease
 
 export type UnavailablePolicy = "fail-closed" | "fail-open" | { fallbackModel: string };
 
+export type TransportResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; code: string; status: number; body: Record<string, unknown> };
+
+/** In-process or any non-HTTP caller. The AWS package's inProcessTransport returns this shape. */
+export interface SpendGateTransport {
+  reserve(body: ReserveBody): Promise<TransportResult<ReserveResponse>>;
+  settle(body: Record<string, unknown>): Promise<TransportResult<SettlementReceipt>>;
+}
+
 export interface SpendGateClientConfig {
-  endpoint: string;
+  endpoint?: string;
+  transport?: SpendGateTransport;
   apiKey?: string;
   timeoutMs?: number;
   headers?: Record<string, string>;
@@ -50,10 +61,15 @@ export class SpendGateClient {
   readonly #fetch: typeof fetch;
   readonly #endpoint: string;
   readonly #headers: Record<string, string>;
+  readonly #transport: SpendGateTransport | undefined;
 
   constructor(config: SpendGateClientConfig) {
+    if (!config.transport && (config.endpoint === undefined || config.endpoint.length === 0)) {
+      throw new Error("SpendGateClient requires an endpoint or a transport");
+    }
+    this.#transport = config.transport;
     this.#fetch = config.fetchImpl ?? fetch;
-    this.#endpoint = config.endpoint.replace(/\/$/, "");
+    this.#endpoint = (config.endpoint ?? "").replace(/\/$/, "");
     this.timeoutMs = config.timeoutMs ?? 3000;
     this.onUnavailable = config.onUnavailable ?? "fail-closed";
     this.onDegraded = config.onDegraded;
@@ -65,10 +81,12 @@ export class SpendGateClient {
   }
 
   reserve(body: ReserveBody): Promise<ReserveResponse> {
+    if (this.#transport) return this.#invoke(() => this.#transport!.reserve(body));
     return this.#request<ReserveResponse>("/v1/reserve", body);
   }
 
   settle(body: Record<string, unknown>): Promise<SettlementReceipt> {
+    if (this.#transport) return this.#invoke(() => this.#transport!.settle(body));
     return this.#request<{ receipt?: SettlementReceipt } & SettlementReceipt>("/v1/settle", body).then(
       (payload) => payload.receipt ?? payload,
     );
@@ -95,6 +113,32 @@ export class SpendGateClient {
       settledAt: new Date(0).toISOString(),
     };
     return new ReservationLease("res_unavailable", model, downgraded, async () => receipt);
+  }
+
+  async #invoke<T>(run: () => Promise<TransportResult<T>>): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const result = await Promise.race([
+        run(),
+        new Promise<never>((_resolve, reject) => {
+          controller.signal.addEventListener("abort", () => {
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          });
+        }),
+      ]);
+      if (!result.ok) {
+        if (result.status >= 500) throw new SpendGateUnavailableError(result.code, result.status, result.body);
+        throw new SpendGateDeniedError(result.code, result.status, result.body);
+      }
+      return result.value;
+    } catch (error) {
+      if (error instanceof SpendGateDeniedError || error instanceof SpendGateUnavailableError) throw error;
+      const aborted = error instanceof Error && error.name === "AbortError";
+      throw new SpendGateUnavailableError(aborted ? "TIMEOUT" : "UNAVAILABLE", 0, {});
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async #request<T>(path: string, body: unknown): Promise<T> {
