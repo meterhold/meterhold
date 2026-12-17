@@ -1,0 +1,31 @@
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { RateCardSchema } from "@spendgate/core";
+import { describe, expect, it } from "vitest";
+import { init } from "../src/commands/init.js";
+
+describe("spendgate init", () => {
+  it("writes a schema-valid config and tfvars", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "spendgate-init-"));
+    await init({ dir });
+    const config = JSON.parse(await readFile(path.join(dir, "spendgate.config.json"), "utf8")) as {
+      defaultHardCapMicroUsd: number;
+      tenants: Record<string, unknown>;
+      rateCard: unknown;
+    };
+    expect(config.defaultHardCapMicroUsd).toBe(500_000_000);
+    expect(config.tenants).toEqual({});
+    expect(RateCardSchema.safeParse(config.rateCard).success).toBe(true);
+    const tfvars = JSON.parse(await readFile(path.join(dir, "spendgate.auto.tfvars.json"), "utf8")) as {
+      environment: string;
+      default_hard_cap_usd: number;
+      ingress_type: string;
+      control_plane_event_bus_arn: string | null;
+    };
+    expect(tfvars.environment).toBe("dev");
+    expect(tfvars.default_hard_cap_usd).toBe(500);
+    expect(tfvars.ingress_type).toBe("http_api");
+    expect(tfvars.control_plane_event_bus_arn).toBeNull();
+  });
+});

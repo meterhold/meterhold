@@ -2,6 +2,9 @@
   "name": "spendgate",
   "version": "0.2.0",
   "type": "module",
+  "bin": {
+    "spendgate": "./dist/index.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -11,6 +14,17 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": ["dist"],
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch-logs": "^3.716.0",
+    "@aws-sdk/client-dynamodb": "^3.716.0",
+    "@aws-sdk/client-ec2": "^3.716.0",
+    "@aws-sdk/client-wafv2": "^3.716.0",
+    "@aws-sdk/lib-dynamodb": "^3.716.0",
+    "@spendgate/core": "workspace:*"
+  },
+  "devDependencies": {
+    "aws-sdk-client-mock": "^4.1.0"
+  },
   "scripts": {
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
