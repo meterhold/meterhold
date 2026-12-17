@@ -12,10 +12,17 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": ["dist"],
+  "dependencies": {
+    "@spendgate/aws": "workspace:*",
+    "@spendgate/core": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2"
+  },
   "scripts": {
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "node src/build.mjs"
   }
 }
