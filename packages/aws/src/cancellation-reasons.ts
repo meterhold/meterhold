@@ -14,15 +14,13 @@ export function classifyCancellation(reasons: readonly CancellationReason[] | un
   if (codeAt(1) === "ConditionalCheckFailed") return "idempotency";
   if (codeAt(0) === "ConditionalCheckFailed") return "cap";
   if (codeAt(2) === "ConditionalCheckFailed") return "run";
-  const codes = (reasons ?? []).map((reason) => reason.Code).filter((code): code is string => code !== undefined);
-  if (
-    codes.includes("TransactionConflict") ||
-    codes.includes("ThrottlingError") ||
-    codes.includes("ProvisionedThroughputExceeded")
-  ) {
+  const codes = new Set(
+    (reasons ?? []).map((reason) => reason.Code).filter((code): code is string => code !== undefined),
+  );
+  if (codes.has("TransactionConflict") || codes.has("ThrottlingError") || codes.has("ProvisionedThroughputExceeded")) {
     return "retry";
   }
-  if (codes.includes("ValidationError")) return "validation";
+  if (codes.has("ValidationError")) return "validation";
   return "unknown";
 }
 

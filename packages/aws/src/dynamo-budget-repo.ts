@@ -263,7 +263,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const cap = await this.getItem(tenantPk(prepared.tenantId), capSk(ctx.period));
     const blocked = this.blockedCap(prepared, ctx, cap);
     if (blocked) return blocked;
-    const downgraded = await this.writeFallback(
+    const downgraded = await this.writeFallback({
       prepared,
       ctx,
       cap,
@@ -272,7 +272,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       primary,
       window,
       warnAt,
-    );
+    });
     if (downgraded) return downgraded;
     return this.budgetDenied(prepared, ctx, cap, primary);
   }
@@ -297,16 +297,17 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     };
   }
 
-  private async writeFallback(
-    prepared: ReserveRequest,
-    ctx: Engine,
-    cap: Item | undefined,
-    reservationId: string,
-    fingerprint: string,
-    primary: number,
-    window: string[] | undefined,
-    warnAt: number | undefined,
-  ): Promise<ReserveResult | undefined> {
+  private async writeFallback(input: {
+    prepared: ReserveRequest;
+    ctx: Engine;
+    cap: Item | undefined;
+    reservationId: string;
+    fingerprint: string;
+    primary: number;
+    window: string[] | undefined;
+    warnAt: number | undefined;
+  }): Promise<ReserveResult | undefined> {
+    const { prepared, ctx, cap, reservationId, fingerprint, primary, window, warnAt } = input;
     const fallbackModel = this.suggest(prepared.model, ctx, str(cap ?? {}, "fallbackModel"));
     if (!fallbackModel || fallbackModel === prepared.model) return undefined;
     const fallbackEst = quoteModel(fallbackModel, prepared, ctx.rateCard);

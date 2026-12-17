@@ -513,14 +513,17 @@ function loopWindow(
 
 function fallbackReserve(
   db: MemoryDb,
-  commitBase: CommitInput,
-  cap: CapRecord | undefined,
-  seed: Seed,
-  card: RateCard,
-  primary: number,
-  prepared: ReserveRequest,
-  nowEpoch: number,
+  input: {
+    commitBase: CommitInput;
+    cap: CapRecord | undefined;
+    seed: Seed;
+    card: RateCard;
+    primary: number;
+    prepared: ReserveRequest;
+    nowEpoch: number;
+  },
 ): ReserveResult | undefined {
+  const { commitBase, cap, seed, card, primary, prepared, nowEpoch } = input;
   const fallbackModel = suggestRescue(cap, seed, card, prepared.model);
   if (!fallbackModel || fallbackModel === prepared.model) return undefined;
   const fallbackEst = quoteModel(fallbackModel, prepared, card);
@@ -613,7 +616,15 @@ export function applyReserve(
   }
   if (cap?.status === "FROZEN") return failure(429, "TENANT_FROZEN", { tenantId: prepared.tenantId, period }, []);
   return (
-    fallbackReserve(db, commitBase, cap, seed, config.rateCard, primary, prepared, nowEpoch) ??
+    fallbackReserve(db, {
+      commitBase,
+      cap,
+      seed,
+      card: config.rateCard,
+      primary,
+      prepared,
+      nowEpoch,
+    }) ??
     budgetExceeded(cap, seed, prepared, period, primary, nowEpoch, config.breachAlertCooldownSeconds)
   );
 }
