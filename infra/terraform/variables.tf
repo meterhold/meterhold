@@ -1,0 +1,61 @@
+variable "aws_region" {
+  description = "AWS region for the spendgate stack."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "environment" {
+  description = "Name suffix for created resources."
+  type        = string
+  default     = "dev"
+}
+
+variable "default_hard_cap_usd" {
+  description = "Monthly cap seeded for tenants without a static override."
+  type        = number
+  default     = 500
+}
+
+variable "ingress_type" {
+  description = "http_api keeps API Gateway. function_url is the zero per-request opt-in."
+  type        = string
+  default     = "http_api"
+
+  validation {
+    condition     = contains(["http_api", "function_url"], var.ingress_type)
+    error_message = "ingress_type must be http_api or function_url."
+  }
+}
+
+variable "api_auth_mode" {
+  description = "AWS_IAM for in-account callers, or NONE for a shared-key dev endpoint."
+  type        = string
+  default     = "AWS_IAM"
+
+  validation {
+    condition     = contains(["AWS_IAM", "NONE"], var.api_auth_mode)
+    error_message = "api_auth_mode must be AWS_IAM or NONE."
+  }
+}
+
+variable "api_shared_key" {
+  description = "Optional Lambda shared key checked with a constant-time digest compare."
+  type        = string
+  default     = null
+  sensitive   = true
+  nullable    = true
+}
+
+variable "control_plane_event_bus_arn" {
+  description = "Optional Pro control-plane bus. Null leaves the extra PutEvents grant off."
+  type        = string
+  default     = null
+  nullable    = true
+}
+
+variable "alert_webhook_sns_arn" {
+  description = "Optional SNS topic for the monthly BudgetBreached rule."
+  type        = string
+  default     = null
+  nullable    = true
+}
