@@ -243,7 +243,7 @@ A reserve is one conditional write in your region, not a proxy in front of the t
 node benchmarks/compare-overhead.mjs
 ```
 
-An in-region DynamoDB transaction is commonly around 5 ms p50. Confirm that on your own stack before you put a millisecond number in a slide. This repository's benchmark does not call AWS.
+The HTTP sidecar is the Lambda plus DynamoDB round trip, not the raw write. On the `spendgate-smoke` stack in us-east-1 (256 MB ARM64 Lambda, on-demand DynamoDB), a warm reserve took **89–112 ms** and a warm settle took **45 ms**. Cold starts were **157–737 ms**. An in-process `@spendgate/aws` caller skips the Lambda hop. The DynamoDB transaction by itself is commonly around 5 ms, but this repository's benchmark does not call AWS and the smoke test did not time that path alone.
 
 ## OSS and Pro
 

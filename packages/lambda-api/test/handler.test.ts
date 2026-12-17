@@ -259,5 +259,7 @@ describe("esbuild script", () => {
     expect(source).toContain('platform: "node"');
     expect(source).toContain('target: "node22"');
     expect(source).toContain("sourcemap: true");
+    expect(source).toContain("createRequire");
+    expect(source).toContain("node:https");
   });
 });
