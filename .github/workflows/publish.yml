@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
@@ -51,3 +51,13 @@ jobs:
         run: pnpm --filter meterhold publish --access public --no-git-checks --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Bundle Lambda zip
+        run: |
+          node packages/lambda-api/src/build.mjs
+          python -c "import pathlib,zipfile; root=pathlib.Path('infra/terraform/build'); zipfile.ZipFile(root/'lambda.zip','w',zipfile.ZIP_DEFLATED).write(root/'index.mjs','index.mjs')"
+
+      - name: Attach Lambda zip to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" infra/terraform/build/lambda.zip --clobber
