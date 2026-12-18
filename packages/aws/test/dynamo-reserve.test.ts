@@ -199,4 +199,25 @@ describe("DynamoBudgetRepository reserve", () => {
     expect(result.error).toBe("UNKNOWN_MODEL");
     expect(mock.commandCalls(TransactWriteCommand)).toHaveLength(0);
   });
+
+  it("prices a regional Bedrock id without treating the prefix as part of the card key", async () => {
+    mock.on(TransactWriteCommand).resolves({});
+    const result = await repo.reserve({
+      tenantId: "acme",
+      model: "us.flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+      idempotencyKey: "bedrock-1",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.approvedModel).toBe("us.flagship");
+    expect(result.estMicroUsd).toBe(100);
+
+    mock.reset();
+    const unknown = await repo.reserve({ tenantId: "acme", model: "jp.flagship", maxOutputTokens: 10 });
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.error).toBe("UNKNOWN_MODEL");
+  });
 });
