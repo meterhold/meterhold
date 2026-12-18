@@ -4,6 +4,17 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "memory_size" {
+  description = "Lambda memory in MB. 512 MB is the arm64 default so V8, TLS, Zod, and SigV4 are not scheduled on the small CPU share that comes with 128 MB. Idle cost stays zero because Lambda bills only for duration."
+  type        = number
+  default     = 512
+
+  validation {
+    condition     = var.memory_size >= 128 && var.memory_size <= 10240
+    error_message = "memory_size must be between 128 and 10240 MB."
+  }
+}
+
 variable "environment" {
   description = "Name suffix for created resources."
   type        = string

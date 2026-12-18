@@ -14,6 +14,8 @@ const BURST_HOLD_MICRO_USD = 100_000;
 const BURST_WIDTH = 20;
 const SIGNAL_CAP_MICRO_USD = 100;
 const SIGNAL_HOLD_MICRO_USD = 40;
+const STEADY_CAP_MICRO_USD = 100_000_000;
+const STEADY_HOLD_MICRO_USD = 10_000;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tfDir = path.join(repoRoot, "infra", "terraform");
@@ -27,13 +29,12 @@ const varFile = path.join(workDir, "smoke.auto.tfvars");
 const activePath = path.join(tmpdir(), "meterhold-smoke-active.json");
 
 const tenantCaps = {
+  steady: { hardCapMicroUsd: STEADY_CAP_MICRO_USD },
   burst: { hardCapMicroUsd: BURST_CAP_MICRO_USD },
   signals: { hardCapMicroUsd: SIGNAL_CAP_MICRO_USD },
   downgrade: { hardCapMicroUsd: 10 },
   idem: { hardCapMicroUsd: BURST_CAP_MICRO_USD },
   loop: { hardCapMicroUsd: 5_000_000 },
-  latency: { hardCapMicroUsd: 50_000_000 },
-  local: { hardCapMicroUsd: 50_000_000 },
 };
 
 const checks = [];
@@ -261,7 +262,16 @@ async function postJson(fetchImpl, endpoint, pathName, body) {
     body: JSON.stringify(body),
   });
   const payload = await readBody(response);
-  return { status: response.status, payload, ms: performance.now() - started };
+  return { status: response.status, payload, ms: performance.now() - started, serverMs: serverTimingMs(response) };
+}
+
+function serverTimingMs(response) {
+  const header = response.headers.get("server-timing");
+  if (!header) return null;
+  const match = /(?:^|,)\s*meterhold;dur=(\d+(?:\.\d+)?)/.exec(header);
+  if (!match?.[1]) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
 }
 
 async function getJson(fetchImpl, endpoint, pathName) {
@@ -270,13 +280,13 @@ async function getJson(fetchImpl, endpoint, pathName) {
   return { status: response.status, payload };
 }
 
-function latencyBody(key) {
+function steadyBody(key) {
   return {
-    tenantId: "latency",
+    tenantId: "steady",
     model: "claude-haiku-4-5",
     maxOutputTokens: 8,
     estimatedInputTokens: 0,
-    estMicroUsd: 1,
+    estMicroUsd: STEADY_HOLD_MICRO_USD,
     idempotencyKey: key,
   };
 }
@@ -295,7 +305,7 @@ async function probeModes(awsMod, endpoint, modes, label) {
       const fetchImpl = signedFetch(awsMod, mode);
       const idempotencyKey = `${label}-cold-${mode.service}-${mode.hashBody ? "hash" : "plain"}-${round}`;
       try {
-        const result = await postJson(fetchImpl, endpoint, "/v1/reserve", latencyBody(idempotencyKey));
+        const result = await postJson(fetchImpl, endpoint, "/v1/reserve", steadyBody(idempotencyKey));
         const attempt = {
           mode,
           status: result.status,
@@ -304,7 +314,9 @@ async function probeModes(awsMod, endpoint, modes, label) {
           raw: result.payload.raw ?? result.payload.message ?? result.payload.Message ?? null,
         };
         attempts.push(attempt);
-        if (result.status === 200) return { fetchImpl, mode, coldMs: result.ms, attempts };
+        if (result.status === 200) {
+          return { fetchImpl, mode, coldMs: result.ms, coldServerMs: result.serverMs, attempts };
+        }
         if (result.status !== 403 && result.status !== 404) sawPermanent = true;
       } catch (error) {
         attempts.push({ mode, status: 0, ms: null, error: error instanceof Error ? error.message : "probe failed", raw: null });
@@ -315,19 +327,28 @@ async function probeModes(awsMod, endpoint, modes, label) {
     await sleep(3000);
     round += 1;
   }
-  return { fetchImpl: null, mode: null, coldMs: null, attempts };
+  return { fetchImpl: null, mode: null, coldMs: null, coldServerMs: null, attempts };
 }
 
-function summarizeLatency(samples, coldMs, mode) {
+function briefLatency(summary) {
+  if (!summary) return null;
   return {
-    coldMs: roundMs(coldMs),
+    coldMs: summary.coldMs ?? null,
+    coldServerMs: summary.coldServerMs ?? null,
+    clientP50Ms: summary.client?.p50Ms ?? null,
+    clientP95Ms: summary.client?.p95Ms ?? null,
+    serverP50Ms: summary.serverTiming?.p50Ms ?? null,
+    serverP95Ms: summary.serverTiming?.p95Ms ?? null,
+  };
+}
+
+function series(samples) {
+  return {
     p50Ms: roundMs(percentile(samples, 50)),
     p95Ms: roundMs(percentile(samples, 95)),
     n: samples.length,
     minMs: roundMs(samples.length === 0 ? null : Math.min(...samples)),
     maxMs: roundMs(samples.length === 0 ? null : Math.max(...samples)),
-    service: mode?.service ?? null,
-    signedContentHash: mode?.hashBody ?? null,
     samplesMs: samples.map(roundMs),
   };
 }
@@ -338,21 +359,40 @@ async function measureSigned(awsMod, endpoint, label, modes) {
     record(`${label} signed reserve`, false, { attempts: probed.attempts });
     return null;
   }
-  const samples = [];
   const failures = [];
   for (let index = 0; index < 2; index += 1) {
-    const warm = await postJson(probed.fetchImpl, endpoint, "/v1/reserve", latencyBody(`${label}-warm-${index}`));
+    const warm = await postJson(probed.fetchImpl, endpoint, "/v1/reserve", steadyBody(`${label}-warm-${index}`));
     if (warm.status !== 200) failures.push({ phase: "warmup", status: warm.status, error: warm.payload.error ?? null });
   }
+  const clientSamples = [];
+  const serverSamples = [];
   for (let index = 0; index < SAMPLES; index += 1) {
-    const result = await postJson(probed.fetchImpl, endpoint, "/v1/reserve", latencyBody(`${label}-${index}`));
-    if (result.status === 200) samples.push(result.ms);
-    else failures.push({ phase: "sample", status: result.status, error: result.payload.error ?? null, raw: result.payload.raw ?? result.payload.message ?? null });
+    const result = await postJson(probed.fetchImpl, endpoint, "/v1/reserve", steadyBody(`${label}-${index}`));
+    if (result.status !== 200) {
+      failures.push({ phase: "sample", status: result.status, error: result.payload.error ?? null, raw: result.payload.raw ?? result.payload.message ?? null });
+      continue;
+    }
+    clientSamples.push(result.ms);
+    if (result.serverMs === null) failures.push({ phase: "sample", status: 200, error: "missing server-timing" });
+    else serverSamples.push(result.serverMs);
   }
-  const summary = summarizeLatency(samples, probed.coldMs, probed.mode);
-  const ok = failures.length === 0 && samples.length === SAMPLES && summary.p50Ms !== null && summary.p95Ms !== null;
-  if (!ok) log(`${label} probe failed ${JSON.stringify(probed.attempts.at(-1) ?? {})}`);
-  record(`${label} signed reserve`, ok, { ...summary, failures, attempts: probed.attempts });
+  const summary = {
+    coldMs: roundMs(probed.coldMs),
+    coldServerMs: roundMs(probed.coldServerMs),
+    client: series(clientSamples),
+    serverTiming: series(serverSamples),
+    service: probed.mode.service,
+    signedContentHash: probed.mode.hashBody,
+    failures,
+  };
+  const ok =
+    failures.length === 0 &&
+    clientSamples.length === SAMPLES &&
+    serverSamples.length === SAMPLES &&
+    summary.client.p50Ms !== null &&
+    summary.serverTiming.p50Ms !== null;
+  if (!ok) log(`${label} latency failed ${JSON.stringify(failures[0] ?? probed.attempts.at(-1) ?? {})}`);
+  record(`${label} signed reserve`, ok, summary);
   return { fetchImpl: probed.fetchImpl, summary };
 }
 
@@ -689,25 +729,30 @@ async function measureInProcess(awsMod) {
     softWarnPct: 80,
   });
   const transport = awsMod.inProcessTransport(repo);
-  const samples = [];
   const failures = [];
+  const coldStarted = performance.now();
+  const cold = await transport.reserve(steadyBody("in-process-cold"));
+  const coldMs = performance.now() - coldStarted;
+  if (!cold.ok) failures.push({ phase: "cold", code: cold.code, status: cold.status });
+  for (let index = 0; index < 2; index += 1) {
+    const warm = await transport.reserve(steadyBody(`in-process-warm-${index}`));
+    if (!warm.ok) failures.push({ phase: "warmup", code: warm.code, status: warm.status });
+  }
+  const samples = [];
   for (let index = 0; index < SAMPLES; index += 1) {
     const started = performance.now();
-    const result = await transport.reserve({
-      tenantId: "local",
-      model: "claude-haiku-4-5",
-      maxOutputTokens: 8,
-      estimatedInputTokens: 0,
-      estMicroUsd: 1,
-      idempotencyKey: `local-${index}`,
-    });
+    const result = await transport.reserve(steadyBody(`in-process-${index}`));
     const elapsed = performance.now() - started;
     if (result.ok) samples.push(elapsed);
-    else failures.push({ code: result.code, status: result.status });
+    else failures.push({ phase: "sample", code: result.code, status: result.status });
   }
-  const summary = summarizeLatency(samples, null, null);
-  metrics.inProcess = { ...summary, failures };
-  record("in-process reserve", failures.length === 0 && samples.length === SAMPLES, metrics.inProcess);
+  const summary = { coldMs: roundMs(coldMs), client: series(samples), failures };
+  metrics.inProcess = summary;
+  record(
+    "in-process reserve",
+    failures.length === 0 && samples.length === SAMPLES && summary.client.p50Ms !== null,
+    summary,
+  );
 }
 
 async function deleteQueue() {
@@ -743,14 +788,16 @@ async function verifyGone() {
   const functionCheck = await expectMissing(["lambda", "get-function", "--function-name", resourceName], "function");
   const tableCheck = await expectMissing(["dynamodb", "describe-table", "--table-name", resourceName], "table");
   const busCheck = await expectMissing(["events", "describe-event-bus", "--name", resourceName], "bus");
-  const ok = functionCheck.missing && tableCheck.missing && busCheck.missing;
+  const queueCheck = await expectMissing(["sqs", "get-queue-url", "--queue-name", `${resourceName}-obs`], "queue");
+  const ok = functionCheck.missing && tableCheck.missing && busCheck.missing && queueCheck.missing;
   metrics.destroy = {
     completed: destroyed && ok,
     function: functionCheck,
     table: tableCheck,
     bus: busCheck,
+    queue: queueCheck,
   };
-  record("destroy removed function table and bus", ok, metrics.destroy);
+  record("destroy removed function table bus and queue", ok, metrics.destroy);
 }
 
 async function destroyStack(reason) {
@@ -866,9 +913,11 @@ try {
   await writeFile(resultsPath, JSON.stringify(payload, null, 2));
   console.log(`[smoke-results] ${resultsPath}`);
   console.log(JSON.stringify({ ok: payload.ok, checks: checks.map((check) => ({ name: check.name, ok: check.ok })), metrics: {
-    httpApi: metrics.httpApi ? { coldMs: metrics.httpApi.coldMs, p50Ms: metrics.httpApi.p50Ms, p95Ms: metrics.httpApi.p95Ms } : null,
-    functionUrl: metrics.functionUrl ? { coldMs: metrics.functionUrl.coldMs, p50Ms: metrics.functionUrl.p50Ms, p95Ms: metrics.functionUrl.p95Ms } : null,
-    inProcess: metrics.inProcess ? { p50Ms: metrics.inProcess.p50Ms, p95Ms: metrics.inProcess.p95Ms } : null,
+    httpApi: briefLatency(metrics.httpApi),
+    functionUrl: briefLatency(metrics.functionUrl),
+    inProcess: metrics.inProcess
+      ? { coldMs: metrics.inProcess.coldMs, p50Ms: metrics.inProcess.client?.p50Ms ?? null, p95Ms: metrics.inProcess.client?.p95Ms ?? null }
+      : null,
     burst: metrics.burst,
     warn: metrics.warn,
     breach: metrics.breach ? { observed: metrics.breach.observed } : null,

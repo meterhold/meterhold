@@ -7,18 +7,24 @@ export const PACKAGE_NAME = "@meterhold/lambda-api";
 export { createHandler, sharedKeysMatch, SERVICE_VERSION } from "./handler.js";
 export { route, MAX_BODY_BYTES, MAX_ENCODED_BODY_CHARS } from "./router.js";
 
-let cached: Promise<ReturnType<typeof createHandler>> | undefined;
+let runtime: Promise<ReturnType<typeof createHandler>> | undefined;
 
-/** Cached for the life of the execution environment. Key and cap env changes apply on the next cold start. */
-function defaultHandler(): Promise<ReturnType<typeof createHandler>> {
-  if (!cached) {
-    cached = loadHandler().catch((error: unknown) => {
-      cached = undefined;
-      throw error;
-    });
-  }
-  return cached;
+/**
+ * One DynamoDB client, one EventBridge client, and one repository (with its warn cache)
+ * for the life of the execution environment. Built at module scope so INIT owns the
+ * clients and the handler does not construct them per request.
+ */
+function sharedRuntime(): Promise<ReturnType<typeof createHandler>> {
+  runtime ??= loadHandler().catch((error: unknown) => {
+    runtime = undefined;
+    throw error;
+  });
+  return runtime;
 }
+
+void sharedRuntime().catch(() => {
+  // The next invoke calls sharedRuntime again. A failed INIT must not stick.
+});
 
 async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
   const controlPlane =
@@ -47,7 +53,7 @@ async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
 }
 
 export async function handler(event: HttpEvent): Promise<HttpResponse> {
-  return (await defaultHandler())(event);
+  return (await sharedRuntime())(event);
 }
 
 export type { HttpEvent, HttpResponse };
