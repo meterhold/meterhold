@@ -30,42 +30,54 @@ function isHealth(event: HttpEvent): boolean {
 
 export function createHandler(deps: HandlerDeps) {
   return async function handle(event: HttpEvent): Promise<HandlerResponse> {
-    if (!isHealth(event) && deps.sharedKey) {
-      const presented = header(event, "x-meterhold-key");
-      if (!presented || !sharedKeysMatch(presented, deps.sharedKey)) {
-        return json(401, { error: "UNAUTHORIZED" });
-      }
-    }
-    const routed = route(event);
-    if (routed.kind === "error") return json(routed.status, routed.body);
-    if (routed.kind === "health") {
-      return json(200, { ok: true, service: "meterhold", version: SERVICE_VERSION });
-    }
-    if (routed.kind === "status") {
-      const period = routed.period ?? periodOf(deps.now?.() ?? new Date());
-      const status = await deps.repo.getStatus(routed.tenantId, period);
-      return json(status.httpStatus, status.body);
-    }
-    if (routed.kind === "reserve") {
-      const result = await deps.repo.reserve(routed.body);
-      await publish(deps.bus, result.events);
-      if (!result.ok) return json(result.httpStatus, result.body);
-      return json(200, {
-        reservationId: result.reservationId,
-        tenantId: result.tenantId,
-        period: result.period,
-        requestedModel: result.requestedModel,
-        approvedModel: result.approvedModel,
-        estMicroUsd: result.estMicroUsd,
-        downgraded: result.downgraded,
-        expiresAt: result.expiresAt,
-        idempotent: result.idempotent,
-      });
-    }
-    const settled = await deps.repo.settle(routed.body);
-    if (!settled.ok) return json(settled.httpStatus, settled.body);
-    return json(200, { status: settled.status, idempotent: settled.idempotent, receipt: settled.receipt });
+    const started = performance.now();
+    const response = await dispatch(deps, event);
+    return {
+      ...response,
+      headers: {
+        ...response.headers,
+        "server-timing": `meterhold;dur=${(performance.now() - started).toFixed(1)}`,
+      },
+    };
   };
+}
+
+async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerResponse> {
+  if (!isHealth(event) && deps.sharedKey) {
+    const presented = header(event, "x-meterhold-key");
+    if (!presented || !sharedKeysMatch(presented, deps.sharedKey)) {
+      return json(401, { error: "UNAUTHORIZED" });
+    }
+  }
+  const routed = route(event);
+  if (routed.kind === "error") return json(routed.status, routed.body);
+  if (routed.kind === "health") {
+    return json(200, { ok: true, service: "meterhold", version: SERVICE_VERSION });
+  }
+  if (routed.kind === "status") {
+    const period = routed.period ?? periodOf(deps.now?.() ?? new Date());
+    const status = await deps.repo.getStatus(routed.tenantId, period);
+    return json(status.httpStatus, status.body);
+  }
+  if (routed.kind === "reserve") {
+    const result = await deps.repo.reserve(routed.body);
+    await publish(deps.bus, result.events);
+    if (!result.ok) return json(result.httpStatus, result.body);
+    return json(200, {
+      reservationId: result.reservationId,
+      tenantId: result.tenantId,
+      period: result.period,
+      requestedModel: result.requestedModel,
+      approvedModel: result.approvedModel,
+      estMicroUsd: result.estMicroUsd,
+      downgraded: result.downgraded,
+      expiresAt: result.expiresAt,
+      idempotent: result.idempotent,
+    });
+  }
+  const settled = await deps.repo.settle(routed.body);
+  if (!settled.ok) return json(settled.httpStatus, settled.body);
+  return json(200, { status: settled.status, idempotent: settled.idempotent, receipt: settled.receipt });
 }
 
 async function publish(bus: EventBusPort | undefined, events: DomainEvent[]): Promise<void> {
