@@ -15,7 +15,7 @@ export const PACKAGE_NAME = "meterhold";
 export const USAGE = `meterhold <command>
 
 Commands:
-  init [--dir .] [--cursor]
+  init [--dir .] [--cursor] [--claude]
   dev [--port 8787]
   demo
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>]
@@ -23,7 +23,7 @@ Commands:
   freeze --tenant <id> --table <name>
   unfreeze --tenant <id> --table <name>
   audit [--region us-east-1] [--json]
-  mcp [--table <name>] [--region <region>]
+  mcp [--table <name>] [--region <region>] [--allow-write]
 
 AWS FinOps audit only.
 `;
@@ -47,6 +47,9 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       options: {
         dir: { type: "string", default: "." },
         cursor: { type: "boolean", default: false },
+        claude: { type: "boolean", default: false },
+        mcp: { type: "boolean", default: false },
+        "allow-write": { type: "boolean", default: false },
         port: { type: "string" },
         region: { type: "string", default: "us-east-1" },
         json: { type: "boolean", default: false },
@@ -60,58 +63,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         help: { type: "boolean", default: false },
       },
     });
-    const command = parsed.positionals[0];
-    if (parsed.values.help || !command) {
-      io.stdout(USAGE);
-      return command ? 0 : 1;
-    }
-    if (command === "init") {
-      await init({ dir: parsed.values.dir ?? ".", cursor: parsed.values.cursor ?? false });
-      io.stdout("wrote meterhold.config.json and meterhold.auto.tfvars.json\n");
-      return 0;
-    }
-    if (command === "dev") {
-      const port = Number(parsed.values.port ?? "8787");
-      const server = await startDevServer({ port });
-      io.stdout(`meterhold dev listening on http://127.0.0.1:${server.port}\n`);
-      await new Promise(() => undefined);
-      return 0;
-    }
-    if (command === "demo") {
-      const demo = await runDemo();
-      io.stdout(`${demo.text}\n`);
-      return 0;
-    }
-    if (command === "status") {
-      if (!parsed.values.tenant) {
-        io.stderr("status requires --tenant\n");
-        return 1;
-      }
-      const result = await status({
-        tenant: parsed.values.tenant,
-        period: parsed.values.period,
-        endpoint: parsed.values.endpoint,
-        table: parsed.values.table,
-        region: parsed.values.region,
-        apiKey: resolveApiKey(parsed.values["api-key"]),
-      });
-      io.stdout(`${result.text}\n`);
-      return result.exitCode;
-    }
-    if (command === "set-cap" || command === "freeze" || command === "unfreeze") {
-      return govern(command, parsed.values, io);
-    }
-    if (command === "mcp") {
-      await runMcp(io, { table: parsed.values.table, region: parsed.values.region ?? "us-east-1" });
-      return 0;
-    }
-    if (command === "audit") {
-      const result = await audit({ region: parsed.values.region ?? "us-east-1", json: parsed.values.json ?? false });
-      io.stdout(`${result.text}\n`);
-      return result.exitCode;
-    }
-    io.stderr(USAGE);
-    return 1;
+    return dispatch(parsed.positionals[0], parsed.values, io);
   } catch (error) {
     const message = error instanceof Error ? error.message : "invalid arguments";
     io.stderr(`${message}\n${USAGE}`);
@@ -150,6 +102,104 @@ function memoryOperator(): McpOperator {
   };
 }
 
+async function dispatch(
+  command: string | undefined,
+  values: {
+    help?: boolean;
+    dir?: string;
+    cursor?: boolean;
+    claude?: boolean;
+    mcp?: boolean;
+    "allow-write"?: boolean;
+    port?: string;
+    region?: string;
+    json?: boolean;
+    tenant?: string;
+    period?: string;
+    endpoint?: string;
+    table?: string;
+    usd?: string;
+    state?: string;
+    "api-key"?: string;
+  },
+  io: Io,
+): Promise<number> {
+  if (values.help || !command) {
+    io.stdout(USAGE);
+    return command ? 0 : 1;
+  }
+  if (command === "init") return writeInit(values, io);
+  if (command === "dev") return runDev(values, io);
+  if (command === "demo") return runDemoCommand(io);
+  if (command === "status") return runStatus(values, io);
+  if (command === "set-cap" || command === "freeze" || command === "unfreeze") return govern(command, values, io);
+  if (command === "mcp") {
+    await runMcp(io, {
+      table: values.table,
+      region: values.region ?? "us-east-1",
+      allowWrite: values["allow-write"] ?? false,
+    });
+    return 0;
+  }
+  if (command === "audit") return runAudit(values, io);
+  io.stderr(USAGE);
+  return 1;
+}
+
+async function writeInit(values: { dir?: string; cursor?: boolean; claude?: boolean; mcp?: boolean }, io: Io): Promise<number> {
+  await init({
+    dir: values.dir ?? ".",
+    cursor: values.cursor ?? false,
+    claude: Boolean(values.claude || values.mcp),
+  });
+  io.stdout("wrote meterhold.config.json and meterhold.auto.tfvars.json\n");
+  return 0;
+}
+
+async function runDev(values: { port?: string }, io: Io): Promise<number> {
+  const port = Number(values.port ?? "8787");
+  const server = await startDevServer({ port });
+  io.stdout(`meterhold dev listening on http://127.0.0.1:${server.port}\n`);
+  await new Promise(() => undefined);
+  return 0;
+}
+
+async function runDemoCommand(io: Io): Promise<number> {
+  const demo = await runDemo();
+  io.stdout(`${demo.text}\n`);
+  return 0;
+}
+
+async function runStatus(
+  values: { tenant?: string; period?: string; endpoint?: string; table?: string; region?: string; "api-key"?: string },
+  io: Io,
+): Promise<number> {
+  if (!values.tenant) {
+    io.stderr("status requires --tenant\n");
+    return 1;
+  }
+  const result = await status({
+    tenant: values.tenant,
+    period: values.period,
+    endpoint: values.endpoint,
+    table: values.table,
+    region: values.region,
+    apiKey: resolveApiKey(values["api-key"]),
+  });
+  io.stdout(`${result.text}\n`);
+  return result.exitCode;
+}
+
+async function runAudit(values: { region?: string; json?: boolean; mcp?: boolean; claude?: boolean; "allow-write"?: boolean }, io: Io): Promise<number> {
+  if (values.mcp || values.claude || values["allow-write"]) {
+    io.stderr(USAGE);
+    return 1;
+  }
+  const result = await audit({ region: values.region ?? "us-east-1", json: values.json ?? false });
+  io.stdout(`${result.text}\n`);
+  return result.exitCode;
+}
+
 async function govern(
   command: "set-cap" | "freeze" | "unfreeze",
   values: { tenant?: string; table?: string; region?: string; usd?: string; state?: string; period?: string },
@@ -182,13 +232,13 @@ async function govern(
   return 0;
 }
 
-async function runMcp(io: Io, options: { table?: string; region: string }): Promise<void> {
+async function runMcp(io: Io, options: { table?: string; region: string; allowWrite: boolean }): Promise<void> {
   const operator = options.table ? dynamoOperator({ table: options.table, region: options.region }) : memoryOperator();
   const { createInterface } = await import("node:readline");
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim().length === 0) continue;
-    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator);
+    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator, { allowWrite: options.allowWrite });
     io.stdout(`${JSON.stringify(response)}\n`);
   }
 }

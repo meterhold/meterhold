@@ -297,39 +297,62 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function probeOnce(awsMod, endpoint, mode, idempotencyKey) {
+  const fetchImpl = signedFetch(awsMod, mode);
+  try {
+    const result = await postJson(fetchImpl, endpoint, "/v1/reserve", steadyBody(idempotencyKey));
+    return {
+      fetchImpl,
+      attempt: {
+        mode,
+        status: result.status,
+        ms: roundMs(result.ms),
+        error: result.payload.error ?? null,
+        raw: result.payload.raw ?? result.payload.message ?? result.payload.Message ?? null,
+      },
+      coldMs: result.ms,
+      coldServerMs: result.serverMs,
+    };
+  } catch (error) {
+    return {
+      fetchImpl,
+      attempt: { mode, status: 0, ms: null, error: error instanceof Error ? error.message : "probe failed", raw: null },
+      coldMs: null,
+      coldServerMs: null,
+    };
+  }
+}
+
 async function probeModes(awsMod, endpoint, modes, label) {
   const attempts = [];
   const started = Date.now();
   let round = 0;
   while (Date.now() - started <= 45_000) {
-    let sawPermanent = false;
-    for (const mode of modes) {
-      const fetchImpl = signedFetch(awsMod, mode);
-      const idempotencyKey = `${label}-cold-${mode.service}-${mode.hashBody ? "hash" : "plain"}-${round}`;
-      try {
-        const result = await postJson(fetchImpl, endpoint, "/v1/reserve", steadyBody(idempotencyKey));
-        const attempt = {
-          mode,
-          status: result.status,
-          ms: roundMs(result.ms),
-          error: result.payload.error ?? null,
-          raw: result.payload.raw ?? result.payload.message ?? result.payload.Message ?? null,
-        };
-        attempts.push(attempt);
-        if (result.status === 200) {
-          return { fetchImpl, mode, coldMs: result.ms, coldServerMs: result.serverMs, attempts };
-        }
-        if (result.status !== 403 && result.status !== 404) sawPermanent = true;
-      } catch (error) {
-        attempts.push({ mode, status: 0, ms: null, error: error instanceof Error ? error.message : "probe failed", raw: null });
-      }
-    }
-    if (sawPermanent || Date.now() - started > 40_000) break;
+    const roundResult = await probeRound(awsMod, endpoint, modes, label, round, attempts);
+    if (roundResult.done) return roundResult.done;
+    if (roundResult.permanent || Date.now() - started > 40_000) break;
     log(`${label} waiting for IAM (${attempts.at(-1)?.status ?? "none"})`);
     await sleep(3000);
     round += 1;
   }
   return { fetchImpl: null, mode: null, coldMs: null, coldServerMs: null, attempts };
+}
+
+async function probeRound(awsMod, endpoint, modes, label, round, attempts) {
+  let permanent = false;
+  for (const mode of modes) {
+    const hashLabel = mode.hashBody ? "hash" : "plain";
+    const probed = await probeOnce(awsMod, endpoint, mode, `${label}-cold-${mode.service}-${hashLabel}-${round}`);
+    attempts.push(probed.attempt);
+    if (probed.attempt.status === 200) {
+      return {
+        done: { fetchImpl: probed.fetchImpl, mode, coldMs: probed.coldMs, coldServerMs: probed.coldServerMs, attempts },
+        permanent,
+      };
+    }
+    if (probed.attempt.status !== 403 && probed.attempt.status !== 404 && probed.attempt.status !== 0) permanent = true;
+  }
+  return { done: null, permanent };
 }
 
 function briefLatency(summary) {
@@ -539,19 +562,28 @@ async function drainEvents(waitMs) {
     const body = parseJson(result.stdout);
     const messages = Array.isArray(body.Messages) ? body.Messages : [];
     if (messages.length === 0) continue;
-    for (const message of messages) {
-      const recordBody = asRecord(message);
-      try {
-        found.push(parseJson(typeof recordBody.Body === "string" ? recordBody.Body : "{}"));
-      } catch {
-        found.push({ raw: recordBody.Body ?? null });
-      }
-      if (typeof recordBody.ReceiptHandle === "string") {
-        await aws(["sqs", "delete-message", "--queue-url", queueUrl, "--receipt-handle", recordBody.ReceiptHandle]);
-      }
-    }
+    await collectMessages(found, messages);
   }
   return found;
+}
+
+async function collectMessages(found, messages) {
+  for (const message of messages) {
+    const recordBody = asRecord(message);
+    found.push(eventBody(recordBody.Body));
+    if (typeof recordBody.ReceiptHandle === "string") {
+      await aws(["sqs", "delete-message", "--queue-url", queueUrl, "--receipt-handle", recordBody.ReceiptHandle]);
+    }
+  }
+}
+
+function eventBody(raw) {
+  if (typeof raw !== "string") return { raw: raw ?? null };
+  try {
+    return parseJson(raw);
+  } catch {
+    return { raw };
+  }
 }
 
 function eventView(event) {

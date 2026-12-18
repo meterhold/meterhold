@@ -50,11 +50,32 @@ describe("meterhold init", () => {
     expect(rule).toContain("meterholdMiddleware");
     expect(snippet).toContain("no-restricted-imports");
     expect(snippet).toContain("@aws-sdk/client-bedrock-runtime");
-    const mcp = JSON.parse(await readFile(path.join(dir, ".mcp.json"), "utf8")) as {
+    const mcp = JSON.parse(await readFile(path.join(dir, ".cursor", "mcp.json"), "utf8")) as {
       mcpServers: { meterhold: { command: string; args: string[] } };
     };
-    expect(mcp.mcpServers.meterhold.command).toBe("npx");
     expect(mcp.mcpServers.meterhold.args).toEqual(["-y", "meterhold", "mcp"]);
+    expect(mcp.mcpServers.meterhold.args.join(" ")).not.toContain("--allow-write");
+    await expect(access(path.join(dir, ".mcp.json"))).rejects.toThrow();
     expect(snippet).not.toContain("eslint-plugin");
+  });
+
+  it("writes a workspace-root MCP file for Claude when --mcp is set", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-init-"));
+    const code = await main(["init", "--dir", dir, "--mcp"], {
+      stdout: () => undefined,
+      stderr: () => undefined,
+    });
+    expect(code).toBe(0);
+    await expect(access(path.join(dir, ".mcp.json"))).resolves.toBeUndefined();
+  });
+
+  it("writes a workspace-root MCP file for Claude when --claude is set", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-init-"));
+    await init({ dir, claude: true });
+    const mcp = JSON.parse(await readFile(path.join(dir, ".mcp.json"), "utf8")) as {
+      mcpServers: { meterhold: { args: string[] } };
+    };
+    expect(mcp.mcpServers.meterhold.args).toEqual(["-y", "meterhold", "mcp"]);
+    await expect(access(path.join(dir, ".cursor", "mcp.json"))).rejects.toThrow();
   });
 });

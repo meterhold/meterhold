@@ -787,34 +787,17 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const settledAt = ctx.now.toISOString();
     const includeRun = Boolean(str(item, "runId"));
     const prevented = preventedOf(item, request, actual, this.options.rateCard ?? DEFAULT_RATE_CARD);
-    const outcome = await this.write(
-      this.settleTransact(item, request, actual, settledAt, ctx.nowEpoch, includeRun, prevented.preventedMicroUsd),
+    const committed = await this.commitSettlement(
+      item,
+      request,
+      actual,
+      settledAt,
+      ctx.nowEpoch,
+      includeRun,
+      prevented.preventedMicroUsd,
+      replay,
     );
-    if (!outcome.ok) {
-      if (!replay && outcome.reasons?.[0]?.Code === "ConditionalCheckFailed") {
-        return this.settlePrepared(request, true);
-      }
-      if (includeRun && onlyIndexFailed(outcome.reasons, 3)) {
-        const retry = await this.write(
-          this.settleTransact(item, request, actual, settledAt, ctx.nowEpoch, false, prevented.preventedMicroUsd),
-        );
-        if (!retry.ok) {
-          return {
-            ok: false,
-            httpStatus: 500,
-            error: "INTERNAL",
-            body: { error: "INTERNAL", reservationId: request.reservationId },
-          };
-        }
-      } else {
-        return {
-          ok: false,
-          httpStatus: 500,
-          error: "INTERNAL",
-          body: { error: "INTERNAL", reservationId: request.reservationId },
-        };
-      }
-    }
+    if (committed !== true) return committed;
     const nextStatus = request.outcome === "CANCELLED" ? "CANCELLED" : "SETTLED";
     return {
       ok: true,
@@ -833,6 +816,37 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           ? { schema: RECEIPT_SCHEMA_VERSION, ...prevented }
           : {}),
       },
+    };
+  }
+
+  private async commitSettlement(
+    item: Item,
+    request: SettleRequest,
+    actual: number,
+    settledAt: string,
+    nowEpoch: number,
+    includeRun: boolean,
+    preventedMicroUsd: number,
+    replay: boolean,
+  ): Promise<true | SettleResult> {
+    const outcome = await this.write(
+      this.settleTransact(item, request, actual, settledAt, nowEpoch, includeRun, preventedMicroUsd),
+    );
+    if (outcome.ok) return true;
+    if (!replay && outcome.reasons?.[0]?.Code === "ConditionalCheckFailed") {
+      return this.settlePrepared(request, true);
+    }
+    if (includeRun && onlyIndexFailed(outcome.reasons, 3)) {
+      const retry = await this.write(
+        this.settleTransact(item, request, actual, settledAt, nowEpoch, false, preventedMicroUsd),
+      );
+      if (retry.ok) return true;
+    }
+    return {
+      ok: false,
+      httpStatus: 500,
+      error: "INTERNAL",
+      body: { error: "INTERNAL", reservationId: request.reservationId },
     };
   }
 
@@ -917,37 +931,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         },
       },
     ];
-    const runId = str(item, "runId");
-    const rootRunId = str(item, "rootRunId");
-    if (includeRun && runId) {
-      items.push({
-        Update: {
-          TableName: this.options.tableName,
-          Key: { PK: runPk(tenantId, runId), SK: META_SK },
-          ConditionExpression: open ? "attribute_exists(PK) AND reservedMicroUsd >= :est" : "attribute_exists(PK)",
-          UpdateExpression: open
-            ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd + :refund"
-            : "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual",
-          ExpressionAttributeValues: open
-            ? { ":est": est, ":actual": actual, ":refund": refund }
-            : { ":actual": actual },
-        },
-      });
-    }
-    if (rootRunId && rootRunId !== runId) {
-      items.push({
-        Update: {
-          TableName: this.options.tableName,
-          Key: { PK: runPk(tenantId, rootRunId), SK: META_SK },
-          ConditionExpression: open ? "attribute_exists(PK) AND reservedMicroUsd >= :est" : "attribute_exists(PK)",
-          UpdateExpression: open
-            ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd + :refund"
-            : "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual",
-          ExpressionAttributeValues: open
-            ? { ":est": est, ":actual": actual, ":refund": refund }
-            : { ":actual": actual },
-        },
-      });
+    const runIds = runIdsToRelease(str(item, "runId"), str(item, "rootRunId"), includeRun);
+    for (const runId of runIds) {
+      items.push(runRelease(this.options.tableName, tenantId, runId, open, est, actual, refund));
     }
     return { TransactItems: items };
   }
@@ -983,6 +969,37 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     );
     return result.Item;
   }
+}
+
+function runIdsToRelease(runId: string | undefined, rootRunId: string | undefined, includeRun: boolean): string[] {
+  const ids: string[] = [];
+  if (includeRun && runId) ids.push(runId);
+  if (rootRunId && rootRunId !== runId) ids.push(rootRunId);
+  return ids;
+}
+
+function runRelease(
+  tableName: string,
+  tenantId: string,
+  runId: string,
+  open: boolean,
+  est: number,
+  actual: number,
+  refund: number,
+): NonNullable<TransactWriteCommandInput["TransactItems"]>[number] {
+  const values = open ? { ":est": est, ":actual": actual, ":refund": refund } : { ":actual": actual };
+  const expression = open
+    ? "SET reservedMicroUsd = reservedMicroUsd - :est, spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd + :refund"
+    : "SET spentMicroUsd = spentMicroUsd + :actual, headroomMicroUsd = headroomMicroUsd - :actual";
+  return {
+    Update: {
+      TableName: tableName,
+      Key: { PK: runPk(tenantId, runId), SK: META_SK },
+      ConditionExpression: open ? "attribute_exists(PK) AND reservedMicroUsd >= :est" : "attribute_exists(PK)",
+      UpdateExpression: expression,
+      ExpressionAttributeValues: values,
+    },
+  };
 }
 
 function preventedOf(
