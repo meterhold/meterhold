@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { audit } from "./commands/audit.js";
+import { handleMcpMessage, type McpOperator } from "./mcp.js";
 import { runDemo } from "./commands/demo.js";
 import { startDevServer } from "./commands/dev.js";
 import { init } from "./commands/init.js";
@@ -18,6 +19,7 @@ Commands:
   demo
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>]
   audit [--region us-east-1] [--json]
+  mcp
 
 AWS FinOps audit only.
 `;
@@ -90,6 +92,10 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       io.stdout(`${result.text}\n`);
       return result.exitCode;
     }
+    if (command === "mcp") {
+      await runMcp(io);
+      return 0;
+    }
     if (command === "audit") {
       const result = await audit({ region: parsed.values.region ?? "us-east-1", json: parsed.values.json ?? false });
       io.stdout(`${result.text}\n`);
@@ -101,6 +107,44 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
     const message = error instanceof Error ? error.message : "invalid arguments";
     io.stderr(`${message}\n${USAGE}`);
     return 1;
+  }
+}
+
+async function runMcp(io: Io): Promise<void> {
+  const caps = new Map<string, { hardCapMicroUsd: number; state: "ACTIVE" | "THROTTLED" | "FROZEN" }>();
+  const operator: McpOperator = {
+    async status(tenantId) {
+      const cap = caps.get(tenantId);
+      return {
+        tenantId,
+        hardCapMicroUsd: cap?.hardCapMicroUsd ?? 0,
+        state: cap?.state ?? "ACTIVE",
+        preventedMicroUsd: 0,
+      };
+    },
+    async setCap(tenantId, hardCapMicroUsd) {
+      const current = caps.get(tenantId);
+      caps.set(tenantId, { hardCapMicroUsd, state: current?.state ?? "ACTIVE" });
+      return { tenantId, hardCapMicroUsd };
+    },
+    async setState(tenantId, state) {
+      const current = caps.get(tenantId);
+      caps.set(tenantId, { hardCapMicroUsd: current?.hardCapMicroUsd ?? 0, state });
+      return { tenantId, state };
+    },
+    async recentReceipts(tenantId) {
+      return { tenantId, receipts: [] };
+    },
+    async simulateHold(input) {
+      return { estMicroUsd: typeof input.estMicroUsd === "number" ? input.estMicroUsd : 0 };
+    },
+  };
+  const { createInterface } = await import("node:readline");
+  const lines = createInterface({ input: process.stdin });
+  for await (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator);
+    io.stdout(`${JSON.stringify(response)}\n`);
   }
 }
 
