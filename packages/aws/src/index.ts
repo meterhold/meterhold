@@ -4,7 +4,7 @@ import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { DynamoBudgetRepository, type DynamoBudgetOptions } from "./dynamo-budget-repo.js";
 import { EventBridgeBus } from "./eventbridge-bus.js";
 
-export const PACKAGE_NAME = "@spendgate/aws";
+export const PACKAGE_NAME = "@meterhold/aws";
 
 export { DynamoBudgetRepository, type DynamoBudgetOptions } from "./dynamo-budget-repo.js";
 export { EventBridgeBus } from "./eventbridge-bus.js";
@@ -24,7 +24,7 @@ export {
   ledgerSk,
 } from "./keys.js";
 
-export interface SpendGateAwsOptions extends Omit<DynamoBudgetOptions, "doc"> {
+export interface MeterHoldAwsOptions extends Omit<DynamoBudgetOptions, "doc"> {
   eventBusName: string;
   region?: string;
   controlPlaneBusName?: string;
@@ -32,7 +32,7 @@ export interface SpendGateAwsOptions extends Omit<DynamoBudgetOptions, "doc"> {
   events?: EventBridgeClient;
 }
 
-export function createSpendGate(options: SpendGateAwsOptions): {
+export function createMeterHold(options: MeterHoldAwsOptions): {
   repo: DynamoBudgetRepository;
   bus: EventBridgeBus;
 } {

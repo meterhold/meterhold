@@ -1,6 +1,6 @@
 {
-  "name": "@spendgate/core",
-  "version": "0.2.0",
+  "name": "@meterhold/core",
+  "version": "0.2.1",
   "type": "module",
   "exports": {
     ".": {

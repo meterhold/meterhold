@@ -1,9 +1,9 @@
-import { createSpendGate, resolveSharedKey } from "@spendgate/aws";
-import { rateCardFromJson, tenantCapsFromJson } from "@spendgate/core";
+import { createMeterHold, resolveSharedKey } from "@meterhold/aws";
+import { rateCardFromJson, tenantCapsFromJson } from "@meterhold/core";
 import { createHandler, type HandlerDeps } from "./handler.js";
 import type { HttpEvent, HttpResponse } from "./types.js";
 
-export const PACKAGE_NAME = "@spendgate/lambda-api";
+export const PACKAGE_NAME = "@meterhold/lambda-api";
 export { createHandler, sharedKeysMatch, SERVICE_VERSION } from "./handler.js";
 export { route, MAX_BODY_BYTES, MAX_ENCODED_BODY_CHARS } from "./router.js";
 
@@ -24,9 +24,9 @@ async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
   const controlPlane =
     process.env.CONTROL_PLANE_EVENT_BUS_ARN || process.env.CONTROL_PLANE_EVENT_BUS_NAME || undefined;
   const sharedKey = await resolveSharedKey(process.env);
-  const { repo, bus } = createSpendGate({
-    tableName: process.env.TABLE_NAME ?? "spendgate",
-    eventBusName: process.env.EVENT_BUS_NAME ?? "spendgate",
+  const { repo, bus } = createMeterHold({
+    tableName: process.env.TABLE_NAME ?? "meterhold",
+    eventBusName: process.env.EVENT_BUS_NAME ?? "meterhold",
     region: process.env.AWS_REGION ?? "us-east-1",
     ...(controlPlane ? { controlPlaneBusName: controlPlane } : {}),
     defaultHardCapMicroUsd: Number(process.env.DEFAULT_HARD_CAP_MICRO_USD ?? "0"),

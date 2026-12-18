@@ -1,15 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { spendgateMiddleware } from "../src/ai/index.js";
+import { meterholdMiddleware } from "../src/ai/index.js";
 import { clientWith, jsonResponse, receipt, reserveOk } from "./support.js";
 
-describe("@spendgate/sdk/ai", () => {
-  it("wraps generate and stream from providerOptions.spendgate without importing ai", async () => {
+describe("@meterhold/sdk/ai", () => {
+  it("wraps generate and stream from providerOptions.meterhold without importing ai", async () => {
     const { client, calls } = clientWith(async (input) => {
       if (String(input).endsWith("/v1/settle")) return jsonResponse(200, { receipt });
       return jsonResponse(200, reserveOk);
     });
-    const middleware = spendgateMiddleware(client);
+    const middleware = meterholdMiddleware(client);
     expect(typeof middleware.wrapGenerate).toBe("function");
     expect(typeof middleware.wrapStream).toBe("function");
     const generated = await middleware.wrapGenerate?.({
@@ -17,7 +17,7 @@ describe("@spendgate/sdk/ai", () => {
         text: "ok",
         usage: { inputTokens: 11, outputTokens: 7, cachedInputTokens: 3 },
       }),
-      params: { providerOptions: { spendgate: { tenantId: "acme", model: "flagship", runId: "run-9" } } },
+      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship", runId: "run-9" } } },
     });
     expect(generated).toEqual({
       text: "ok",
@@ -40,7 +40,7 @@ describe("@spendgate/sdk/ai", () => {
           yield { type: "finish", usage: { inputTokens: 2, outputTokens: 1 } };
         })(),
       }),
-      params: { providerOptions: { spendgate: { tenantId: "acme", model: "flagship" } } },
+      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship" } } },
     });
     const parts: unknown[] = [];
     for await (const part of (streamed as { stream: AsyncIterable<unknown> }).stream) parts.push(part);
@@ -61,7 +61,7 @@ describe("@spendgate/sdk/ai", () => {
       if (reserves === 1) return jsonResponse(429, { error: "LOOP_DETECTED", suggestedRescueModel: "cheap" });
       return jsonResponse(200, { ...reserveOk, approvedModel: "cheap", downgraded: true, estMicroUsd: 3 });
     });
-    const middleware = spendgateMiddleware(
+    const middleware = meterholdMiddleware(
       client,
       {},
       {
@@ -95,7 +95,7 @@ describe("@spendgate/sdk/ai", () => {
         tools: [{ name: "crm.upsert" }],
         maxOutputTokens: 4096,
         providerOptions: {
-          spendgate: {
+          meterhold: {
             tenantId: "acme",
             model: "flagship",
             onLoopOrRunCap: "salvage-final-answer",
@@ -130,7 +130,7 @@ describe("@spendgate/sdk/ai", () => {
       if (String(input).endsWith("/v1/settle")) return jsonResponse(200, { receipt });
       return jsonResponse(200, reserveOk);
     });
-    const middleware = spendgateMiddleware(client);
+    const middleware = meterholdMiddleware(client);
     const streamed = await middleware.wrapStream?.({
       doStream: async () =>
         new ReadableStream({
@@ -138,7 +138,7 @@ describe("@spendgate/sdk/ai", () => {
             controller.enqueue({ type: "text-delta", textDelta: "partial" });
           },
         }),
-      params: { providerOptions: { spendgate: { tenantId: "acme", model: "flagship" } } },
+      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship" } } },
     });
     const reader = (streamed as ReadableStream<unknown>).getReader();
     await reader.read();
@@ -151,7 +151,7 @@ describe("@spendgate/sdk/ai", () => {
       if (String(input).endsWith("/v1/settle")) return jsonResponse(200, { receipt });
       return jsonResponse(200, reserveOk);
     });
-    const middleware = spendgateMiddleware(client);
+    const middleware = meterholdMiddleware(client);
     const streamed = await middleware.wrapStream?.({
       doStream: async () => ({
         stream: (async function* () {
@@ -159,7 +159,7 @@ describe("@spendgate/sdk/ai", () => {
           yield { type: "text-delta", textDelta: "b" };
         })(),
       }),
-      params: { providerOptions: { spendgate: { tenantId: "acme", model: "flagship" } } },
+      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship" } } },
     });
     for await (const _part of (streamed as { stream: AsyncIterable<unknown> }).stream) {
       break;

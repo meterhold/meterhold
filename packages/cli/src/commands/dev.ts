@@ -9,7 +9,7 @@ import {
   periodOf,
   type RateCard,
   type TenantCapSeed,
-} from "@spendgate/core";
+} from "@meterhold/core";
 
 export interface DevServer {
   port: number;
@@ -61,7 +61,7 @@ async function routeDev(
   read: () => Promise<string>,
 ): Promise<{ status: number; body: unknown }> {
   if (method === "GET" && url.pathname === "/health") {
-    return { status: 200, body: { ok: true, service: "spendgate", version: "0.2.0" } };
+    return { status: 200, body: { ok: true, service: "meterhold", version: "0.2.1" } };
   }
   const statusMatch = /^\/v1\/tenants\/([^/]+)\/status$/.exec(url.pathname);
   const encodedTenant = statusMatch?.[1];
@@ -137,7 +137,7 @@ async function loadDevConfig(dir: string): Promise<{
   tenantCaps?: Record<string, TenantCapSeed>;
 }> {
   try {
-    const raw = await readFile(path.join(dir, "spendgate.config.json"), "utf8");
+    const raw = await readFile(path.join(dir, "meterhold.config.json"), "utf8");
     const parsed = JSON.parse(raw) as {
       defaultHardCapMicroUsd?: unknown;
       rateCard?: RateCard;

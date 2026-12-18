@@ -42,7 +42,7 @@ import {
   type StatusResult,
   type TenantCapSeed,
   type TokenCounts,
-} from "@spendgate/core";
+} from "@meterhold/core";
 import { classifyCancellation, onlyIndexFailed, type CancellationReason } from "./cancellation-reasons.js";
 import {
   META_SK,

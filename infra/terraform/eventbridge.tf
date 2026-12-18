@@ -1,23 +1,23 @@
 resource "aws_cloudwatch_event_bus" "cap_bus" {
-  name = "spendgate-${var.environment}"
+  name = "${var.name_prefix}-${var.environment}"
 }
 
 resource "aws_cloudwatch_event_rule" "budget_breached" {
-  name           = "spendgate-${var.environment}-budget-breached"
+  name           = "${var.name_prefix}-${var.environment}-budget-breached"
   event_bus_name = aws_cloudwatch_event_bus.cap_bus.name
 
   event_pattern = jsonencode({
-    source        = ["compositelogic.spendgate"]
+    source        = ["compositelogic.meterhold"]
     "detail-type" = ["BudgetBreached"]
   })
 }
 
 resource "aws_cloudwatch_event_rule" "budget_threshold" {
-  name           = "spendgate-${var.environment}-budget-threshold"
+  name           = "${var.name_prefix}-${var.environment}-budget-threshold"
   event_bus_name = aws_cloudwatch_event_bus.cap_bus.name
 
   event_pattern = jsonencode({
-    source        = ["compositelogic.spendgate"]
+    source        = ["compositelogic.meterhold"]
     "detail-type" = ["BudgetThresholdReached"]
   })
 }

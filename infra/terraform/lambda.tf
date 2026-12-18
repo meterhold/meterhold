@@ -7,12 +7,12 @@ data "archive_file" "lambda" {
 }
 
 resource "aws_cloudwatch_log_group" "lambda" {
-  name              = "/aws/lambda/spendgate-${var.environment}"
+  name              = "/aws/lambda/${var.name_prefix}-${var.environment}"
   retention_in_days = 14
 }
 
 resource "aws_lambda_function" "api" {
-  function_name    = "spendgate-${var.environment}"
+  function_name    = "${var.name_prefix}-${var.environment}"
   role             = aws_iam_role.lambda.arn
   runtime          = "nodejs22.x"
   handler          = "index.handler"
@@ -31,7 +31,7 @@ resource "aws_lambda_function" "api" {
       SOFT_WARN_PCT                   = tostring(var.soft_warn_pct)
       DEFAULT_RUN_HARD_CAP_MICRO_USD  = var.default_run_hard_cap_usd == null ? "" : tostring(floor(var.default_run_hard_cap_usd * 1000000))
       CONTROL_PLANE_EVENT_BUS_ARN     = var.control_plane_event_bus_arn == null ? "" : var.control_plane_event_bus_arn
-      SPENDGATE_SHARED_KEY_SECRET_ARN = var.shared_key_secret_arn == null ? "" : var.shared_key_secret_arn
+      METERHOLD_SHARED_KEY_SECRET_ARN = var.shared_key_secret_arn == null ? "" : var.shared_key_secret_arn
       RATE_CARD_JSON                  = var.rate_card_json == null ? "" : var.rate_card_json
       TENANT_CAPS_JSON                = var.tenant_caps_json == null ? "" : var.tenant_caps_json
     }

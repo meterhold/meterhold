@@ -1,5 +1,5 @@
 import { GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { requestFingerprint } from "@spendgate/core";
+import { requestFingerprint } from "@meterhold/core";
 import { beforeEach, describe, expect, it } from "vitest";
 import { canceled, conditional, harness, pair } from "./support.js";
 

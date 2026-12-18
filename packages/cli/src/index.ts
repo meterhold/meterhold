@@ -8,12 +8,12 @@ import { startDevServer } from "./commands/dev.js";
 import { init } from "./commands/init.js";
 import { resolveApiKey, status } from "./commands/status.js";
 
-export const PACKAGE_NAME = "spendgate";
+export const PACKAGE_NAME = "meterhold";
 
-export const USAGE = `spendgate <command>
+export const USAGE = `meterhold <command>
 
 Commands:
-  init [--dir .]
+  init [--dir .] [--cursor]
   dev [--port 8787]
   demo
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>]
@@ -40,6 +40,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       strict: true,
       options: {
         dir: { type: "string", default: "." },
+        cursor: { type: "boolean", default: false },
         port: { type: "string" },
         region: { type: "string", default: "us-east-1" },
         json: { type: "boolean", default: false },
@@ -57,14 +58,14 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       return command ? 0 : 1;
     }
     if (command === "init") {
-      await init({ dir: parsed.values.dir ?? "." });
-      io.stdout("wrote spendgate.config.json and spendgate.auto.tfvars.json\n");
+      await init({ dir: parsed.values.dir ?? ".", cursor: parsed.values.cursor ?? false });
+      io.stdout("wrote meterhold.config.json and meterhold.auto.tfvars.json\n");
       return 0;
     }
     if (command === "dev") {
       const port = Number(parsed.values.port ?? "8787");
       const server = await startDevServer({ port });
-      io.stdout(`spendgate dev listening on http://127.0.0.1:${server.port}\n`);
+      io.stdout(`meterhold dev listening on http://127.0.0.1:${server.port}\n`);
       await new Promise(() => undefined);
       return 0;
     }

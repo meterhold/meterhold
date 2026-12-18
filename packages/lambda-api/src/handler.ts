@@ -1,8 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { BudgetRepositoryPort, DomainEvent, EventBusPort } from "@spendgate/core";
+import type { BudgetRepositoryPort, DomainEvent, EventBusPort } from "@meterhold/core";
 import { header, route, type HttpEvent } from "./router.js";
 
-export const SERVICE_VERSION = "0.2.0";
+export const SERVICE_VERSION = "0.2.1";
 
 export interface HandlerResponse {
   statusCode: number;
@@ -31,7 +31,7 @@ function isHealth(event: HttpEvent): boolean {
 export function createHandler(deps: HandlerDeps) {
   return async function handle(event: HttpEvent): Promise<HandlerResponse> {
     if (!isHealth(event) && deps.sharedKey) {
-      const presented = header(event, "x-spendgate-key");
+      const presented = header(event, "x-meterhold-key");
       if (!presented || !sharedKeysMatch(presented, deps.sharedKey)) {
         return json(401, { error: "UNAUTHORIZED" });
       }
@@ -39,7 +39,7 @@ export function createHandler(deps: HandlerDeps) {
     const routed = route(event);
     if (routed.kind === "error") return json(routed.status, routed.body);
     if (routed.kind === "health") {
-      return json(200, { ok: true, service: "spendgate", version: SERVICE_VERSION });
+      return json(200, { ok: true, service: "meterhold", version: SERVICE_VERSION });
     }
     if (routed.kind === "status") {
       const period = routed.period ?? periodOf(deps.now?.() ?? new Date());

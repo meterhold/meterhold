@@ -2,7 +2,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 import { DynamoBudgetRepository } from "../src/dynamo-budget-repo.js";
-import type { RateCard } from "@spendgate/core";
+import type { RateCard } from "@meterhold/core";
 
 export const pair: RateCard = {
   flagship: {

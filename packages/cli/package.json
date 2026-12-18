@@ -1,9 +1,9 @@
 {
-  "name": "spendgate",
-  "version": "0.2.0",
+  "name": "meterhold",
+  "version": "0.2.1",
   "type": "module",
   "bin": {
-    "spendgate": "./dist/index.js"
+    "meterhold": "./dist/index.js"
   },
   "exports": {
     ".": {
@@ -20,7 +20,7 @@
     "@aws-sdk/client-ec2": "^3.716.0",
     "@aws-sdk/client-wafv2": "^3.716.0",
     "@aws-sdk/lib-dynamodb": "^3.716.0",
-    "@spendgate/core": "workspace:*"
+    "@meterhold/core": "workspace:*"
   },
   "devDependencies": {
     "aws-sdk-client-mock": "^4.1.0"

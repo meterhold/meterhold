@@ -13,7 +13,7 @@ const waf = mockClient(WAFV2Client);
 const ec2 = mockClient(EC2Client);
 const logs = mockClient(CloudWatchLogsClient);
 
-describe("spendgate audit", () => {
+describe("meterhold audit", () => {
   beforeEach(() => {
     waf.reset();
     ec2.reset();

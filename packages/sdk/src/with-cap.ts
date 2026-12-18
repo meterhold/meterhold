@@ -1,5 +1,5 @@
-import type { ReserveBody, SpendGateClient, UnavailablePolicy } from "./client.js";
-import { SpendGateDeniedError, SpendGateUnavailableError, isLoopOrRunCap } from "./errors.js";
+import type { ReserveBody, MeterHoldClient, UnavailablePolicy } from "./client.js";
+import { MeterHoldDeniedError, MeterHoldUnavailableError, isLoopOrRunCap } from "./errors.js";
 import { usageFrom, type ReservationLease, type SettlementReceipt, type Usage } from "./lease.js";
 import { salvageReserveBody } from "./salvage.js";
 
@@ -36,16 +36,16 @@ export interface CapSuccess<T> {
   receipt: SettlementReceipt;
 }
 
-export async function openGovernedLease(client: SpendGateClient, request: CapRequest): Promise<LeaseView> {
+export async function openGovernedLease(client: MeterHoldClient, request: CapRequest): Promise<LeaseView> {
   try {
     return await reservedView(client, request, false);
   } catch (error) {
-    if (error instanceof SpendGateUnavailableError) return degradedView(client, request, error);
+    if (error instanceof MeterHoldUnavailableError) return degradedView(client, request, error);
     if (request.onLoopOrRunCap === "salvage-final-answer" && isLoopOrRunCap(error)) {
       try {
         return await reservedView(client, salvageReserveBody(request, error, request.fallbackModel), true);
       } catch (salvageError) {
-        if (!(salvageError instanceof SpendGateDeniedError) && !(salvageError instanceof SpendGateUnavailableError)) {
+        if (!(salvageError instanceof MeterHoldDeniedError) && !(salvageError instanceof MeterHoldUnavailableError)) {
           throw salvageError;
         }
         throw error;
@@ -56,7 +56,7 @@ export async function openGovernedLease(client: SpendGateClient, request: CapReq
 }
 
 export async function withCap<T>(
-  client: SpendGateClient,
+  client: MeterHoldClient,
   request: CapRequest,
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
 ): Promise<CapSuccess<T>> {
@@ -64,12 +64,12 @@ export async function withCap<T>(
     const view = await openGovernedLease(client, request);
     return await execute(view, fn);
   } catch (error) {
-    if (error instanceof SpendGateUnavailableError) return degrade(client, request, fn, error);
+    if (error instanceof MeterHoldUnavailableError) return degrade(client, request, fn, error);
     throw error;
   }
 }
 
-async function reservedView(client: SpendGateClient, request: ReserveBody, salvage: boolean): Promise<LeaseView> {
+async function reservedView(client: MeterHoldClient, request: ReserveBody, salvage: boolean): Promise<LeaseView> {
   const reserved = await client.reserve(request);
   const lease = client.openLease({
     ...reserved,
@@ -107,10 +107,10 @@ async function execute<T>(
 }
 
 async function degrade<T>(
-  client: SpendGateClient,
+  client: MeterHoldClient,
   request: CapRequest,
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
-  error: SpendGateUnavailableError,
+  error: MeterHoldUnavailableError,
 ): Promise<CapSuccess<T>> {
   const view = degradedView(client, request, error);
   const value = await fn(view);
@@ -120,7 +120,7 @@ async function degrade<T>(
   };
 }
 
-function degradedView(client: SpendGateClient, request: CapRequest, error: SpendGateUnavailableError): LeaseView {
+function degradedView(client: MeterHoldClient, request: CapRequest, error: MeterHoldUnavailableError): LeaseView {
   const policy: UnavailablePolicy = client.onUnavailable;
   if (policy === "fail-closed") throw error;
   const model = policy === "fail-open" ? request.model : policy.fallbackModel;

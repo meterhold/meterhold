@@ -15,7 +15,7 @@ async function post(port: number, body: unknown): Promise<Response> {
   });
 }
 
-describe("spendgate dev", () => {
+describe("meterhold dev", () => {
   it("does not import the AWS SDK", () => {
     const source = readFileSync(new URL("../src/commands/dev.ts", import.meta.url), "utf8");
     expect(source).not.toContain("@aws-sdk");
@@ -77,10 +77,10 @@ describe("spendgate dev", () => {
     }
   });
 
-  it("loads spendgate.config.json and decodes the status tenant id", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "spendgate-dev-"));
+  it("loads meterhold.config.json and decodes the status tenant id", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-dev-"));
     await writeFile(
-      path.join(dir, "spendgate.config.json"),
+      path.join(dir, "meterhold.config.json"),
       JSON.stringify({ defaultHardCapMicroUsd: 1 }),
       "utf8",
     );

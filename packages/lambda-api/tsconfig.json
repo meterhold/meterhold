@@ -4,8 +4,8 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
-      "@spendgate/core": ["../core/src/index.ts"],
-      "@spendgate/aws": ["../aws/src/index.ts"]
+      "@meterhold/core": ["../core/src/index.ts"],
+      "@meterhold/aws": ["../aws/src/index.ts"]
     }
   },
   "include": ["src", "test"]

@@ -20,7 +20,7 @@ import {
   type SettleFailure,
   type SettleResult,
   type SettlementReceipt,
-  type SpendGateErrorCode,
+  type MeterHoldErrorCode,
   type StatusResult,
   type TenantStatusBody,
   type TokenCounts,
@@ -150,7 +150,7 @@ function suggestRescue(
 
 function failure(
   httpStatus: ReserveFailure["httpStatus"],
-  error: SpendGateErrorCode,
+  error: MeterHoldErrorCode,
   fields: Record<string, unknown>,
   events: DomainEvent[] = [],
 ): ReserveFailure {
@@ -159,7 +159,7 @@ function failure(
 
 function settleFailure(
   httpStatus: SettleFailure["httpStatus"],
-  error: SpendGateErrorCode,
+  error: MeterHoldErrorCode,
   fields: Record<string, unknown>,
 ): SettleFailure {
   return { ok: false, httpStatus, error, body: { error, ...fields } };

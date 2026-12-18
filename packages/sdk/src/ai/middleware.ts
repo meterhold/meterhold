@@ -1,10 +1,10 @@
-import type { SpendGateClient } from "../client.js";
+import type { MeterHoldClient } from "../client.js";
 import type { FinalizeAction, Usage } from "../lease.js";
 import { openGovernedLease, withCap, type CapRequest, type LeaseView } from "../with-cap.js";
 
 export interface LanguageModelMiddlewareParams {
   providerOptions?: {
-    spendgate?: CapRequest;
+    meterhold?: CapRequest;
   };
   tools?: unknown;
   maxOutputTokens?: number;
@@ -33,7 +33,7 @@ export interface LanguageModelV1Middleware {
 
 export type LanguageModelV2Middleware = LanguageModelV1Middleware;
 
-export interface SpendGateMiddlewareOptions {
+export interface MeterHoldMiddlewareOptions {
   models?: Record<string, LanguageModelLike>;
 }
 
@@ -41,10 +41,10 @@ type LeaseFinalizer = {
   finalize: (action: FinalizeAction) => Promise<unknown>;
 };
 
-export function spendgateMiddleware(
-  client: SpendGateClient,
+export function meterholdMiddleware(
+  client: MeterHoldClient,
   defaults: Partial<CapRequest> = {},
-  options: SpendGateMiddlewareOptions = {},
+  options: MeterHoldMiddlewareOptions = {},
 ): LanguageModelV2Middleware {
   return {
     async wrapGenerate({ doGenerate, params }) {
@@ -70,12 +70,12 @@ export function spendgateMiddleware(
 }
 
 function mergeRequest(defaults: Partial<CapRequest>, params: LanguageModelMiddlewareParams): CapRequest {
-  const spendgate = params.providerOptions?.spendgate;
+  const meterhold = params.providerOptions?.meterhold;
   return {
-    tenantId: spendgate?.tenantId ?? defaults.tenantId ?? "",
-    model: spendgate?.model ?? defaults.model ?? "",
+    tenantId: meterhold?.tenantId ?? defaults.tenantId ?? "",
+    model: meterhold?.model ?? defaults.model ?? "",
     ...defaults,
-    ...spendgate,
+    ...meterhold,
   };
 }
 

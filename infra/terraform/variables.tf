@@ -1,5 +1,5 @@
 variable "aws_region" {
-  description = "AWS region for the spendgate stack."
+  description = "AWS region for the meterhold stack."
   type        = string
   default     = "us-east-1"
 }
@@ -8,6 +8,17 @@ variable "environment" {
   description = "Name suffix for created resources."
   type        = string
   default     = "dev"
+}
+
+variable "name_prefix" {
+  description = "Prefix for the table, function, bus, and IAM names. A new apply creates <prefix>-<environment>."
+  type        = string
+  default     = "meterhold"
+
+  validation {
+    condition     = can(regex("^[a-z0-9-]{1,32}$", var.name_prefix))
+    error_message = "name_prefix must be 1-32 lowercase letters, numbers, or hyphens."
+  }
 }
 
 variable "default_hard_cap_usd" {

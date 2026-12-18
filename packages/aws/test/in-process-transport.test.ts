@@ -1,4 +1,4 @@
-import { InMemoryBudgetRepository } from "@spendgate/core";
+import { InMemoryBudgetRepository } from "@meterhold/core";
 import { describe, expect, it } from "vitest";
 import { inProcessTransport } from "../src/in-process-transport.js";
 import { pair } from "./support.js";

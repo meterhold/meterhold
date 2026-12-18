@@ -1,16 +1,16 @@
-export const PACKAGE_NAME = "@spendgate/sdk";
-export const AI_PACKAGE_EXPORT = "@spendgate/sdk/ai";
+export const PACKAGE_NAME = "@meterhold/sdk";
+export const AI_PACKAGE_EXPORT = "@meterhold/sdk/ai";
 
 export {
-  SpendGateClient,
-  type SpendGateClientConfig,
-  type SpendGateTransport,
+  MeterHoldClient,
+  type MeterHoldClientConfig,
+  type MeterHoldTransport,
   type TransportResult,
   type UnavailablePolicy,
   type ReserveBody,
   type ReserveResponse,
 } from "./client.js";
-export { SpendGateError, SpendGateDeniedError, SpendGateUnavailableError, isLoopOrRunCap } from "./errors.js";
+export { MeterHoldError, MeterHoldDeniedError, MeterHoldUnavailableError, isLoopOrRunCap } from "./errors.js";
 export { ReservationLease, usageFrom, type Usage, type FinalizeAction, type SettlementReceipt } from "./lease.js";
 export { hashStep, type StepIdentity } from "./hash-step.js";
 export { estimateTokensFromText } from "./tokens.js";

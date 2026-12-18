@@ -24,8 +24,8 @@ await build({
     js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
   },
   alias: {
-    "@spendgate/core": path.join(packages, "core/src/index.ts"),
-    "@spendgate/aws": path.join(packages, "aws/src/index.ts"),
+    "@meterhold/core": path.join(packages, "core/src/index.ts"),
+    "@meterhold/aws": path.join(packages, "aws/src/index.ts"),
   },
 });
 
