@@ -28,5 +28,12 @@ describe("meterhold mcp", () => {
       operator,
     );
     expect(JSON.stringify(called)).toContain("preventedMicroUsd");
+    const listedText = JSON.stringify(listed);
+    expect(listedText).not.toContain("meterhold_set_tenant_cap");
+    const denied = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "meterhold_set_tenant_state", arguments: { tenantId: "acme", state: "ACTIVE" } } },
+      operator,
+    );
+    expect(JSON.stringify(denied)).toContain("READ_ONLY");
   });
 });

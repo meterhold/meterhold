@@ -25,7 +25,7 @@ export function dynamoOperator(options: { table: string; region: string; period?
     async status(tenantId) {
       const period = periodFor();
       const result = await repo.getStatus(tenantId, period);
-      return result.ok ? { ...result.body } : { ...result.body };
+      return { ...result.body };
     },
     async setCap(tenantId, hardCapMicroUsd) {
       const period = periodFor();

@@ -15,7 +15,7 @@ export const PACKAGE_NAME = "meterhold";
 export const USAGE = `meterhold <command>
 
 Commands:
-  init [--dir .] [--cursor]
+  init [--dir .] [--cursor] [--claude]
   dev [--port 8787]
   demo
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>]
@@ -23,7 +23,7 @@ Commands:
   freeze --tenant <id> --table <name>
   unfreeze --tenant <id> --table <name>
   audit [--region us-east-1] [--json]
-  mcp [--table <name>] [--region <region>]
+  mcp [--table <name>] [--region <region>] [--allow-write]
 
 AWS FinOps audit only.
 `;
@@ -47,6 +47,9 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       options: {
         dir: { type: "string", default: "." },
         cursor: { type: "boolean", default: false },
+        claude: { type: "boolean", default: false },
+        mcp: { type: "boolean", default: false },
+        "allow-write": { type: "boolean", default: false },
         port: { type: "string" },
         region: { type: "string", default: "us-east-1" },
         json: { type: "boolean", default: false },
@@ -66,7 +69,11 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       return command ? 0 : 1;
     }
     if (command === "init") {
-      await init({ dir: parsed.values.dir ?? ".", cursor: parsed.values.cursor ?? false });
+      await init({
+        dir: parsed.values.dir ?? ".",
+        cursor: parsed.values.cursor ?? false,
+        claude: Boolean(parsed.values.claude || parsed.values.mcp),
+      });
       io.stdout("wrote meterhold.config.json and meterhold.auto.tfvars.json\n");
       return 0;
     }
@@ -102,8 +109,16 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       return govern(command, parsed.values, io);
     }
     if (command === "mcp") {
-      await runMcp(io, { table: parsed.values.table, region: parsed.values.region ?? "us-east-1" });
+      await runMcp(io, {
+        table: parsed.values.table,
+        region: parsed.values.region ?? "us-east-1",
+        allowWrite: parsed.values["allow-write"] ?? false,
+      });
       return 0;
+    }
+    if (command === "audit" && (parsed.values.mcp || parsed.values.claude || parsed.values["allow-write"])) {
+      io.stderr(USAGE);
+      return 1;
     }
     if (command === "audit") {
       const result = await audit({ region: parsed.values.region ?? "us-east-1", json: parsed.values.json ?? false });
@@ -182,13 +197,13 @@ async function govern(
   return 0;
 }
 
-async function runMcp(io: Io, options: { table?: string; region: string }): Promise<void> {
+async function runMcp(io: Io, options: { table?: string; region: string; allowWrite: boolean }): Promise<void> {
   const operator = options.table ? dynamoOperator({ table: options.table, region: options.region }) : memoryOperator();
   const { createInterface } = await import("node:readline");
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim().length === 0) continue;
-    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator);
+    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator, { allowWrite: options.allowWrite });
     io.stdout(`${JSON.stringify(response)}\n`);
   }
 }

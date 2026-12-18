@@ -47,7 +47,7 @@ export const meterholdProviderImportRule = {
 };
 `;
 
-export async function init(options: { dir: string; cursor?: boolean }): Promise<void> {
+export async function init(options: { dir: string; cursor?: boolean; claude?: boolean }): Promise<void> {
   await mkdir(options.dir, { recursive: true });
   const config = {
     defaultHardCapMicroUsd: 500_000_000,
@@ -70,6 +70,9 @@ export async function init(options: { dir: string; cursor?: boolean }): Promise<
     await mkdir(rulesDir, { recursive: true });
     await writeFile(path.join(rulesDir, "meterhold.mdc"), CURSOR_RULE, "utf8");
     await writeFile(path.join(options.dir, "meterhold.eslint.config.snippet.mjs"), ESLINT_SNIPPET, "utf8");
+    await writeFile(path.join(options.dir, ".cursor", "mcp.json"), `${JSON.stringify(MCP_CONFIG, null, 2)}\n`, "utf8");
+  }
+  if (options.claude) {
     await writeFile(path.join(options.dir, ".mcp.json"), `${JSON.stringify(MCP_CONFIG, null, 2)}\n`, "utf8");
   }
 }
