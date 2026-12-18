@@ -53,6 +53,31 @@ export {
   softWarnHeadroom,
 } from "./domain/estimator.js";
 export { DEFAULT_RATE_CARD, RATE_CARD_AS_OF, rateCardFromJson, lookupRate, scaleLongContext } from "./domain/rate-card.js";
+export {
+  FIRECRAWL_CREDIT_MICRO_USD,
+  TOOL_RATE_CARDS,
+  ToolRateError,
+  quoteToolHold,
+  x402,
+  x402FromHeaders,
+} from "./domain/tool-rate-card.js";
+export type { ToolRateName } from "./domain/tool-rate-card.js";
+export {
+  CanonicalJsonError,
+  argsSha256,
+  canonicalizeJson,
+} from "./domain/canonicalize.js";
+export {
+  DEFAULT_LEASE_TTL_SECONDS,
+  DEFAULT_RECEIPT_TTL_SECONDS,
+  RECEIPT_SUMMARY_MAX_BYTES,
+  boundReceiptSummary,
+  dedupeKeyFor,
+  judgeDedupe,
+  planDedupe,
+  resolveDedupeMode,
+} from "./domain/dedupe-key.js";
+export type { DedupeMode, DedupeRecord, DedupeStatus, DedupeVerdict } from "./domain/dedupe-key.js";
 export { RECEIPT_SCHEMA_VERSION, fallbackSavingsMicroUsd, estimatedLoopSavingsMicroUsd } from "./domain/receipt.js";
 export { TenantCapsSchema, tenantCapsFromJson } from "./domain/tenant-caps.js";
 export {

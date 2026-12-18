@@ -27,3 +27,7 @@ export function ledgerPk(tenantId: string, period: string): string {
 export function ledgerSk(settledAtIso: string, reservationId: string): string {
   return `TX#${settledAtIso}#${reservationId}`;
 }
+
+export function dedupePk(dedupeKey: string): string {
+  return `DEDUPE#${dedupeKey}`;
+}

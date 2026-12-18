@@ -56,7 +56,7 @@ describe("lambda handler", () => {
       }),
     );
     expect(health.statusCode).toBe(200);
-    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.3.0" });
+    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.3.1" });
     expect(health.headers["server-timing"]).toMatch(/^meterhold;dur=\d+\.\d$/);
   });
 

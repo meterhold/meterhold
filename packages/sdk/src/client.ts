@@ -44,6 +44,15 @@ export interface ReserveBody {
   actionName?: string;
   rootRunId?: string;
   maxRootRunMicroUsd?: number;
+  actionId?: string;
+  toolVendor?: string;
+  args?: unknown;
+  idempotency?: {
+    mode?: "off" | "step" | "run";
+    stepKey?: string;
+    leaseTtlSeconds?: number;
+    receiptTtlSeconds?: number;
+  };
 }
 
 export interface ReserveResponse {
@@ -56,6 +65,11 @@ export interface ReserveResponse {
   downgraded: boolean;
   expiresAt: string;
   idempotent: boolean;
+  decision?: "DEDUPED_REPLAY";
+  chargedMicroUsd?: number;
+  preventedMicroUsd?: number;
+  cachedReceipt?: Record<string, unknown>;
+  retryAfterMs?: number;
 }
 
 export class MeterHoldClient {
@@ -117,39 +131,78 @@ export class MeterHoldClient {
       action: string;
       estMicroUsd: number;
       actualMicroUsd?: number;
+      holdMicroUsd?: number;
+      rateCardOverride?: Record<string, number>;
       rootRunId?: string;
       maxRootRunMicroUsd?: number;
       maxRunMicroUsd?: number;
       stepFingerprint?: string;
       idempotencyKey?: string;
+      actionId?: string;
+      toolVendor?: string;
+      args?: unknown;
+      idempotency?: {
+        mode?: "off" | "step" | "run";
+        stepKey?: string;
+        leaseTtlSeconds?: number;
+        receiptTtlSeconds?: number;
+      };
+      receiptSummary?: string;
+      retryableOnThrow?: boolean;
     },
     fn: () => Promise<T>,
-  ): Promise<{ value: T; receipt: SettlementReceipt }> {
-    const reserved = await this.reserve({
-      tenantId: input.tenantId,
-      kind: "action",
-      actionName: input.action,
-      estMicroUsd: input.estMicroUsd,
-      maxOutputTokens: 0,
-      runId: input.runId,
-      runHardCapMicroUsd: input.maxRunMicroUsd ?? input.estMicroUsd,
-      ...(input.rootRunId === undefined ? {} : { rootRunId: input.rootRunId }),
-      ...(input.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: input.maxRootRunMicroUsd }),
-      ...(input.stepFingerprint === undefined ? {} : { stepFingerprint: input.stepFingerprint }),
-      ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
-    });
+  ): Promise<
+    | { decision: "HELD"; value: T; receipt: SettlementReceipt; chargedMicroUsd: number }
+    | { decision: "DEDUPED_REPLAY"; chargedMicroUsd: 0; preventedMicroUsd: number; cachedReceipt?: Record<string, unknown> }
+    | { decision: "IN_FLIGHT_CONFLICT"; retryAfterMs: number }
+  > {
+    const estMicroUsd = actionEstimate(input);
+    let reserved: ReserveResponse;
+    try {
+      reserved = await this.reserve({
+        tenantId: input.tenantId,
+        kind: "action",
+        actionName: input.action,
+        estMicroUsd,
+        maxOutputTokens: 0,
+        runId: input.runId,
+        runHardCapMicroUsd: input.maxRunMicroUsd ?? estMicroUsd,
+        ...(input.rootRunId === undefined ? {} : { rootRunId: input.rootRunId }),
+        ...(input.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: input.maxRootRunMicroUsd }),
+        ...(input.stepFingerprint === undefined ? {} : { stepFingerprint: input.stepFingerprint }),
+        ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
+        ...(input.actionId === undefined ? {} : { actionId: input.actionId }),
+        ...(input.toolVendor === undefined ? {} : { toolVendor: input.toolVendor }),
+        ...(input.args === undefined ? {} : { args: input.args }),
+        ...(input.idempotency === undefined ? {} : { idempotency: input.idempotency }),
+      });
+    } catch (error) {
+      if (error instanceof MeterHoldDeniedError && error.code === "IN_FLIGHT_CONFLICT") {
+        const retryAfter = error.body.retryAfterMs;
+        return { decision: "IN_FLIGHT_CONFLICT", retryAfterMs: typeof retryAfter === "number" ? retryAfter : 0 };
+      }
+      throw error;
+    }
+    if (reserved.decision === "DEDUPED_REPLAY") {
+      return {
+        decision: "DEDUPED_REPLAY",
+        chargedMicroUsd: 0,
+        preventedMicroUsd: reserved.preventedMicroUsd ?? estMicroUsd,
+        ...(reserved.cachedReceipt === undefined ? {} : { cachedReceipt: reserved.cachedReceipt }),
+      };
+    }
     try {
       const value = await fn();
       const receipt = await this.settle({
         reservationId: reserved.reservationId,
-        actualMicroUsd: input.actualMicroUsd ?? input.estMicroUsd,
+        actualMicroUsd: input.actualMicroUsd ?? estMicroUsd,
         outcome: "COMPLETED",
+        ...(input.receiptSummary === undefined ? {} : { receiptSummary: input.receiptSummary }),
       });
-      return { value, receipt };
+      return { decision: "HELD", value, receipt, chargedMicroUsd: input.actualMicroUsd ?? estMicroUsd };
     } catch (error) {
-      await this.settle({ reservationId: reserved.reservationId, actualMicroUsd: 0, outcome: "CANCELLED" }).catch(
-        () => undefined,
-      );
+      const outcome = input.retryableOnThrow ? "FAILED_RETRYABLE" : "CANCELLED";
+      await this.settle({ reservationId: reserved.reservationId, actualMicroUsd: 0, outcome }).catch(() => undefined);
       throw error;
     }
   }
@@ -218,6 +271,18 @@ export class MeterHoldClient {
       clearTimeout(timer);
     }
   }
+}
+
+function actionEstimate(input: {
+  action: string;
+  estMicroUsd: number;
+  holdMicroUsd?: number;
+  rateCardOverride?: Record<string, number>;
+}): number {
+  if (input.holdMicroUsd !== undefined) return input.holdMicroUsd;
+  const overridden = input.rateCardOverride?.[input.action];
+  if (overridden !== undefined) return overridden;
+  return input.estMicroUsd;
 }
 
 async function readPayload(response: Response): Promise<Record<string, unknown>> {

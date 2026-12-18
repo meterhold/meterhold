@@ -1,6 +1,6 @@
 export type TenantStatus = "ACTIVE" | "THROTTLED" | "FROZEN";
 export type ReservationStatus = "OPEN" | "SETTLED" | "CANCELLED" | "EXPIRED";
-export type SettlementOutcome = "COMPLETED" | "CANCELLED";
+export type SettlementOutcome = "COMPLETED" | "CANCELLED" | "FAILED_RETRYABLE";
 export type LoopPattern = "IDENTICAL_RETRY" | "PING_PONG";
 
 export type MeterHoldErrorCode =
@@ -15,6 +15,7 @@ export type MeterHoldErrorCode =
   | "RUN_BUDGET_EXCEEDED"
   | "LOOP_DETECTED"
   | "TENANT_FROZEN"
+  | "IN_FLIGHT_CONFLICT"
   | "INTERNAL";
 
 export interface TokenCounts {
@@ -83,6 +84,8 @@ export interface ReservationRecord {
   createdAt: string;
   settledAt?: string;
   idempotencyKey?: string;
+  dedupeKey?: string;
+  receiptTtlSeconds?: number;
 }
 
 export interface RunRecord {
@@ -142,6 +145,10 @@ export interface ReserveSuccess {
   downgraded: boolean;
   expiresAt: string;
   idempotent: boolean;
+  decision?: "DEDUPED_REPLAY";
+  chargedMicroUsd?: number;
+  preventedMicroUsd?: number;
+  cachedReceipt?: Record<string, unknown>;
   events: DomainEvent[];
 }
 

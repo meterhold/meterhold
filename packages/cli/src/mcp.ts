@@ -31,7 +31,7 @@ function tenantState(value: unknown): "ACTIVE" | "THROTTLED" | "FROZEN" {
 
 async function callTool(name: string, args: Record<string, unknown>, operator: McpOperator, allowWrite: boolean): Promise<Record<string, unknown>> {
   if (WRITE_NAMES.has(name) && !allowWrite) {
-    return { error: "READ_ONLY", message: "Pass --allow-write to change a cap or tenant state." };
+    return { error: "WRITE_DISABLED_PASS_ALLOW_WRITE", message: "Pass --allow-write to change a cap or tenant state." };
   }
   const tenantId = typeof args.tenantId === "string" ? args.tenantId : "";
   if (name === "meterhold_tenant_status") return operator.status(tenantId);
@@ -57,7 +57,7 @@ export async function handleMcpMessage(
       id,
       result: {
         protocolVersion: "2024-11-05",
-        serverInfo: { name: "meterhold", version: "0.3.0" },
+        serverInfo: { name: "meterhold", version: "0.3.1" },
         capabilities: { tools: {} },
       },
     };
