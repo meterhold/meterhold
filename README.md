@@ -78,7 +78,7 @@ Loop and run denies stay on the request. They do not page the tenant channel.
 
 ## Trust boundary
 
-spendgate stores tenant ids, model ids, token counts, and integer micro-USD. It does not store prompts, completions, tool arguments, or provider API keys. Step fingerprints are hashes computed in your process. `hashStep` uses Node's `node:crypto`; on an Edge runtime, hash that same canonical JSON with Web Crypto.
+spendgate stores tenant ids, model ids, token counts, and integer micro-USD. It does not store prompts, completions, tool arguments, or provider API keys. Step fingerprints are a pure SHA-256 of canonical JSON, so `hashStep` runs in Node and in edge isolates.
 
 There is no DynamoDB `Scan` in the runtime or in the Lambda policy. There is no Postgres, no Redis, and no customer-managed KMS key. Amounts are integers: `1 USD = 1,000,000` micro-USD.
 
@@ -182,6 +182,23 @@ const model = wrapLanguageModel({
 ```
 
 `onLoopOrRunCap: "salvage-final-answer"` spends one more monthly hold on the fallback model, with tools removed and output capped at 512 tokens. It does not bypass a frozen tenant or an exhausted monthly cap. If you already hold an `await using` lease and leave the block without `settle`, disposal cancels the hold.
+
+The default Terraform auth mode is `AWS_IAM`. Plain `fetch` gets `403`. Sign with `createSigV4Fetch` from `@spendgate/aws`, or skip HTTP when the caller is already in the account:
+
+```ts
+import { createSigV4Fetch, defaultAwsCredentials, inProcessTransport, createSpendGate } from "@spendgate/aws";
+import { SpendGateClient } from "@spendgate/sdk";
+
+const signed = new SpendGateClient({
+  endpoint: process.env.SPENDGATE_ENDPOINT!,
+  fetchImpl: createSigV4Fetch({ region: "us-east-1", credentials: defaultAwsCredentials }),
+});
+
+const { repo } = createSpendGate({ tableName: "spendgate", eventBusName: "spendgate" });
+const local = new SpendGateClient({ transport: inProcessTransport(repo) });
+```
+
+`@spendgate/sdk` does not depend on `@spendgate/aws`. The transport object is structural, so browser and edge builds stay free of the AWS SDK.
 
 Pass `providerOptions.spendgate` (`tenantId`, `model`, `runId`, `runHardCapMicroUsd`, `stepFingerprint`, `onLoopOrRunCap`) when you want per-call overrides on the middleware.
 

@@ -29,6 +29,7 @@ describe("sdk packaging", () => {
     for (const file of sourceFiles(path.join(root, "../src"))) {
       const text = readFileSync(file, "utf8");
       expect(text).not.toMatch(/@aws-sdk\//);
+      expect(text).not.toContain("@spendgate/aws");
       expect(text).not.toContain("@spendgate/core");
       expect(text).not.toContain("node:crypto");
     }
