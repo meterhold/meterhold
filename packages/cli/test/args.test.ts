@@ -46,7 +46,8 @@ describe("meterhold args", () => {
       },
     });
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.text)).toEqual({
+    expect(result.text).toContain("Prevented Overspend: $0.00");
+    expect(JSON.parse(result.text.slice(0, result.text.indexOf("\nSettled")))).toEqual({
       tenantId: "acme",
       period: "2026-12",
       hardCapMicroUsd: 5,

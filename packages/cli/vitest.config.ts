@@ -12,6 +12,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@meterhold/core": path.resolve(here, "../core/src/index.ts"),
+      "@meterhold/aws": path.resolve(here, "../aws/src/index.ts"),
     },
   },
 });

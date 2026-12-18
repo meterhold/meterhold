@@ -66,6 +66,9 @@ importers:
       '@aws-sdk/lib-dynamodb':
         specifier: ^3.716.0
         version: 3.1193.0
+      '@meterhold/aws':
+        specifier: workspace:*
+        version: link:../aws
       '@meterhold/core':
         specifier: workspace:*
         version: link:../core

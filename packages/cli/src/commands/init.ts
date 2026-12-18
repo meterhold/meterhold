@@ -16,6 +16,15 @@ Call a model only inside \`withCap\` from \`@meterhold/sdk\` or \`meterholdMiddl
 - A missing rate-card id is \`400 UNKNOWN_MODEL\` unless \`estMicroUsd\` is set.
 `;
 
+const MCP_CONFIG = {
+  mcpServers: {
+    meterhold: {
+      command: "npx",
+      args: ["-y", "meterhold", "mcp"],
+    },
+  },
+};
+
 const ESLINT_SNIPPET = `// Paste into eslint.config.mjs. This file does not install a plugin.
 export const meterholdProviderImportRule = {
   files: ["**/*.{ts,tsx,mjs,js}"],
@@ -61,5 +70,6 @@ export async function init(options: { dir: string; cursor?: boolean }): Promise<
     await mkdir(rulesDir, { recursive: true });
     await writeFile(path.join(rulesDir, "meterhold.mdc"), CURSOR_RULE, "utf8");
     await writeFile(path.join(options.dir, "meterhold.eslint.config.snippet.mjs"), ESLINT_SNIPPET, "utf8");
+    await writeFile(path.join(options.dir, ".mcp.json"), `${JSON.stringify(MCP_CONFIG, null, 2)}\n`, "utf8");
   }
 }
