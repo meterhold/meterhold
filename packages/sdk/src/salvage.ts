@@ -1,4 +1,4 @@
-import type { SpendGateDeniedError } from "./errors.js";
+import type { MeterHoldDeniedError } from "./errors.js";
 import type { ReserveBody } from "./client.js";
 
 const SALVAGE_SUFFIX = ":salvage";
@@ -6,7 +6,7 @@ const IDEMPOTENCY_LIMIT = 128;
 
 export function salvageReserveBody(
   request: ReserveBody,
-  error: SpendGateDeniedError,
+  error: MeterHoldDeniedError,
   fallbackModel?: string,
 ): ReserveBody {
   const maxTokens = request.maxOutputTokens ?? request.maxTokens ?? 512;

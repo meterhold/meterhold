@@ -1,34 +1,34 @@
-export class SpendGateError extends Error {
+export class MeterHoldError extends Error {
   readonly code: string;
   readonly status: number;
   readonly body: Record<string, unknown>;
 
   constructor(code: string, status: number, body: Record<string, unknown> = {}) {
     super(code);
-    this.name = "SpendGateError";
+    this.name = "MeterHoldError";
     this.code = code;
     this.status = status;
     this.body = body;
   }
 }
 
-export class SpendGateDeniedError extends SpendGateError {
+export class MeterHoldDeniedError extends MeterHoldError {
   constructor(code: string, status: number, body: Record<string, unknown> = {}) {
     super(code, status, body);
-    this.name = "SpendGateDeniedError";
+    this.name = "MeterHoldDeniedError";
   }
 }
 
-export class SpendGateUnavailableError extends SpendGateError {
+export class MeterHoldUnavailableError extends MeterHoldError {
   constructor(code: string, status: number, body: Record<string, unknown> = {}) {
     super(code, status, body);
-    this.name = "SpendGateUnavailableError";
+    this.name = "MeterHoldUnavailableError";
   }
 }
 
-export function isLoopOrRunCap(error: unknown): error is SpendGateDeniedError {
+export function isLoopOrRunCap(error: unknown): error is MeterHoldDeniedError {
   return (
-    error instanceof SpendGateDeniedError &&
+    error instanceof MeterHoldDeniedError &&
     (error.code === "LOOP_DETECTED" || error.code === "RUN_BUDGET_EXCEEDED")
   );
 }

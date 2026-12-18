@@ -1,4 +1,4 @@
-import { SpendGateClient } from "../src/client.js";
+import { MeterHoldClient } from "../src/client.js";
 
 export interface RecordedCall {
   url: string;
@@ -34,14 +34,14 @@ export const receipt = {
   settledAt: "2026-12-17T00:01:00.000Z",
 };
 
-export function clientWith(fetchImpl: typeof fetch, extra: { timeoutMs?: number; onUnavailable?: SpendGateClient["onUnavailable"]; onDegraded?: (error: Error) => void } = {}) {
+export function clientWith(fetchImpl: typeof fetch, extra: { timeoutMs?: number; onUnavailable?: MeterHoldClient["onUnavailable"]; onDegraded?: (error: Error) => void } = {}) {
   const calls: RecordedCall[] = [];
   const wrapped: typeof fetch = (input, init) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     calls.push({ url: String(input), body });
     return fetchImpl(input, init);
   };
-  const client = new SpendGateClient({
+  const client = new MeterHoldClient({
     endpoint: "https://gate.test",
     fetchImpl: wrapped,
     timeoutMs: extra.timeoutMs,

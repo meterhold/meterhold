@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { SettlementReceipt as CoreReceipt } from "@spendgate/core";
+import type { SettlementReceipt as CoreReceipt } from "@meterhold/core";
 import type { SettlementReceipt as SdkReceipt } from "../src/lease.js";
 
 type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
@@ -29,8 +29,8 @@ describe("sdk packaging", () => {
     for (const file of sourceFiles(path.join(root, "../src"))) {
       const text = readFileSync(file, "utf8");
       expect(text).not.toMatch(/@aws-sdk\//);
-      expect(text).not.toContain("@spendgate/aws");
-      expect(text).not.toContain("@spendgate/core");
+      expect(text).not.toContain("@meterhold/aws");
+      expect(text).not.toContain("@meterhold/core");
       expect(text).not.toContain("node:crypto");
     }
     expect(receiptsMatch).toBe(true);
@@ -40,7 +40,7 @@ describe("sdk packaging", () => {
     const declarations = sourceFiles(path.join(sdkRoot, "dist")).filter((file) => file.endsWith(".d.ts"));
     expect(declarations.length).toBeGreaterThan(0);
     for (const file of declarations) {
-      expect(readFileSync(file, "utf8")).not.toContain("@spendgate/core");
+      expect(readFileSync(file, "utf8")).not.toContain("@meterhold/core");
     }
   });
 });

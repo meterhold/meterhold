@@ -1,6 +1,6 @@
 {
-  "name": "@spendgate/lambda-api",
-  "version": "0.2.0",
+  "name": "@meterhold/lambda-api",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "exports": {
@@ -13,8 +13,8 @@
   "types": "./dist/index.d.ts",
   "files": ["dist"],
   "dependencies": {
-    "@spendgate/aws": "workspace:*",
-    "@spendgate/core": "workspace:*"
+    "@meterhold/aws": "workspace:*",
+    "@meterhold/core": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "^0.24.2"

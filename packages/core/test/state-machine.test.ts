@@ -319,4 +319,36 @@ describe("state machine", () => {
     if (retry.ok) return;
     expect(retry.error).toBe("IDEMPOTENCY_CONFLICT");
   });
+
+  it("prices a regional Bedrock id from the unprefixed card key and keeps the requested model", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-17T00:00:00.000Z");
+    const reserved = applyReserve(db, request({ model: "us.flagship" }), engine(now));
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+    expect(reserved.approvedModel).toBe("us.flagship");
+    expect(reserved.estMicroUsd).toBe(100);
+
+    const settled = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 100,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+      },
+      engine(now),
+    );
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.receipt.actualMicroUsd).toBe(100);
+
+    const unknown = applyReserve(db, request({ model: "jp.flagship" }), engine(now));
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.error).toBe("UNKNOWN_MODEL");
+  });
 });

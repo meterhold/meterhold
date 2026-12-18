@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { status } from "../src/commands/status.js";
 import { USAGE, main } from "../src/index.js";
 
-describe("spendgate args", () => {
+describe("meterhold args", () => {
   it("rejects an unknown subcommand and prints usage", async () => {
     let stderr = "";
     const code = await main(["nope"], {
@@ -29,7 +29,7 @@ describe("spendgate args", () => {
       apiKey: "secret",
       fetchImpl: async (input, init) => {
         expect(String(input)).toContain("/v1/tenants/acme/status?period=2026-12");
-        expect(new Headers(init?.headers).get("x-spendgate-key")).toBe("secret");
+        expect(new Headers(init?.headers).get("x-meterhold-key")).toBe("secret");
         return new Response(
           JSON.stringify({
             tenantId: "acme",

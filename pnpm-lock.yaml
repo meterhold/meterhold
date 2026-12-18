@@ -41,7 +41,7 @@ importers:
       '@aws-sdk/lib-dynamodb':
         specifier: ^3.716.0
         version: 3.1193.0
-      '@spendgate/core':
+      '@meterhold/core':
         specifier: workspace:*
         version: link:../core
     devDependencies:
@@ -66,7 +66,7 @@ importers:
       '@aws-sdk/lib-dynamodb':
         specifier: ^3.716.0
         version: 3.1193.0
-      '@spendgate/core':
+      '@meterhold/core':
         specifier: workspace:*
         version: link:../core
     devDependencies:
@@ -82,10 +82,10 @@ importers:
 
   packages/lambda-api:
     dependencies:
-      '@spendgate/aws':
+      '@meterhold/aws':
         specifier: workspace:*
         version: link:../aws
-      '@spendgate/core':
+      '@meterhold/core':
         specifier: workspace:*
         version: link:../core
     devDependencies:
@@ -95,7 +95,7 @@ importers:
 
   packages/sdk:
     devDependencies:
-      '@spendgate/core':
+      '@meterhold/core':
         specifier: workspace:*
         version: link:../core
 

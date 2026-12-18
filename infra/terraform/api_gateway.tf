@@ -1,6 +1,6 @@
 resource "aws_apigatewayv2_api" "http" {
   count         = var.ingress_type == "http_api" ? 1 : 0
-  name          = "spendgate-${var.environment}"
+  name          = "${var.name_prefix}-${var.environment}"
   protocol_type = "HTTP"
 }
 
@@ -22,7 +22,7 @@ resource "aws_apigatewayv2_route" "default" {
 
 resource "aws_cloudwatch_log_group" "http_api" {
   count             = var.ingress_type == "http_api" ? 1 : 0
-  name              = "/aws/apigateway/spendgate-${var.environment}"
+  name              = "/aws/apigateway/${var.name_prefix}-${var.environment}"
   retention_in_days = 14
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SpendGateDeniedError } from "../src/errors.js";
+import { MeterHoldDeniedError } from "../src/errors.js";
 import { salvageReserveBody } from "../src/salvage.js";
 import { clientWith, jsonResponse, receipt, reserveOk } from "./support.js";
 
@@ -34,7 +34,7 @@ describe("salvage-final-answer", () => {
         idempotencyKey: "k".repeat(128),
         maxOutputTokens: 4096,
       },
-      new SpendGateDeniedError("LOOP_DETECTED", 429, { suggestedRescueModel: "cheap" }),
+      new MeterHoldDeniedError("LOOP_DETECTED", 429, { suggestedRescueModel: "cheap" }),
     );
     expect(body.model).toBe("cheap");
     expect(body.estMicroUsd).toBeUndefined();

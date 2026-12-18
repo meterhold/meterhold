@@ -1,10 +1,10 @@
-export const AI_PACKAGE_EXPORT = "@spendgate/sdk/ai";
+export const AI_PACKAGE_EXPORT = "@meterhold/sdk/ai";
 
 export {
-  spendgateMiddleware,
+  meterholdMiddleware,
   type LanguageModelLike,
   type LanguageModelMiddlewareParams,
   type LanguageModelV1Middleware,
   type LanguageModelV2Middleware,
-  type SpendGateMiddlewareOptions,
+  type MeterHoldMiddlewareOptions,
 } from "./middleware.js";

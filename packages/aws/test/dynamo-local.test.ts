@@ -16,7 +16,7 @@ if (!endpoint && process.env.REQUIRE_DYNAMO_LOCAL === "1") {
 }
 
 describe.skipIf(!endpoint)("DynamoDB Local expression parsing", () => {
-  const tableName = `spendgate-local-${process.pid}`;
+  const tableName = `meterhold-local-${process.pid}`;
   const raw = new DynamoDBClient({
     region: "us-east-1",
     endpoint,

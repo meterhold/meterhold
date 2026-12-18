@@ -1,4 +1,4 @@
-import { IDENTIFIER_PATTERN, PERIOD_PATTERN } from "@spendgate/core";
+import { IDENTIFIER_PATTERN, PERIOD_PATTERN } from "@meterhold/core";
 
 export const MAX_BODY_BYTES = 16_384;
 /** Reject oversized base64 before Buffer.from. 16_384 bytes encodes to 21_848 characters. */

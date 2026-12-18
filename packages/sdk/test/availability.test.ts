@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SpendGateUnavailableError } from "../src/errors.js";
+import { MeterHoldUnavailableError } from "../src/errors.js";
 import { clientWith } from "./support.js";
 
 const request = { tenantId: "acme", model: "flagship", maxOutputTokens: 16 };
@@ -16,7 +16,7 @@ describe("availability policy", () => {
       { timeoutMs: 20, onUnavailable: "fail-closed" },
     );
     await expect(client.withCap(request, async () => ({ output: "x" }))).rejects.toBeInstanceOf(
-      SpendGateUnavailableError,
+      MeterHoldUnavailableError,
     );
   });
 
@@ -52,6 +52,6 @@ describe("availability policy", () => {
 
   it("treats a non-JSON 4xx body as a denial", async () => {
     const { client } = clientWith(async () => new Response("<html>nope</html>", { status: 429 }));
-    await expect(client.reserve(request)).rejects.toMatchObject({ name: "SpendGateDeniedError", status: 429 });
+    await expect(client.reserve(request)).rejects.toMatchObject({ name: "MeterHoldDeniedError", status: 429 });
   });
 });

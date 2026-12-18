@@ -1,4 +1,5 @@
 import { crossesSoftWarn, estimateMicroUsd, fitsBudget } from "./estimator.js";
+import { lookupRate } from "./rate-card.js";
 import {
   requestFingerprint,
   reservationIdFor,
@@ -19,7 +20,7 @@ import {
   type SettleFailure,
   type SettleResult,
   type SettlementReceipt,
-  type SpendGateErrorCode,
+  type MeterHoldErrorCode,
   type StatusResult,
   type TenantStatusBody,
   type TokenCounts,
@@ -109,13 +110,13 @@ function tokensFor(prepared: ReserveRequest): TokenCounts {
 
 function quotePrimary(prepared: ReserveRequest, card: RateCard): number | undefined {
   if (prepared.estMicroUsd !== undefined) return prepared.estMicroUsd;
-  const entry = card[prepared.model];
+  const entry = lookupRate(card, prepared.model);
   if (!entry) return undefined;
   return estimateMicroUsd(tokensFor(prepared), entry);
 }
 
 function quoteModel(model: string, prepared: ReserveRequest, card: RateCard): number | undefined {
-  const entry = card[model];
+  const entry = lookupRate(card, model);
   if (!entry) return undefined;
   return estimateMicroUsd(tokensFor(prepared), entry);
 }
@@ -144,12 +145,12 @@ function suggestRescue(
   card: RateCard,
   model: string,
 ): string | undefined {
-  return cap?.fallbackModel ?? seed.fallback ?? card[model]?.fallbackModel;
+  return cap?.fallbackModel ?? seed.fallback ?? lookupRate(card, model)?.fallbackModel;
 }
 
 function failure(
   httpStatus: ReserveFailure["httpStatus"],
-  error: SpendGateErrorCode,
+  error: MeterHoldErrorCode,
   fields: Record<string, unknown>,
   events: DomainEvent[] = [],
 ): ReserveFailure {
@@ -158,7 +159,7 @@ function failure(
 
 function settleFailure(
   httpStatus: SettleFailure["httpStatus"],
-  error: SpendGateErrorCode,
+  error: MeterHoldErrorCode,
   fields: Record<string, unknown>,
 ): SettleFailure {
   return { ok: false, httpStatus, error, body: { error, ...fields } };
@@ -685,7 +686,7 @@ function receiptOf(reservation: ReservationRecord): SettlementReceipt {
 function actualOf(reservation: ReservationRecord, request: SettleRequest, card: RateCard): number | undefined {
   if (request.outcome === "CANCELLED") return 0;
   if (request.actualMicroUsd !== undefined) return request.actualMicroUsd;
-  const entry = card[reservation.approvedModel];
+  const entry = lookupRate(card, reservation.approvedModel);
   if (!entry) return undefined;
   return estimateMicroUsd(
     {

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { SpendGateClient, type SpendGateTransport } from "../src/client.js";
-import { SpendGateDeniedError, SpendGateUnavailableError } from "../src/errors.js";
+import { MeterHoldClient, type MeterHoldTransport } from "../src/client.js";
+import { MeterHoldDeniedError, MeterHoldUnavailableError } from "../src/errors.js";
 import { reserveOk, receipt } from "./support.js";
 
 describe("in-process transport", () => {
   it("does not call fetch when a transport is configured", async () => {
     let fetches = 0;
-    const transport: SpendGateTransport = {
+    const transport: MeterHoldTransport = {
       async reserve() {
         return { ok: true, value: reserveOk };
       },
@@ -14,7 +14,7 @@ describe("in-process transport", () => {
         return { ok: true, value: receipt };
       },
     };
-    const client = new SpendGateClient({
+    const client = new MeterHoldClient({
       transport,
       fetchImpl: async () => {
         fetches += 1;
@@ -28,8 +28,8 @@ describe("in-process transport", () => {
     expect(fetches).toBe(0);
   });
 
-  it("turns a transport deny into SpendGateDeniedError", async () => {
-    const client = new SpendGateClient({
+  it("turns a transport deny into MeterHoldDeniedError", async () => {
+    const client = new MeterHoldClient({
       transport: {
         async reserve() {
           return { ok: false, code: "BUDGET_EXCEEDED", status: 429, body: { error: "BUDGET_EXCEEDED" } };
@@ -39,11 +39,11 @@ describe("in-process transport", () => {
         },
       },
     });
-    await expect(client.reserve({ tenantId: "acme", model: "flagship" })).rejects.toBeInstanceOf(SpendGateDeniedError);
+    await expect(client.reserve({ tenantId: "acme", model: "flagship" })).rejects.toBeInstanceOf(MeterHoldDeniedError);
   });
 
   it("times out a hung transport", async () => {
-    const client = new SpendGateClient({
+    const client = new MeterHoldClient({
       timeoutMs: 20,
       transport: {
         reserve: () => new Promise(() => undefined),
@@ -53,7 +53,7 @@ describe("in-process transport", () => {
       },
     });
     await expect(client.reserve({ tenantId: "acme", model: "flagship" })).rejects.toBeInstanceOf(
-      SpendGateUnavailableError,
+      MeterHoldUnavailableError,
     );
   });
 });

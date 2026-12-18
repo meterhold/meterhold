@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { PACKAGE_NAME } from "../src/index.js";
 
-describe("spendgate", () => {
+describe("meterhold", () => {
   it("loads the package entry", () => {
-    expect(PACKAGE_NAME).toBe("spendgate");
+    expect(PACKAGE_NAME).toBe("meterhold");
   });
 });

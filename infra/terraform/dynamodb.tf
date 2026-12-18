@@ -1,5 +1,5 @@
 resource "aws_dynamodb_table" "cap_table" {
-  name         = "spendgate-${var.environment}"
+  name         = "${var.name_prefix}-${var.environment}"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "PK"
   range_key    = "SK"

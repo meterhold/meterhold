@@ -36,6 +36,12 @@ export function rateCardFromJson(raw: string | undefined): RateCard {
   return { ...DEFAULT_RATE_CARD, ...parsed };
 }
 
+const BEDROCK_REGION_PREFIX = /^(?:us|eu|apac|global)\./;
+
 export function lookupRate(card: RateCard, model: string): RateCardEntry | undefined {
-  return card[model];
+  const direct = card[model];
+  if (direct !== undefined) return direct;
+  const stripped = model.replace(BEDROCK_REGION_PREFIX, "");
+  if (stripped === model) return undefined;
+  return card[stripped];
 }

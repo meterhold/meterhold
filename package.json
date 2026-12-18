@@ -1,5 +1,5 @@
 {
-  "name": "spendgate-workspace",
+  "name": "meterhold-workspace",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@9.15.9",
@@ -10,7 +10,8 @@
     "lint": "eslint .",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "build": "pnpm -r build"
+    "build": "pnpm -r build",
+    "llms": "node scripts/gen-llms-txt.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

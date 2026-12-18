@@ -1,4 +1,4 @@
-import { SpendGateDeniedError, SpendGateUnavailableError } from "./errors.js";
+import { MeterHoldDeniedError, MeterHoldUnavailableError } from "./errors.js";
 import { ReservationLease, type SettlementReceipt } from "./lease.js";
 import { withCap, type CapFnResult, type CapRequest, type CapSuccess, type LeaseView } from "./with-cap.js";
 
@@ -9,14 +9,14 @@ export type TransportResult<T> =
   | { ok: false; code: string; status: number; body: Record<string, unknown> };
 
 /** In-process or any non-HTTP caller. The AWS package's inProcessTransport returns this shape. */
-export interface SpendGateTransport {
+export interface MeterHoldTransport {
   reserve(body: ReserveBody): Promise<TransportResult<ReserveResponse>>;
   settle(body: Record<string, unknown>): Promise<TransportResult<SettlementReceipt>>;
 }
 
-export interface SpendGateClientConfig {
+export interface MeterHoldClientConfig {
   endpoint?: string;
-  transport?: SpendGateTransport;
+  transport?: MeterHoldTransport;
   apiKey?: string;
   timeoutMs?: number;
   headers?: Record<string, string>;
@@ -54,18 +54,18 @@ export interface ReserveResponse {
   idempotent: boolean;
 }
 
-export class SpendGateClient {
+export class MeterHoldClient {
   readonly timeoutMs: number;
   readonly onUnavailable: UnavailablePolicy;
   readonly onDegraded: ((error: Error) => void) | undefined;
   readonly #fetch: typeof fetch;
   readonly #endpoint: string;
   readonly #headers: Record<string, string>;
-  readonly #transport: SpendGateTransport | undefined;
+  readonly #transport: MeterHoldTransport | undefined;
 
-  constructor(config: SpendGateClientConfig) {
+  constructor(config: MeterHoldClientConfig) {
     if (!config.transport && (config.endpoint === undefined || config.endpoint.length === 0)) {
-      throw new Error("SpendGateClient requires an endpoint or a transport");
+      throw new Error("MeterHoldClient requires an endpoint or a transport");
     }
     this.#transport = config.transport;
     this.#fetch = config.fetchImpl ?? fetch;
@@ -77,7 +77,7 @@ export class SpendGateClient {
       "content-type": "application/json",
       ...config.headers,
     };
-    if (config.apiKey !== undefined) this.#headers["x-spendgate-key"] = config.apiKey;
+    if (config.apiKey !== undefined) this.#headers["x-meterhold-key"] = config.apiKey;
   }
 
   reserve(body: ReserveBody): Promise<ReserveResponse> {
@@ -128,14 +128,14 @@ export class SpendGateClient {
         }),
       ]);
       if (!result.ok) {
-        if (result.status >= 500) throw new SpendGateUnavailableError(result.code, result.status, result.body);
-        throw new SpendGateDeniedError(result.code, result.status, result.body);
+        if (result.status >= 500) throw new MeterHoldUnavailableError(result.code, result.status, result.body);
+        throw new MeterHoldDeniedError(result.code, result.status, result.body);
       }
       return result.value;
     } catch (error) {
-      if (error instanceof SpendGateDeniedError || error instanceof SpendGateUnavailableError) throw error;
+      if (error instanceof MeterHoldDeniedError || error instanceof MeterHoldUnavailableError) throw error;
       const aborted = error instanceof Error && error.name === "AbortError";
-      throw new SpendGateUnavailableError(aborted ? "TIMEOUT" : "UNAVAILABLE", 0, {});
+      throw new MeterHoldUnavailableError(aborted ? "TIMEOUT" : "UNAVAILABLE", 0, {});
     } finally {
       clearTimeout(timer);
     }
@@ -154,14 +154,14 @@ export class SpendGateClient {
       const payload = await readPayload(response);
       if (!response.ok) {
         const code = typeof payload.error === "string" ? payload.error : "INTERNAL";
-        if (response.status >= 500) throw new SpendGateUnavailableError(code, response.status, payload);
-        throw new SpendGateDeniedError(code, response.status, payload);
+        if (response.status >= 500) throw new MeterHoldUnavailableError(code, response.status, payload);
+        throw new MeterHoldDeniedError(code, response.status, payload);
       }
       return payload as T;
     } catch (error) {
-      if (error instanceof SpendGateDeniedError || error instanceof SpendGateUnavailableError) throw error;
+      if (error instanceof MeterHoldDeniedError || error instanceof MeterHoldUnavailableError) throw error;
       const aborted = error instanceof Error && error.name === "AbortError";
-      throw new SpendGateUnavailableError(aborted ? "TIMEOUT" : "UNAVAILABLE", 0, {});
+      throw new MeterHoldUnavailableError(aborted ? "TIMEOUT" : "UNAVAILABLE", 0, {});
     } finally {
       clearTimeout(timer);
     }
@@ -180,8 +180,8 @@ async function readPayload(response: Response): Promise<Record<string, unknown>>
     // Non-JSON bodies are classified from the status below.
   }
   if (!response.ok && response.status < 500) {
-    throw new SpendGateDeniedError("INTERNAL", response.status, {});
+    throw new MeterHoldDeniedError("INTERNAL", response.status, {});
   }
-  if (!response.ok) throw new SpendGateUnavailableError("UNAVAILABLE", response.status, {});
-  throw new SpendGateUnavailableError("UNAVAILABLE", response.status, {});
+  if (!response.ok) throw new MeterHoldUnavailableError("UNAVAILABLE", response.status, {});
+  throw new MeterHoldUnavailableError("UNAVAILABLE", response.status, {});
 }

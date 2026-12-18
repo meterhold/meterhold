@@ -3,7 +3,7 @@ export type ReservationStatus = "OPEN" | "SETTLED" | "CANCELLED" | "EXPIRED";
 export type SettlementOutcome = "COMPLETED" | "CANCELLED";
 export type LoopPattern = "IDENTICAL_RETRY" | "PING_PONG";
 
-export type SpendGateErrorCode =
+export type MeterHoldErrorCode =
   | "UNKNOWN_MODEL"
   | "VALIDATION_ERROR"
   | "UNAUTHORIZED"
@@ -37,7 +37,7 @@ export interface RateCardEntry {
 export type RateCard = Record<string, RateCardEntry>;
 
 export interface DomainEvent {
-  source: "compositelogic.spendgate";
+  source: "compositelogic.meterhold";
   detailType: "BudgetBreached" | "BudgetThresholdReached";
   detail: Record<string, unknown>;
 }
@@ -135,7 +135,7 @@ export interface ReserveSuccess {
 export interface ReserveFailure {
   ok: false;
   httpStatus: 400 | 404 | 409 | 429 | 500;
-  error: SpendGateErrorCode;
+  error: MeterHoldErrorCode;
   body: Record<string, unknown>;
   events: DomainEvent[];
 }
@@ -153,7 +153,7 @@ export interface SettleSuccess {
 export interface SettleFailure {
   ok: false;
   httpStatus: 400 | 404 | 500;
-  error: SpendGateErrorCode;
+  error: MeterHoldErrorCode;
   body: Record<string, unknown>;
 }
 
@@ -172,6 +172,6 @@ export interface TenantStatusBody {
 
 export type StatusResult =
   | { ok: true; httpStatus: 200; body: TenantStatusBody }
-  | { ok: false; httpStatus: 400 | 404; error: SpendGateErrorCode; body: Record<string, unknown> };
+  | { ok: false; httpStatus: 400 | 404; error: MeterHoldErrorCode; body: Record<string, unknown> };
 
-export const EVENT_SOURCE = "compositelogic.spendgate" as const;
+export const EVENT_SOURCE = "compositelogic.meterhold" as const;

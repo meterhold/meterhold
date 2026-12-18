@@ -11,8 +11,8 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      "@spendgate/core": path.resolve(here, "../core/src/index.ts"),
-      "@spendgate/aws": path.resolve(here, "../aws/src/index.ts"),
+      "@meterhold/core": path.resolve(here, "../core/src/index.ts"),
+      "@meterhold/aws": path.resolve(here, "../aws/src/index.ts"),
     },
   },
 });

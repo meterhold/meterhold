@@ -1,5 +1,5 @@
 import { PutEventsCommand, type EventBridgeClient } from "@aws-sdk/client-eventbridge";
-import type { DomainEvent, EventBusPort } from "@spendgate/core";
+import type { DomainEvent, EventBusPort } from "@meterhold/core";
 
 export class EventBridgeBus implements EventBusPort {
   constructor(

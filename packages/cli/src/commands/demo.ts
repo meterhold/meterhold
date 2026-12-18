@@ -1,4 +1,4 @@
-import { InMemoryBudgetRepository, estimateMicroUsd, type RateCardEntry } from "@spendgate/core";
+import { InMemoryBudgetRepository, estimateMicroUsd, type RateCardEntry } from "@meterhold/core";
 
 const flagship: RateCardEntry = {
   inputMicroUsdPer1M: 10_000_000,
@@ -32,7 +32,7 @@ export async function runDemo(): Promise<DemoTotals> {
   const unguarded = unguardedSnowball();
   const protectedSpend = await protectedRescue();
   const text = [
-    "\u001b[31mUnguarded Agent\u001b[0m          \u001b[32mspendgate Protected\u001b[0m",
+    "\u001b[31mUnguarded Agent\u001b[0m          \u001b[32mmeterhold Protected\u001b[0m",
     "25-turn crm.upsert snowball     turns 1-2 pass, turn 3 LOOP_DETECTED",
     "user gets timeout/500            salvage isSalvageTurn tools stripped",
     `Unguarded total: ${usd(unguarded)}`,

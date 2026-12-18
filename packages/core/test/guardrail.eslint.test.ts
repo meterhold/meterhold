@@ -33,7 +33,7 @@ describe("core import guardrails", () => {
     const messages = await lint(
       `
         import { createHash } from "node:crypto";
-        export const hex = createHash("sha256").update("spendgate").digest("hex");
+        export const hex = createHash("sha256").update("meterhold").digest("hex");
       `,
       path.join(root, "packages/core/src/hash-fixture.ts"),
     );

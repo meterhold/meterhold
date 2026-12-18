@@ -1,4 +1,4 @@
-export const PACKAGE_NAME = "@spendgate/core";
+export const PACKAGE_NAME = "@meterhold/core";
 
 export {
   IDENTIFIER_PATTERN,
@@ -25,7 +25,7 @@ export type {
   ReservationStatus,
   SettlementOutcome,
   LoopPattern,
-  SpendGateErrorCode,
+  MeterHoldErrorCode,
   TokenCounts,
   RateCardEntry,
   RateCard,

@@ -7,6 +7,7 @@ export default tseslint.config(
       "**/node_modules/**",
       "**/.terraform/**",
       "**/coverage/**",
+      "infra/terraform/build/**",
     ],
   },
   ...tseslint.configs.recommended,
@@ -28,7 +29,7 @@ export default tseslint.config(
         "error",
         {
           name: "fetch",
-          message: "@spendgate/core cannot use fetch",
+          message: "@meterhold/core cannot use fetch",
         },
       ],
       "no-restricted-imports": [
@@ -37,25 +38,25 @@ export default tseslint.config(
           paths: [
             {
               name: "node:http",
-              message: "@spendgate/core cannot import node:http",
+              message: "@meterhold/core cannot import node:http",
             },
             {
               name: "node:https",
-              message: "@spendgate/core cannot import node:https",
+              message: "@meterhold/core cannot import node:https",
             },
             {
               name: "undici",
-              message: "@spendgate/core cannot import undici",
+              message: "@meterhold/core cannot import undici",
             },
             {
               name: "node:crypto",
-              message: "@spendgate/core cannot import node:crypto",
+              message: "@meterhold/core cannot import node:crypto",
             },
           ],
           patterns: [
             {
               group: ["@aws-sdk/*"],
-              message: "@spendgate/core cannot import @aws-sdk/*",
+              message: "@meterhold/core cannot import @aws-sdk/*",
             },
           ],
         },
@@ -71,13 +72,13 @@ export default tseslint.config(
           paths: [
             {
               name: "node:crypto",
-              message: "@spendgate/sdk cannot import node:crypto",
+              message: "@meterhold/sdk cannot import node:crypto",
             },
           ],
           patterns: [
             {
               group: ["@aws-sdk/*"],
-              message: "@spendgate/sdk cannot import @aws-sdk/*",
+              message: "@meterhold/sdk cannot import @aws-sdk/*",
             },
           ],
         },

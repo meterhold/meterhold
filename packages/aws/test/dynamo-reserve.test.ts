@@ -1,5 +1,5 @@
 import { GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { requestFingerprint } from "@spendgate/core";
+import { requestFingerprint } from "@meterhold/core";
 import { beforeEach, describe, expect, it } from "vitest";
 import { canceled, conditional, harness, pair } from "./support.js";
 
@@ -198,5 +198,26 @@ describe("DynamoBudgetRepository reserve", () => {
     if (result.ok) return;
     expect(result.error).toBe("UNKNOWN_MODEL");
     expect(mock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  it("prices a regional Bedrock id without treating the prefix as part of the card key", async () => {
+    mock.on(TransactWriteCommand).resolves({});
+    const result = await repo.reserve({
+      tenantId: "acme",
+      model: "us.flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+      idempotencyKey: "bedrock-1",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.approvedModel).toBe("us.flagship");
+    expect(result.estMicroUsd).toBe(100);
+
+    mock.reset();
+    const unknown = await repo.reserve({ tenantId: "acme", model: "jp.flagship", maxOutputTokens: 10 });
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.error).toBe("UNKNOWN_MODEL");
   });
 });

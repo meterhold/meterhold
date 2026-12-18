@@ -1,4 +1,4 @@
-import { InMemoryBudgetRepository, capMapKey } from "@spendgate/core";
+import { InMemoryBudgetRepository, capMapKey } from "@meterhold/core";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createHandler } from "../src/handler.js";
@@ -56,7 +56,7 @@ describe("lambda handler", () => {
       }),
     );
     expect(health.statusCode).toBe(200);
-    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "spendgate", version: "0.2.0" });
+    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.2.1" });
   });
 
   it("rejects oversized decoded bodies, including multi-byte utf-8", async () => {
@@ -134,7 +134,7 @@ describe("lambda handler", () => {
       event({
         requestContext: { http: { method: "POST" } },
         rawPath: "/v1/reserve",
-        headers: { "x-spendgate-key": "nope" },
+        headers: { "x-meterhold-key": "nope" },
         body: "{}",
       }),
     );
@@ -143,7 +143,7 @@ describe("lambda handler", () => {
       event({
         requestContext: { http: { method: "POST" } },
         rawPath: "/v1/reserve",
-        headers: { "X-Spendgate-Key": "top-secret" },
+        headers: { "X-MeterHold-Key": "top-secret" },
         body: JSON.stringify({ tenantId: "acme", model: "flagship", estMicroUsd: 1, maxOutputTokens: 1 }),
       }),
     );

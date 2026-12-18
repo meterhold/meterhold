@@ -18,6 +18,7 @@ import {
   endOfBillingMonthEpoch,
   epochSeconds,
   estimateMicroUsd,
+  lookupRate,
   evaluateLoop,
   fitsBudget,
   loopApplies,
@@ -41,7 +42,7 @@ import {
   type StatusResult,
   type TenantCapSeed,
   type TokenCounts,
-} from "@spendgate/core";
+} from "@meterhold/core";
 import { classifyCancellation, onlyIndexFailed, type CancellationReason } from "./cancellation-reasons.js";
 import {
   META_SK,
@@ -499,7 +500,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
   }
 
   private suggest(model: string, ctx: Engine, capFallback: string | undefined): string | null {
-    return capFallback ?? ctx.seedFallback ?? ctx.rateCard[model]?.fallbackModel ?? null;
+    return capFallback ?? ctx.seedFallback ?? lookupRate(ctx.rateCard, model)?.fallbackModel ?? null;
   }
 
   private reserveTransact(input: ReserveWrite): TransactWriteCommandInput {
@@ -945,7 +946,7 @@ function quotePrimary(prepared: ReserveRequest, card: RateCard): number | undefi
 }
 
 function quoteModel(model: string, prepared: ReserveRequest, card: RateCard): number | undefined {
-  const entry = card[model];
+  const entry = lookupRate(card, model);
   if (!entry) return undefined;
   const tokens: TokenCounts = {
     input: prepared.estimatedInputTokens,
@@ -977,7 +978,7 @@ function fingerprintOf(prepared: ReserveRequest): string {
 function actualOf(request: SettleRequest, approvedModel: string, card: RateCard): number | undefined {
   if (request.outcome === "CANCELLED") return 0;
   if (request.actualMicroUsd !== undefined) return request.actualMicroUsd;
-  const entry = card[approvedModel];
+  const entry = lookupRate(card, approvedModel);
   if (!entry) return undefined;
   return estimateMicroUsd(
     {

@@ -9,9 +9,9 @@ export async function resolveSharedKey(
   env: Record<string, string | undefined>,
   reader?: SecretReader,
 ): Promise<string | undefined> {
-  const direct = env.SPENDGATE_SHARED_KEY?.trim();
+  const direct = env.METERHOLD_SHARED_KEY?.trim();
   if (direct) return direct;
-  const arn = env.SPENDGATE_SHARED_KEY_SECRET_ARN?.trim();
+  const arn = env.METERHOLD_SHARED_KEY_SECRET_ARN?.trim();
   if (!arn) return undefined;
   const value = await (reader ?? secretsManagerReader(env.AWS_REGION)).getSecret(arn);
   if (!value) throw new Error("shared key secret is empty");

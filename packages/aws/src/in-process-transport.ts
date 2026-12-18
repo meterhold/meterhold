@@ -1,10 +1,10 @@
-import type { BudgetRepositoryPort } from "@spendgate/core";
+import type { BudgetRepositoryPort } from "@meterhold/core";
 
 export type InProcessResult<T> =
   | { ok: true; value: T }
   | { ok: false; code: string; status: number; body: Record<string, unknown> };
 
-/** Calls the repository in this process. The returned shape matches `SpendGateTransport`. */
+/** Calls the repository in this process. The returned shape matches `MeterHoldTransport`. */
 export function inProcessTransport(repo: BudgetRepositoryPort): {
   reserve(body: unknown): Promise<InProcessResult<{
     reservationId: string;
