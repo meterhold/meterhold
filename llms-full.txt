@@ -298,6 +298,10 @@ On 2026-12-18 the smoke used a 512 MB ARM64 Node.js 22 Lambda in us-east-1 and I
 | Idempotent retry | same reservation, `idempotent: true` | |
 | Salvage | three identical steps: two reserves, then one salvage turn and no second | |
 
+**Cold start.** The signed HTTP API and the Function URL call the same Lambda. `smoke:live` probes the HTTP API first, so **372.7 ms** is the 512 MB ARM64 Node.js and AWS SDK container cold init. The Function URL's **61.7 ms** is the first invoke through that ingress after the container is already up. The **371.2 ms** client cold time is this workstation opening a new TLS session to `*.lambda-url.us-east-1.on.aws`.
+
+**In-process versus in-region.** **23.3 ms** ran inside us-east-1. **82.7 ms** ran from this workstation to DynamoDB in us-east-1, across about 2,000 miles of residential WAN. The **1098.3 ms** in-process cold sample includes local AWS credential-chain resolution and the first TLS handshake to `dynamodb.us-east-1.amazonaws.com`. A co-located us-east-1 workload using a VPC gateway endpoint does not pay that WAN hop.
+
 ## OSS and Pro
 
 | | OSS (MIT) | Pro ($199–$399/mo) |
@@ -374,8 +378,8 @@ variable "name_prefix" {
   default     = "meterhold"
 
   validation {
-    condition     = can(regex("^[a-z0-9-]{1,32}$", var.name_prefix))
-    error_message = "name_prefix must be 1-32 lowercase letters, numbers, or hyphens."
+    condition     = can(regex("^[a-z0-9-]{2,32}$", var.name_prefix))
+    error_message = "name_prefix must be 2-32 lowercase letters, numbers, or hyphens."
   }
 }
 
