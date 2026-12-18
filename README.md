@@ -282,19 +282,21 @@ On 2026-12-18 the smoke used a 512 MB ARM64 Node.js 22 Lambda in us-east-1 and I
 
 | Check | In-region handler | Client round trip |
 | :--- | :--- | :--- |
-| Signed HTTP API reserve | p50 **25.4 ms**, p95 **28.6 ms**, cold **372.7 ms** | p50 **122.2 ms**, p95 **136.2 ms**, cold **2038.5 ms** |
-| Signed Function URL reserve | p50 **23.3 ms**, p95 **28.4 ms**, cold **61.7 ms** | p50 **107.7 ms**, p95 **149.2 ms**, cold **371.2 ms** |
-| In-process reserve | — | p50 **82.7 ms**, p95 **88.0 ms**, cold **1098.3 ms** |
+| Signed HTTP API reserve | p50 **21.2 ms**, p95 **26.8 ms**, cold **352.4 ms** | p50 **121.3 ms**, p95 **141.3 ms**, cold **1850.9 ms** |
+| Signed Function URL reserve | p50 **19.0 ms**, p95 **25.4 ms**, cold **17.9 ms** | p50 **109.5 ms**, p95 **125.4 ms**, cold **276.3 ms** |
+| In-process reserve | — | p50 **82.4 ms**, p95 **90.2 ms**, cold **1048.3 ms** |
 | 20 parallel reserves on a $1 cap | 10 admitted, 10 `429 BUDGET_EXCEEDED`, 0 micro-USD overshoot | |
+| Root-run fan-out | 2 admitted, 3 `429 RUN_BUDGET_EXCEEDED` (`scope: root_run`) | |
 | 80% warning | 1 `BudgetThresholdReached` on the EventBridge rule's SQS target | |
 | Monthly breach | 1 `BudgetBreached` on the EventBridge rule's SQS target | |
-| Fallback | `claude-sonnet-4-5` downgraded to `claude-haiku-4-5` at 5 micro-USD | |
+| Fallback | `claude-sonnet-4-5` downgraded to `claude-haiku-4-5`; settle recorded `preventedMicroUsd` **10** | |
 | Idempotent retry | same reservation, `idempotent: true` | |
-| Salvage | three identical steps: two reserves, then one salvage turn and no second | |
+| Salvage | three identical steps, one salvage, `estimatedLoopSavingsMicroUsd` **1121** | |
+| Tool hold | `holdAction` for `exa.search` settled | |
 
-**Cold start.** The signed HTTP API and the Function URL call the same Lambda. `smoke:live` probes the HTTP API first, so **372.7 ms** is the 512 MB ARM64 Node.js and AWS SDK container cold init. The Function URL's **61.7 ms** is the first invoke through that ingress after the container is already up. The **371.2 ms** client cold time is this workstation opening a new TLS session to `*.lambda-url.us-east-1.on.aws`.
+**Cold start.** The signed HTTP API and the Function URL call the same Lambda. `smoke:live` probes the HTTP API first, so **352.4 ms** is the 512 MB ARM64 Node.js and AWS SDK container cold init. The Function URL's **17.9 ms** is the first invoke through that ingress after the container is already up. The **276.3 ms** client cold time is this workstation opening a new TLS session to `*.lambda-url.us-east-1.on.aws`.
 
-**In-process versus in-region.** **23.3 ms** ran inside us-east-1. **82.7 ms** ran from this workstation to DynamoDB in us-east-1, across about 2,000 miles of residential WAN. The **1098.3 ms** in-process cold sample includes local AWS credential-chain resolution and the first TLS handshake to `dynamodb.us-east-1.amazonaws.com`. A co-located us-east-1 workload using a VPC gateway endpoint does not pay that WAN hop.
+**In-process versus in-region.** **19.0 ms** ran inside us-east-1. **82.4 ms** ran from this workstation to DynamoDB in us-east-1, across about 2,000 miles of residential WAN. The **1048.3 ms** in-process cold sample includes local AWS credential-chain resolution and the first TLS handshake to `dynamodb.us-east-1.amazonaws.com`. A co-located us-east-1 workload using a VPC gateway endpoint does not pay that WAN hop.
 
 ## OSS and Pro
 
