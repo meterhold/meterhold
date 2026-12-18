@@ -16,4 +16,5 @@ export { hashStep, type StepIdentity } from "./hash-step.js";
 export { estimateTokensFromText } from "./tokens.js";
 export { wrapAsyncIterable, wrapStream, type StreamFinalizer, type WrapStreamOptions } from "./wrap-stream.js";
 export { withCap, type CapRequest, type CapSuccess, type CapFnResult, type LeaseView, type LoopPolicy } from "./with-cap.js";
+export { formatMeterHoldBaggage, parseMeterHoldBaggage, type MeterHoldBaggage } from "./baggage.js";
 export { salvageReserveBody } from "./salvage.js";

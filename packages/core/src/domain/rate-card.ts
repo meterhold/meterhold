@@ -15,6 +15,9 @@ function priced(input: number, output: number, fallbackModel?: string): RateCard
   };
 }
 
+/** List-price date for the defaults below. */
+export const RATE_CARD_AS_OF = "2026-12-18" as const;
+
 /** List-price-shaped December 2026 defaults. microUsd per 1M tokens. Override with RATE_CARD_JSON. */
 export const DEFAULT_RATE_CARD: RateCard = {
   "gpt-5.2": priced(2_500_000, 10_000_000, "gpt-5.2-mini"),
@@ -44,4 +47,18 @@ export function lookupRate(card: RateCard, model: string): RateCardEntry | undef
   const stripped = model.replace(BEDROCK_REGION_PREFIX, "");
   if (stripped === model) return undefined;
   return card[stripped];
+}
+
+/** Ceiling-scale input rates once a prompt crosses the long-context threshold. */
+export function scaleLongContext(entry: RateCardEntry, inputTokens: number): RateCardEntry {
+  const threshold = entry.longContextThresholdTokens;
+  const bps = entry.longContextInputMultiplierBps;
+  if (threshold === undefined || bps === undefined || inputTokens <= threshold || bps === 10_000) return entry;
+  const scale = (rate: number) => Number((BigInt(rate) * BigInt(bps) + 9_999n) / 10_000n);
+  return {
+    ...entry,
+    inputMicroUsdPer1M: scale(entry.inputMicroUsdPer1M),
+    cacheReadMicroUsdPer1M: scale(entry.cacheReadMicroUsdPer1M),
+    cacheWriteMicroUsdPer1M: scale(entry.cacheWriteMicroUsdPer1M),
+  };
 }

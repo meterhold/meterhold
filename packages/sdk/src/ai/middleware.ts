@@ -50,7 +50,7 @@ export function meterholdMiddleware(
     async wrapGenerate({ doGenerate, params }) {
       const request = mergeRequest(defaults, params);
       const result = await withCap(client, request, async (view) => {
-        const generated = await invokeModel("generate", doGenerate, params, view, request.model, options.models);
+        const generated = await invokeModel("generate", doGenerate, params, view, request.model ?? "", options.models);
         return { output: generated, ...usageFromModelResult(generated) };
       });
       return result.output;
@@ -59,8 +59,9 @@ export function meterholdMiddleware(
       const request = mergeRequest(defaults, params);
       const view = await openGovernedLease(client, request);
       try {
-        const streamed = await invokeModel("stream", doStream, params, view, request.model, options.models);
-        return wrapStreamedResult(view.lease, streamed);
+        const streamed = await invokeModel("stream", doStream, params, view, request.model ?? "", options.models);
+        const ceiling = request.maxOutputTokens ?? request.maxTokens ?? 4096;
+        return wrapStreamedResult(view.lease, streamed, ceiling);
       } catch (error) {
         await view.lease.cancel().catch(() => undefined);
         throw error;
@@ -141,21 +142,26 @@ function numberField(record: Record<string, unknown>, key: string): number | und
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function wrapStreamedResult(lease: LeaseFinalizer, streamed: unknown): unknown {
-  if (isReadable(streamed)) return wrapReadable(lease, streamed);
+function wrapStreamedResult(lease: LeaseFinalizer, streamed: unknown, ceiling: number): unknown {
+  if (isReadable(streamed)) return wrapReadable(lease, streamed, ceiling);
   if (isAsyncIterable(streamed)) return wrapAsyncParts(lease, streamed);
   if (typeof streamed === "object" && streamed !== null && "stream" in streamed) {
     const record = streamed as { stream: unknown };
-    if (isReadable(record.stream)) return { ...record, stream: wrapReadable(lease, record.stream) };
+    if (isReadable(record.stream)) return { ...record, stream: wrapReadable(lease, record.stream, ceiling) };
     if (isAsyncIterable(record.stream)) return { ...record, stream: wrapAsyncParts(lease, record.stream) };
   }
   void lease.finalize({ outcome: "COMPLETED", usage: {} });
   return streamed;
 }
 
-function wrapReadable(lease: LeaseFinalizer, stream: ReadableStream<unknown>): ReadableStream<unknown> {
+function wrapReadable(
+  lease: LeaseFinalizer,
+  stream: ReadableStream<unknown>,
+  ceiling: number,
+): ReadableStream<unknown> {
   const reader = stream.getReader();
   let usage: Usage = {};
+  let chars = 0;
   let settled = false;
   const finish = (action: FinalizeAction): Promise<void> => {
     if (settled) return Promise.resolve();
@@ -175,6 +181,15 @@ function wrapReadable(lease: LeaseFinalizer, stream: ReadableStream<unknown>): R
           return;
         }
         usage = { ...usage, ...usageFromStreamPart(next.value) };
+        chars += textLength(next.value);
+        const estimated = Math.ceil(chars / 4);
+        if (estimated > ceiling) {
+          usage = { ...usage, outputTokens: estimated };
+          await reader.cancel().catch(() => undefined);
+          controller.close();
+          await finish({ outcome: "COMPLETED", usage });
+          return;
+        }
         controller.enqueue(next.value);
       } catch (error) {
         await finish({ outcome: "CANCELLED" });
@@ -213,6 +228,15 @@ function usageFromStreamPart(part: unknown): Usage {
   if (record.type === "finish" || record.type === "finish-step") return usageFromModelResult(record);
   if ("usage" in record) return usageFromModelResult(record);
   return {};
+}
+
+function textLength(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (typeof value !== "object" || value === null) return 0;
+  const record = value as Record<string, unknown>;
+  if (typeof record.text === "string") return record.text.length;
+  if (typeof record.delta === "string") return record.delta.length;
+  return 0;
 }
 
 function isReadable(value: unknown): value is ReadableStream<unknown> {

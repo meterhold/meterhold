@@ -42,6 +42,7 @@ export class ReservationLease implements AsyncDisposable {
     readonly approvedModel: string,
     readonly downgraded: boolean,
     private readonly postSettle: (body: Record<string, unknown>) => Promise<SettlementReceipt>,
+    private readonly extras: Record<string, unknown> = {},
   ) {}
 
   settle(usage: Usage = {}): Promise<SettlementReceipt> {
@@ -62,6 +63,7 @@ export class ReservationLease implements AsyncDisposable {
       outcome: action.outcome === "CANCELLED" ? "CANCELLED" : "COMPLETED",
     };
     if (action.outcome === "COMPLETED") Object.assign(body, action.usage);
+    Object.assign(body, this.extras);
     const inflight = this.postSettle(body).then(
       (receipt) => {
         this.#settlement = "done";

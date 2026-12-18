@@ -32,6 +32,8 @@ export interface RateCardEntry {
   cacheWriteMicroUsdPer1M: number;
   reasoningMicroUsdPer1M: number;
   fallbackModel?: string;
+  longContextThresholdTokens?: number;
+  longContextInputMultiplierBps?: number;
 }
 
 export type RateCard = Record<string, RateCardEntry>;
@@ -55,6 +57,9 @@ export interface CapRecord {
   softWarnPct: number;
   lastBreachAlertEpoch?: number;
   lastWarnAlertEpoch?: number;
+  preventedMicroUsd?: number;
+  blockedBurstMicroUsd?: number;
+  deniedRequestsCount?: number;
   updatedAt: string;
 }
 
@@ -67,7 +72,11 @@ export interface ReservationRecord {
   estMicroUsd: number;
   requestFingerprint: string;
   runId?: string;
+  rootRunId?: string;
   actualMicroUsd?: number;
+  fallbackSavingsMicroUsd?: number;
+  estimatedLoopSavingsMicroUsd?: number;
+  preventedMicroUsd?: number;
   status: ReservationStatus;
   expiresAtEpoch: number;
   ttl: number;
@@ -115,6 +124,10 @@ export interface SettlementReceipt {
   approvedModel: string;
   actualMicroUsd: number;
   settledAt: string;
+  schema?: "compositelogic.meterhold.receipt.v1";
+  fallbackSavingsMicroUsd?: number;
+  estimatedLoopSavingsMicroUsd?: number;
+  preventedMicroUsd?: number;
 }
 
 export interface ReserveSuccess {
@@ -168,6 +181,9 @@ export interface TenantStatusBody {
   remainingMicroUsd: number;
   status: TenantStatus;
   fallbackModel?: string;
+  preventedMicroUsd?: number;
+  blockedBurstMicroUsd?: number;
+  deniedRequestsCount?: number;
 }
 
 export type StatusResult =

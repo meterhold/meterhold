@@ -52,7 +52,8 @@ export {
   crossesSoftWarn,
   softWarnHeadroom,
 } from "./domain/estimator.js";
-export { DEFAULT_RATE_CARD, rateCardFromJson, lookupRate } from "./domain/rate-card.js";
+export { DEFAULT_RATE_CARD, RATE_CARD_AS_OF, rateCardFromJson, lookupRate, scaleLongContext } from "./domain/rate-card.js";
+export { RECEIPT_SCHEMA_VERSION, fallbackSavingsMicroUsd, estimatedLoopSavingsMicroUsd } from "./domain/receipt.js";
 export { TenantCapsSchema, tenantCapsFromJson } from "./domain/tenant-caps.js";
 export {
   sha256Hex,

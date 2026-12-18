@@ -15,6 +15,9 @@ export interface FingerprintInput {
   runHardCapMicroUsd?: number;
   stepFingerprint?: string;
   maxIdenticalStepRepeats?: number;
+  rootRunId?: string;
+  maxRootRunMicroUsd?: number;
+  actionName?: string;
 }
 
 /** Period is intentionally absent so a UTC-midnight retry keeps the same reservation. */
@@ -43,6 +46,9 @@ export function canonicalFingerprintPayload(input: FingerprintInput): Record<str
   if (input.runHardCapMicroUsd !== undefined) payload.runHardCapMicroUsd = input.runHardCapMicroUsd;
   if (input.runId !== undefined) payload.runId = input.runId;
   if (input.stepFingerprint !== undefined) payload.stepFingerprint = input.stepFingerprint;
+  if (input.rootRunId !== undefined) payload.rootRunId = input.rootRunId;
+  if (input.maxRootRunMicroUsd !== undefined) payload.maxRootRunMicroUsd = input.maxRootRunMicroUsd;
+  if (input.actionName !== undefined) payload.actionName = input.actionName;
   return payload;
 }
 

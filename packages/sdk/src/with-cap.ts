@@ -43,7 +43,7 @@ export async function openGovernedLease(client: MeterHoldClient, request: CapReq
     if (error instanceof MeterHoldUnavailableError) return degradedView(client, request, error);
     if (request.onLoopOrRunCap === "salvage-final-answer" && isLoopOrRunCap(error)) {
       try {
-        return await reservedView(client, salvageReserveBody(request, error, request.fallbackModel), true);
+        return await reservedView(client, salvageReserveBody(request, error, request.fallbackModel), true, error);
       } catch (salvageError) {
         if (!(salvageError instanceof MeterHoldDeniedError) && !(salvageError instanceof MeterHoldUnavailableError)) {
           throw salvageError;
@@ -69,12 +69,28 @@ export async function withCap<T>(
   }
 }
 
-async function reservedView(client: MeterHoldClient, request: ReserveBody, salvage: boolean): Promise<LeaseView> {
+async function reservedView(
+  client: MeterHoldClient,
+  request: ReserveBody,
+  salvage: boolean,
+  denied?: { body: Record<string, unknown> },
+): Promise<LeaseView> {
   const reserved = await client.reserve(request);
-  const lease = client.openLease({
-    ...reserved,
-    downgraded: salvage || reserved.downgraded,
-  });
+  const prior = denied?.body.requestedMicroUsd;
+  const lease = client.openLease(
+    {
+      ...reserved,
+      downgraded: salvage || reserved.downgraded,
+    },
+    salvage
+      ? {
+          isSalvageTurn: true,
+          maxExpectedLoopSteps: 10,
+          salvageTriggerStep: 3,
+          preSalvageStepEstMicroUsd: typeof prior === "number" ? prior : reserved.estMicroUsd,
+        }
+      : undefined,
+  );
   return {
     reservationId: reserved.reservationId,
     approvedModel: reserved.approvedModel,
@@ -123,7 +139,7 @@ async function degrade<T>(
 function degradedView(client: MeterHoldClient, request: CapRequest, error: MeterHoldUnavailableError): LeaseView {
   const policy: UnavailablePolicy = client.onUnavailable;
   if (policy === "fail-closed") throw error;
-  const model = policy === "fail-open" ? request.model : policy.fallbackModel;
+  const model = policy === "fail-open" ? (request.model ?? "") : policy.fallbackModel;
   client.onDegraded?.(error);
   const downgraded = model !== request.model;
   const lease = client.noopLease(model, downgraded);
@@ -144,7 +160,7 @@ function unavailableReceipt(request: CapRequest, view: LeaseView): SettlementRec
     reservationId: view.reservationId,
     tenantId: request.tenantId,
     period: "",
-    requestedModel: request.model,
+    requestedModel: request.model ?? "",
     approvedModel: view.approvedModel,
     actualMicroUsd: 0,
     settledAt: new Date(0).toISOString(),
