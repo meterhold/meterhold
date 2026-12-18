@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/masterkarr/meterhold.git",
+    "url": "git+https://github.com/meterhold/meterhold.git",
     "directory": "packages/aws"
   },
   "publishConfig": {
