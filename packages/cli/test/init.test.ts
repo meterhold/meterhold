@@ -50,6 +50,11 @@ describe("meterhold init", () => {
     expect(rule).toContain("meterholdMiddleware");
     expect(snippet).toContain("no-restricted-imports");
     expect(snippet).toContain("@aws-sdk/client-bedrock-runtime");
+    const mcp = JSON.parse(await readFile(path.join(dir, ".mcp.json"), "utf8")) as {
+      mcpServers: { meterhold: { command: string; args: string[] } };
+    };
+    expect(mcp.mcpServers.meterhold.command).toBe("npx");
+    expect(mcp.mcpServers.meterhold.args).toEqual(["-y", "meterhold", "mcp"]);
     expect(snippet).not.toContain("eslint-plugin");
   });
 });

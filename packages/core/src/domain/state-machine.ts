@@ -1,5 +1,10 @@
 import { crossesSoftWarn, estimateMicroUsd, fitsBudget } from "./estimator.js";
-import { lookupRate } from "./rate-card.js";
+import { lookupRate, scaleLongContext } from "./rate-card.js";
+import {
+  RECEIPT_SCHEMA_VERSION,
+  estimatedLoopSavingsMicroUsd,
+  fallbackSavingsMicroUsd,
+} from "./receipt.js";
 import {
   requestFingerprint,
   reservationIdFor,
@@ -112,13 +117,13 @@ function quotePrimary(prepared: ReserveRequest, card: RateCard): number | undefi
   if (prepared.estMicroUsd !== undefined) return prepared.estMicroUsd;
   const entry = lookupRate(card, prepared.model);
   if (!entry) return undefined;
-  return estimateMicroUsd(tokensFor(prepared), entry);
+  return estimateMicroUsd(tokensFor(prepared), scaleLongContext(entry, prepared.estimatedInputTokens));
 }
 
 function quoteModel(model: string, prepared: ReserveRequest, card: RateCard): number | undefined {
   const entry = lookupRate(card, model);
   if (!entry) return undefined;
-  return estimateMicroUsd(tokensFor(prepared), entry);
+  return estimateMicroUsd(tokensFor(prepared), scaleLongContext(entry, prepared.estimatedInputTokens));
 }
 
 function fingerprintOf(prepared: ReserveRequest): string {
@@ -135,6 +140,9 @@ function fingerprintOf(prepared: ReserveRequest): string {
     runHardCapMicroUsd: prepared.runHardCapMicroUsd,
     stepFingerprint: prepared.stepFingerprint,
     maxIdenticalStepRepeats: prepared.maxIdenticalStepRepeats,
+    rootRunId: prepared.rootRunId,
+    maxRootRunMicroUsd: prepared.maxRootRunMicroUsd,
+    actionName: prepared.actionName,
   };
   return requestFingerprint(input);
 }
@@ -165,7 +173,7 @@ function settleFailure(
   return { ok: false, httpStatus, error, body: { error, ...fields } };
 }
 
-type RejectReason = "dup" | "cap" | "run" | "missing";
+type RejectReason = "dup" | "cap" | "run" | "root" | "missing";
 
 interface CommitInput {
   prepared: ReserveRequest;
@@ -281,14 +289,59 @@ function attemptCommit(db: MemoryDb, input: CommitInput): { ok: true; cap: CapRe
   if (!capResult.ok) return capResult;
   const runResult = debitRun(db, input, nowEpoch);
   if (!runResult.ok) return runResult;
+  const rootResult = debitRoot(db, input, nowEpoch);
+  if (!rootResult.ok) return rootResult;
 
   const expiresAtEpoch = nowEpoch + 900;
   db.caps.set(capMapKey(input.prepared.tenantId, input.period), capResult.cap);
   if (runResult.run && input.prepared.runId) {
     db.runs.set(runMapKey(input.prepared.tenantId, input.prepared.runId), runResult.run);
   }
+  if (rootResult.run && input.prepared.rootRunId) {
+    db.runs.set(runMapKey(input.prepared.tenantId, input.prepared.rootRunId), rootResult.run);
+  }
   db.reservations.set(input.reservationId, openReservation(input, expiresAtEpoch, nowIso));
   return { ok: true, cap: capResult.cap };
+}
+
+function debitRoot(
+  db: MemoryDb,
+  input: CommitInput,
+  nowEpoch: number,
+): { ok: true; run?: RunRecord } | { ok: false; reason: "root" } {
+  const rootId = input.prepared.rootRunId;
+  const rootCap = input.prepared.maxRootRunMicroUsd;
+  if (rootId === undefined || rootCap === undefined || rootId === input.prepared.runId) return { ok: true };
+  const existingRun = db.runs.get(runMapKey(input.prepared.tenantId, rootId));
+  if (!existingRun) {
+    if (!fitsBudget(0, 0, input.est, rootCap)) return { ok: false, reason: "root" };
+    return {
+      ok: true,
+      run: {
+        tenantId: input.prepared.tenantId,
+        runId: rootId,
+        hardCapMicroUsd: rootCap,
+        spentMicroUsd: 0,
+        reservedMicroUsd: input.est,
+        headroomMicroUsd: rootCap - input.est,
+        recentFingerprints: [],
+        ttl: nowEpoch + 86_400,
+      },
+    };
+  }
+  const headroom =
+    existingRun.headroomMicroUsd ??
+    existingRun.hardCapMicroUsd - existingRun.spentMicroUsd - existingRun.reservedMicroUsd;
+  if (headroom < input.est) return { ok: false, reason: "root" };
+  return {
+    ok: true,
+    run: {
+      ...existingRun,
+      reservedMicroUsd: existingRun.reservedMicroUsd + input.est,
+      headroomMicroUsd: headroom - input.est,
+      ttl: nowEpoch + 86_400,
+    },
+  };
 }
 
 function openReservation(input: CommitInput, expiresAtEpoch: number, nowIso: string): ReservationRecord {
@@ -301,6 +354,7 @@ function openReservation(input: CommitInput, expiresAtEpoch: number, nowIso: str
     estMicroUsd: input.est,
     requestFingerprint: input.fingerprint,
     ...(input.prepared.runId === undefined ? {} : { runId: input.prepared.runId }),
+    ...(input.prepared.rootRunId === undefined ? {} : { rootRunId: input.prepared.rootRunId }),
     status: "OPEN",
     expiresAtEpoch,
     ttl: Math.max(expiresAtEpoch + 3600, endOfBillingMonthEpoch(input.period) + 3600),
@@ -434,6 +488,26 @@ function runDenied(
   );
 }
 
+function rootDenied(prepared: ReserveRequest, est: number, db: MemoryDb): ReserveFailure {
+  const rootId = prepared.rootRunId;
+  const run = rootId === undefined ? undefined : db.runs.get(runMapKey(prepared.tenantId, rootId));
+  return failure(
+    429,
+    "RUN_BUDGET_EXCEEDED",
+    {
+      tenantId: prepared.tenantId,
+      runId: prepared.runId ?? null,
+      rootRunId: rootId ?? null,
+      scope: "root_run",
+      hardCapMicroUsd: run?.hardCapMicroUsd ?? prepared.maxRootRunMicroUsd ?? 0,
+      spentMicroUsd: run?.spentMicroUsd ?? 0,
+      reservedMicroUsd: run?.reservedMicroUsd ?? 0,
+      requestedMicroUsd: est,
+    },
+    [],
+  );
+}
+
 export function reclaimReservation(
   db: MemoryDb,
   reservationId: string,
@@ -541,6 +615,7 @@ function fallbackReserve(
     return resolveDuplicate(db, commitBase.reservationId, commitBase.fingerprint, prepared.tenantId);
   }
   if (fallbackAttempt.reason === "run") return runDenied(prepared, fallbackEst, db);
+  if (fallbackAttempt.reason === "root") return rootDenied(prepared, fallbackEst, db);
   return undefined;
 }
 
@@ -572,6 +647,10 @@ function budgetExceeded(
     db.caps.set(capMapKey(prepared.tenantId, period), active);
   }
   const events: DomainEvent[] = [];
+  if (active) {
+    active.deniedRequestsCount = (active.deniedRequestsCount ?? 0) + 1;
+    active.blockedBurstMicroUsd = (active.blockedBurstMicroUsd ?? 0) + primary;
+  }
   if (active && claimBreachAlert(active, nowEpoch, cooldown)) events.push(breachEvent(active, primary));
   return failure(
     429,
@@ -625,6 +704,7 @@ export function applyReserve(
   if (primaryAttempt.ok) return finishCommit(primaryAttempt.cap, reservationId, db, nowEpoch);
   if (primaryAttempt.reason === "dup") return resolveDuplicate(db, reservationId, fingerprint, prepared.tenantId);
   if (primaryAttempt.reason === "run") return runDenied(prepared, primary, db);
+  if (primaryAttempt.reason === "root") return rootDenied(prepared, primary, db);
   if (reclaimAndRetry(db, prepared, config, period, nowEpoch, retried)) {
     return applyReserve(db, prepared, config, true);
   }
@@ -680,6 +760,54 @@ function receiptOf(reservation: ReservationRecord): SettlementReceipt {
     approvedModel: reservation.approvedModel,
     actualMicroUsd: reservation.actualMicroUsd ?? 0,
     settledAt: reservation.settledAt ?? reservation.createdAt,
+    ...(reservation.preventedMicroUsd === undefined
+      ? {}
+      : {
+          schema: RECEIPT_SCHEMA_VERSION,
+          fallbackSavingsMicroUsd: reservation.fallbackSavingsMicroUsd ?? 0,
+          estimatedLoopSavingsMicroUsd: reservation.estimatedLoopSavingsMicroUsd ?? 0,
+          preventedMicroUsd: reservation.preventedMicroUsd,
+        }),
+  };
+}
+
+function savingsOf(
+  reservation: ReservationRecord,
+  request: SettleRequest,
+  card: RateCard,
+  actual: number,
+): { fallbackSavingsMicroUsd: number; estimatedLoopSavingsMicroUsd: number; preventedMicroUsd: number } {
+  let fallback = 0;
+  if (request.outcome !== "CANCELLED" && reservation.requestedModel !== reservation.approvedModel) {
+    const requested = lookupRate(card, reservation.requestedModel);
+    const approved = lookupRate(card, reservation.approvedModel);
+    if (requested && approved) {
+      const tokens = {
+        input: request.inputTokens,
+        output: request.outputTokens,
+        cacheRead: request.cacheReadTokens,
+        cacheWrite: request.cacheWriteTokens,
+        reasoning: request.reasoningTokens,
+      };
+      fallback = fallbackSavingsMicroUsd(
+        estimateMicroUsd(tokens, scaleLongContext(requested, request.inputTokens)),
+        estimateMicroUsd(tokens, scaleLongContext(approved, request.inputTokens)),
+      );
+    }
+  }
+  const loop =
+    request.isSalvageTurn === true
+      ? estimatedLoopSavingsMicroUsd({
+          maxExpectedLoopSteps: request.maxExpectedLoopSteps ?? 10,
+          salvageTriggerStep: request.salvageTriggerStep ?? 3,
+          preSalvageStepEstMicroUsd: request.preSalvageStepEstMicroUsd ?? reservation.estMicroUsd,
+          actualMicroUsd: actual,
+        })
+      : 0;
+  return {
+    fallbackSavingsMicroUsd: fallback,
+    estimatedLoopSavingsMicroUsd: loop,
+    preventedMicroUsd: fallback + loop,
   };
 }
 
@@ -705,13 +833,27 @@ function shiftHeadroom(current: number | undefined, delta: number): number {
 }
 
 function captureRun(db: MemoryDb, reservation: ReservationRecord, actual: number, releaseHold: boolean): void {
-  if (reservation.runId === undefined) return;
-  const run = db.runs.get(runMapKey(reservation.tenantId, reservation.runId));
+  releaseRun(db, reservation.tenantId, reservation.runId, reservation.estMicroUsd, actual, releaseHold);
+  if (reservation.rootRunId && reservation.rootRunId !== reservation.runId) {
+    releaseRun(db, reservation.tenantId, reservation.rootRunId, reservation.estMicroUsd, actual, releaseHold);
+  }
+}
+
+function releaseRun(
+  db: MemoryDb,
+  tenantId: string,
+  runId: string | undefined,
+  est: number,
+  actual: number,
+  releaseHold: boolean,
+): void {
+  if (runId === undefined) return;
+  const run = db.runs.get(runMapKey(tenantId, runId));
   if (!run) return;
   if (releaseHold) {
-    if (run.reservedMicroUsd < reservation.estMicroUsd) return;
-    run.reservedMicroUsd -= reservation.estMicroUsd;
-    run.headroomMicroUsd = shiftHeadroom(run.headroomMicroUsd, reservation.estMicroUsd - actual);
+    if (run.reservedMicroUsd < est) return;
+    run.reservedMicroUsd -= est;
+    run.headroomMicroUsd = shiftHeadroom(run.headroomMicroUsd, est - actual);
   } else {
     run.headroomMicroUsd = shiftHeadroom(run.headroomMicroUsd, -actual);
   }
@@ -770,6 +912,13 @@ export function applySettle(db: MemoryDb, request: SettleRequest, config: Engine
     return settleFailure(500, "INTERNAL", { reservationId: reservation.reservationId });
   }
 
+  const savings = savingsOf(reservation, request, config.rateCard, actual);
+  if (savings.preventedMicroUsd > 0) {
+    cap.preventedMicroUsd = (cap.preventedMicroUsd ?? 0) + savings.preventedMicroUsd;
+    reservation.fallbackSavingsMicroUsd = savings.fallbackSavingsMicroUsd;
+    reservation.estimatedLoopSavingsMicroUsd = savings.estimatedLoopSavingsMicroUsd;
+    reservation.preventedMicroUsd = savings.preventedMicroUsd;
+  }
   reservation.status = nextStatus;
   reservation.actualMicroUsd = actual;
   reservation.settledAt = nowIso;
@@ -822,6 +971,9 @@ export function readStatus(db: MemoryDb, tenantId: string, period: string): Stat
     remainingMicroUsd: cap.hardCapMicroUsd - cap.spentMicroUsd - cap.reservedMicroUsd,
     status: cap.status,
     ...(cap.fallbackModel === undefined ? {} : { fallbackModel: cap.fallbackModel }),
+    ...(cap.preventedMicroUsd === undefined ? {} : { preventedMicroUsd: cap.preventedMicroUsd }),
+    ...(cap.blockedBurstMicroUsd === undefined ? {} : { blockedBurstMicroUsd: cap.blockedBurstMicroUsd }),
+    ...(cap.deniedRequestsCount === undefined ? {} : { deniedRequestsCount: cap.deniedRequestsCount }),
   };
   return { ok: true, httpStatus: 200, body };
 }

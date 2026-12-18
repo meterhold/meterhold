@@ -27,8 +27,8 @@ variable "name_prefix" {
   default     = "meterhold"
 
   validation {
-    condition     = can(regex("^[a-z0-9-]{1,32}$", var.name_prefix))
-    error_message = "name_prefix must be 1-32 lowercase letters, numbers, or hyphens."
+    condition     = can(regex("^[a-z0-9-]{2,32}$", var.name_prefix))
+    error_message = "name_prefix must be 2-32 lowercase letters, numbers, or hyphens."
   }
 }
 

@@ -35,6 +35,8 @@ const tenantCaps = {
   downgrade: { hardCapMicroUsd: 10 },
   idem: { hardCapMicroUsd: BURST_CAP_MICRO_USD },
   loop: { hardCapMicroUsd: 5_000_000 },
+  tree: { hardCapMicroUsd: 5_000_000 },
+  tools: { hardCapMicroUsd: 1_000_000 },
 };
 
 const checks = [];
@@ -653,11 +655,12 @@ async function runSalvage(MeterHoldClient, fetchImpl, endpoint) {
   const client = new MeterHoldClient({ endpoint, fetchImpl: countingFetch, timeoutMs: 20_000 });
   const fingerprint = "ab".repeat(32);
   const flags = [];
+  let loopSavings = null;
   for (let index = 1; index <= 3; index += 1) {
     const before = seen.length;
     const turnFlags = [];
     try {
-      await client.withCap(
+      const done = await client.withCap(
         {
           tenantId: "loop",
           model: "claude-sonnet-4-5",
@@ -675,6 +678,7 @@ async function runSalvage(MeterHoldClient, fetchImpl, endpoint) {
           return { output: view.isSalvageTurn ? "salvage" : "ok", inputTokens: 1, outputTokens: 1 };
         },
       );
+      if (index === 3) loopSavings = done.receipt?.estimatedLoopSavingsMicroUsd ?? null;
       flags.push({ index, ok: true, reserves: seen.slice(before), turns: turnFlags });
     } catch (error) {
       flags.push({
@@ -701,6 +705,7 @@ async function runSalvage(MeterHoldClient, fetchImpl, endpoint) {
     salvageHasFingerprint: salvageReserve ? Object.hasOwn(salvageReserve, "stepFingerprint") : null,
     salvageModel: salvageReserve?.model ?? null,
     salvageMaxOutputTokens: salvageReserve?.maxOutputTokens ?? null,
+    estimatedLoopSavingsMicroUsd: loopSavings,
   };
   metrics.salvage = detail;
   const normalTurn = (turn) =>
@@ -716,7 +721,67 @@ async function runSalvage(MeterHoldClient, fetchImpl, endpoint) {
     salvageReserve?.stepFingerprint === undefined &&
     typeof salvageReserve?.maxOutputTokens === "number" &&
     salvageReserve.maxOutputTokens <= 512;
-  record("salvage once", firstTwo && oneSalvage, detail);
+  record("salvage once", firstTwo && oneSalvage && typeof loopSavings === "number" && loopSavings > 0, detail);
+}
+
+async function runRootFanout(fetchImpl, endpoint) {
+  const calls = [];
+  for (let index = 1; index <= 5; index += 1) {
+    calls.push(
+      await postJson(fetchImpl, endpoint, "/v1/reserve", {
+        tenantId: "tree",
+        model: "claude-haiku-4-5",
+        maxOutputTokens: 8,
+        estimatedInputTokens: 0,
+        estMicroUsd: 10_000,
+        runId: `child-${index}`,
+        runHardCapMicroUsd: 1_000_000,
+        rootRunId: "tree-root",
+        maxRootRunMicroUsd: 20_000,
+        idempotencyKey: `tree-${index}`,
+      }),
+    );
+  }
+  const admitted = calls.filter((call) => call.status === 200).length;
+  const denied = calls.filter((call) => call.status === 429 && call.payload.error === "RUN_BUDGET_EXCEEDED" && call.payload.scope === "root_run").length;
+  const detail = { admitted, denied, calls: calls.map((call) => ({ status: call.status, error: call.payload.error ?? null, scope: call.payload.scope ?? null })) };
+  metrics.rootFanout = detail;
+  record("root run fan-out", admitted === 2 && denied === 3, detail);
+}
+
+async function runHoldAndSavings(MeterHoldClient, fetchImpl, endpoint) {
+  const client = new MeterHoldClient({ endpoint, fetchImpl, timeoutMs: 20_000 });
+  const held = await client.holdAction(
+    { tenantId: "tools", runId: "tool-run", action: "exa.search", estMicroUsd: 15_000, maxRunMicroUsd: 100_000, idempotencyKey: "tool-1" },
+    async () => "searched",
+  );
+  const reserved = await postJson(fetchImpl, endpoint, "/v1/reserve", {
+    tenantId: "downgrade",
+    model: "claude-sonnet-4-5",
+    maxOutputTokens: 1,
+    estimatedInputTokens: 0,
+    idempotencyKey: "down-settle",
+  });
+  const settled = await postJson(fetchImpl, endpoint, "/v1/settle", {
+    reservationId: reserved.payload.reservationId,
+    outputTokens: 1,
+    outcome: "COMPLETED",
+  });
+  const status = await getJson(fetchImpl, endpoint, "/v1/tenants/downgrade/status");
+  const prevented = status.payload.preventedMicroUsd;
+  const detail = {
+    hold: held.value,
+    downgradeStatus: reserved.status,
+    settleStatus: settled.status,
+    preventedMicroUsd: prevented ?? null,
+    receiptPrevented: settled.payload.receipt?.preventedMicroUsd ?? settled.payload.preventedMicroUsd ?? null,
+  };
+  metrics.savings = detail;
+  record(
+    "holdAction and preventedMicroUsd",
+    held.value === "searched" && reserved.status === 200 && typeof prevented === "number" && prevented > 0,
+    detail,
+  );
 }
 
 async function measureInProcess(awsMod) {
@@ -857,6 +922,8 @@ async function main() {
     await safe("fallback downgrade", () => runFallback(fetchImpl, endpoint));
     await safe("idempotent retry", () => runIdempotency(fetchImpl, endpoint));
     await safe("salvage once", () => runSalvage(sdk.MeterHoldClient, fetchImpl, endpoint));
+    await safe("root run fan-out", () => runRootFanout(fetchImpl, endpoint));
+    await safe("holdAction and preventedMicroUsd", () => runHoldAndSavings(sdk.MeterHoldClient, fetchImpl, endpoint));
     await safe("burst 20 parallel", () => runBurst(fetchImpl, endpoint));
   } else {
     record("80% BudgetThresholdReached", false, { skipped: "HTTP API auth failed" });
@@ -864,6 +931,8 @@ async function main() {
     record("fallback downgrade", false, { skipped: "HTTP API auth failed" });
     record("idempotent retry", false, { skipped: "HTTP API auth failed" });
     record("salvage once", false, { skipped: "HTTP API auth failed" });
+    record("root run fan-out", false, { skipped: "HTTP API auth failed" });
+    record("holdAction and preventedMicroUsd", false, { skipped: "HTTP API auth failed" });
     record("burst 20 parallel", false, { skipped: "HTTP API auth failed" });
   }
   await safe("in-process reserve", () => measureInProcess(awsMod));

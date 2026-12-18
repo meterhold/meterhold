@@ -22,7 +22,7 @@ export async function status(options: {
     if (options.apiKey) headers["x-meterhold-key"] = options.apiKey;
     const response = await (options.fetchImpl ?? fetch)(url, { headers });
     const text = await response.text();
-    return { exitCode: response.ok ? 0 : 1, text: renderStatus(text) };
+    return { exitCode: response.ok ? 0 : 1, text: renderStatus(text, response.ok) };
   }
   if (options.table) {
     const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: options.region ?? "us-east-1" }));
@@ -34,14 +34,18 @@ export async function status(options: {
       }),
     );
     if (!item.Item) return { exitCode: 1, text: JSON.stringify({ error: "TENANT_CAP_NOT_FOUND" }, null, 2) };
-    return { exitCode: 0, text: JSON.stringify(statusFromItem(options.tenant, period, item.Item), null, 2) };
+    return { exitCode: 0, text: formatStatusText(statusFromItem(options.tenant, period, item.Item)) };
   }
   return { exitCode: 1, text: "status requires --endpoint or --table\n" };
 }
 
-function renderStatus(text: string): string {
+function renderStatus(text: string, ok: boolean): string {
   try {
-    return JSON.stringify(normalizeStatus(JSON.parse(text) as unknown), null, 2);
+    const normalized = normalizeStatus(JSON.parse(text) as unknown);
+    if (!ok || !("tenantId" in normalized) || typeof normalized.tenantId !== "string") {
+      return JSON.stringify(normalized, null, 2);
+    }
+    return formatStatusText(normalized as TenantStatusBody);
   } catch {
     return text;
   }
@@ -61,7 +65,17 @@ export function normalizeStatus(payload: unknown): TenantStatusBody | Record<str
     status: statusField(record.status),
   };
   if (typeof record.fallbackModel === "string") body.fallbackModel = record.fallbackModel;
+  if (typeof record.preventedMicroUsd === "number") body.preventedMicroUsd = record.preventedMicroUsd;
   return body;
+}
+
+export function formatStatusText(body: TenantStatusBody): string {
+  const usd = (micro: number) => (micro / 1_000_000).toFixed(2);
+  const prevented = body.preventedMicroUsd ?? 0;
+  return [
+    JSON.stringify(body, null, 2),
+    `Settled Spend: $${usd(body.spentMicroUsd)} | In-Flight Reserved: $${usd(body.reservedMicroUsd)} | Remaining Headroom: $${usd(body.remainingMicroUsd)} | State: ${body.status} | Prevented Overspend: $${usd(prevented)}`,
+  ].join("\n");
 }
 
 function statusFromItem(tenantId: string, period: string, item: Record<string, unknown>): TenantStatusBody {
@@ -78,6 +92,7 @@ function statusFromItem(tenantId: string, period: string, item: Record<string, u
     remainingMicroUsd: remaining,
     status: item.status,
     fallbackModel: item.fallbackModel,
+    preventedMicroUsd: item.preventedMicroUsd,
   }) as TenantStatusBody;
 }
 

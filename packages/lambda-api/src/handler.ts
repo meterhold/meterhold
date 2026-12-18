@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { BudgetRepositoryPort, DomainEvent, EventBusPort } from "@meterhold/core";
 import { header, route, type HttpEvent } from "./router.js";
 
-export const SERVICE_VERSION = "0.2.1";
+export const SERVICE_VERSION = "0.3.0";
 
 export interface HandlerResponse {
   statusCode: number;

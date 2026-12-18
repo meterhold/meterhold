@@ -16,13 +16,17 @@ export const RateCardEntrySchema = z.object({
   cacheWriteMicroUsdPer1M: z.number().int().nonnegative(),
   reasoningMicroUsdPer1M: z.number().int().nonnegative(),
   fallbackModel: IdentifierSchema.optional(),
+  longContextThresholdTokens: z.number().int().positive().optional(),
+  longContextInputMultiplierBps: z.number().int().positive().optional(),
 });
 
 export const RateCardSchema = z.record(IdentifierSchema, RateCardEntrySchema);
 
 const reserveObject = z.object({
   tenantId: IdentifierSchema,
-  model: IdentifierSchema,
+  kind: z.enum(["llm", "action"]).optional(),
+  actionName: IdentifierSchema.optional(),
+  model: IdentifierSchema.optional(),
   maxOutputTokens: TokenCountSchema.optional(),
   maxTokens: TokenCountSchema.optional(),
   estimatedInputTokens: TokenCountSchema.optional().default(0),
@@ -35,11 +39,35 @@ const reserveObject = z.object({
   runHardCapMicroUsd: z.number().int().nonnegative().optional(),
   stepFingerprint: StepFingerprintSchema.optional(),
   maxIdenticalStepRepeats: z.number().int().min(2).max(10).optional().default(3),
+  rootRunId: IdentifierSchema.optional(),
+  maxRootRunMicroUsd: z.number().int().nonnegative().optional(),
 });
 
 export const ReserveRequestSchema = reserveObject
   .superRefine((val, ctx) => {
-    if (val.maxOutputTokens === undefined && val.maxTokens === undefined) {
+    const kind = val.kind ?? "llm";
+    if (kind === "action") {
+      if (val.actionName === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "actionName is required for an action hold",
+          path: ["actionName"],
+        });
+      }
+      if (val.estMicroUsd === undefined || val.estMicroUsd <= 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "estMicroUsd is required for an action hold",
+          path: ["estMicroUsd"],
+        });
+      }
+    } else if (val.model === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "model is required",
+        path: ["model"],
+      });
+    } else if (val.maxOutputTokens === undefined && val.maxTokens === undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "maxOutputTokens or maxTokens is required",
@@ -66,6 +94,15 @@ export const ReserveRequestSchema = reserveObject
         path: ["runId"],
       });
     }
+    const hasRoot = val.rootRunId !== undefined;
+    const hasRootCap = val.maxRootRunMicroUsd !== undefined;
+    if (hasRoot !== hasRootCap) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "rootRunId and maxRootRunMicroUsd must both be set or both omitted",
+        path: ["rootRunId"],
+      });
+    }
     if (val.stepFingerprint !== undefined && val.runId === undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -75,13 +112,18 @@ export const ReserveRequestSchema = reserveObject
     }
   })
   .transform((val) => {
-    const maxOutputTokens = val.maxOutputTokens ?? val.maxTokens;
-    if (maxOutputTokens === undefined) {
-      throw new Error("maxOutputTokens missing after validation");
+    const kind = val.kind ?? "llm";
+    const actionName = val.actionName;
+    const model = kind === "action" ? (val.model ?? `action:${actionName ?? "unknown"}`) : val.model;
+    const maxOutputTokens = val.maxOutputTokens ?? val.maxTokens ?? (kind === "action" ? 0 : undefined);
+    if (model === undefined || maxOutputTokens === undefined) {
+      throw new Error("reserve fields missing after validation");
     }
     return {
       tenantId: val.tenantId,
-      model: val.model,
+      ...(kind === "llm" ? {} : { kind }),
+      ...(actionName === undefined ? {} : { actionName }),
+      model,
       maxOutputTokens,
       estimatedInputTokens: val.estimatedInputTokens,
       cacheReadTokens: val.cacheReadTokens,
@@ -93,6 +135,8 @@ export const ReserveRequestSchema = reserveObject
       ...(val.runId === undefined ? {} : { runId: val.runId }),
       ...(val.runHardCapMicroUsd === undefined ? {} : { runHardCapMicroUsd: val.runHardCapMicroUsd }),
       ...(val.stepFingerprint === undefined ? {} : { stepFingerprint: val.stepFingerprint }),
+      ...(val.rootRunId === undefined ? {} : { rootRunId: val.rootRunId }),
+      ...(val.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: val.maxRootRunMicroUsd }),
     };
   });
 
@@ -107,6 +151,10 @@ export const SettleRequestSchema = z.object({
   reasoningTokens: TokenCountSchema.optional().default(0),
   actualMicroUsd: z.number().int().nonnegative().optional(),
   outcome: z.enum(["COMPLETED", "CANCELLED"]).optional().default("COMPLETED"),
+  isSalvageTurn: z.boolean().optional(),
+  maxExpectedLoopSteps: z.number().int().min(1).max(100).optional(),
+  salvageTriggerStep: z.number().int().min(1).max(100).optional(),
+  preSalvageStepEstMicroUsd: z.number().int().nonnegative().optional(),
 });
 
 export type SettleRequest = z.output<typeof SettleRequestSchema>;

@@ -3,9 +3,11 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { audit } from "./commands/audit.js";
+import { handleMcpMessage, type McpOperator } from "./mcp.js";
 import { runDemo } from "./commands/demo.js";
 import { startDevServer } from "./commands/dev.js";
 import { init } from "./commands/init.js";
+import { dynamoOperator } from "./operator.js";
 import { resolveApiKey, status } from "./commands/status.js";
 
 export const PACKAGE_NAME = "meterhold";
@@ -17,7 +19,11 @@ Commands:
   dev [--port 8787]
   demo
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>]
+  set-cap --tenant <id> --usd <number> [--state ACTIVE|THROTTLED|FROZEN] [--period YYYY-MM] --table <name>
+  freeze --tenant <id> --table <name>
+  unfreeze --tenant <id> --table <name>
   audit [--region us-east-1] [--json]
+  mcp [--table <name>] [--region <region>]
 
 AWS FinOps audit only.
 `;
@@ -48,6 +54,8 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         period: { type: "string" },
         endpoint: { type: "string" },
         table: { type: "string" },
+        usd: { type: "string" },
+        state: { type: "string" },
         "api-key": { type: "string" },
         help: { type: "boolean", default: false },
       },
@@ -90,6 +98,13 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       io.stdout(`${result.text}\n`);
       return result.exitCode;
     }
+    if (command === "set-cap" || command === "freeze" || command === "unfreeze") {
+      return govern(command, parsed.values, io);
+    }
+    if (command === "mcp") {
+      await runMcp(io, { table: parsed.values.table, region: parsed.values.region ?? "us-east-1" });
+      return 0;
+    }
     if (command === "audit") {
       const result = await audit({ region: parsed.values.region ?? "us-east-1", json: parsed.values.json ?? false });
       io.stdout(`${result.text}\n`);
@@ -101,6 +116,80 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
     const message = error instanceof Error ? error.message : "invalid arguments";
     io.stderr(`${message}\n${USAGE}`);
     return 1;
+  }
+}
+
+function memoryOperator(): McpOperator {
+  const caps = new Map<string, { hardCapMicroUsd: number; state: "ACTIVE" | "THROTTLED" | "FROZEN" }>();
+  return {
+    async status(tenantId) {
+      const cap = caps.get(tenantId);
+      return {
+        tenantId,
+        hardCapMicroUsd: cap?.hardCapMicroUsd ?? 0,
+        state: cap?.state ?? "ACTIVE",
+        preventedMicroUsd: 0,
+      };
+    },
+    async setCap(tenantId, hardCapMicroUsd) {
+      const current = caps.get(tenantId);
+      caps.set(tenantId, { hardCapMicroUsd, state: current?.state ?? "ACTIVE" });
+      return { tenantId, hardCapMicroUsd };
+    },
+    async setState(tenantId, state) {
+      const current = caps.get(tenantId);
+      caps.set(tenantId, { hardCapMicroUsd: current?.hardCapMicroUsd ?? 0, state });
+      return { tenantId, state };
+    },
+    async recentReceipts(tenantId) {
+      return { tenantId, receipts: [] };
+    },
+    async simulateHold(input) {
+      return { estMicroUsd: typeof input.estMicroUsd === "number" ? input.estMicroUsd : 0 };
+    },
+  };
+}
+
+async function govern(
+  command: "set-cap" | "freeze" | "unfreeze",
+  values: { tenant?: string; table?: string; region?: string; usd?: string; state?: string; period?: string },
+  io: Io,
+): Promise<number> {
+  if (!values.tenant || !values.table) {
+    io.stderr(`${command} requires --tenant and --table\n`);
+    return 1;
+  }
+  const operator = dynamoOperator({
+    table: values.table,
+    region: values.region ?? "us-east-1",
+    ...(values.period ? { period: values.period } : {}),
+  });
+  if (command === "freeze" || command === "unfreeze") {
+    const result = await operator.setState(values.tenant, command === "freeze" ? "FROZEN" : "ACTIVE");
+    io.stdout(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+  const usd = Number(values.usd);
+  if (!Number.isFinite(usd) || usd < 0) {
+    io.stderr("set-cap requires --usd\n");
+    return 1;
+  }
+  const capped = await operator.setCap(values.tenant, Math.round(usd * 1_000_000));
+  if (values.state === "THROTTLED" || values.state === "FROZEN" || values.state === "ACTIVE") {
+    await operator.setState(values.tenant, values.state);
+  }
+  io.stdout(`${JSON.stringify(capped)}\n`);
+  return 0;
+}
+
+async function runMcp(io: Io, options: { table?: string; region: string }): Promise<void> {
+  const operator = options.table ? dynamoOperator({ table: options.table, region: options.region }) : memoryOperator();
+  const { createInterface } = await import("node:readline");
+  const lines = createInterface({ input: process.stdin });
+  for await (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator);
+    io.stdout(`${JSON.stringify(response)}\n`);
   }
 }
 

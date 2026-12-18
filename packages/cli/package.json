@@ -1,6 +1,6 @@
 {
   "name": "meterhold",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "bin": {
     "meterhold": "./dist/index.js"
@@ -20,6 +20,7 @@
     "@aws-sdk/client-ec2": "^3.716.0",
     "@aws-sdk/client-wafv2": "^3.716.0",
     "@aws-sdk/lib-dynamodb": "^3.716.0",
+    "@meterhold/aws": "workspace:*",
     "@meterhold/core": "workspace:*"
   },
   "devDependencies": {

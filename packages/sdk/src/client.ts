@@ -27,7 +27,7 @@ export interface MeterHoldClientConfig {
 
 export interface ReserveBody {
   tenantId: string;
-  model: string;
+  model?: string;
   maxOutputTokens?: number;
   maxTokens?: number;
   estimatedInputTokens?: number;
@@ -40,6 +40,10 @@ export interface ReserveBody {
   runHardCapMicroUsd?: number;
   stepFingerprint?: string;
   maxIdenticalStepRepeats?: number;
+  kind?: "llm" | "action";
+  actionName?: string;
+  rootRunId?: string;
+  maxRootRunMicroUsd?: number;
 }
 
 export interface ReserveResponse {
@@ -96,10 +100,58 @@ export class MeterHoldClient {
     return withCap(this, request, fn);
   }
 
-  openLease(response: ReserveResponse): ReservationLease {
-    return new ReservationLease(response.reservationId, response.approvedModel, response.downgraded, (body) =>
-      this.settle(body),
+  openLease(response: ReserveResponse, extras?: Record<string, unknown>): ReservationLease {
+    return new ReservationLease(
+      response.reservationId,
+      response.approvedModel,
+      response.downgraded,
+      (body) => this.settle(body),
+      extras,
     );
+  }
+
+  async holdAction<T>(
+    input: {
+      tenantId: string;
+      runId: string;
+      action: string;
+      estMicroUsd: number;
+      actualMicroUsd?: number;
+      rootRunId?: string;
+      maxRootRunMicroUsd?: number;
+      maxRunMicroUsd?: number;
+      stepFingerprint?: string;
+      idempotencyKey?: string;
+    },
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; receipt: SettlementReceipt }> {
+    const reserved = await this.reserve({
+      tenantId: input.tenantId,
+      kind: "action",
+      actionName: input.action,
+      estMicroUsd: input.estMicroUsd,
+      maxOutputTokens: 0,
+      runId: input.runId,
+      runHardCapMicroUsd: input.maxRunMicroUsd ?? input.estMicroUsd,
+      ...(input.rootRunId === undefined ? {} : { rootRunId: input.rootRunId }),
+      ...(input.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: input.maxRootRunMicroUsd }),
+      ...(input.stepFingerprint === undefined ? {} : { stepFingerprint: input.stepFingerprint }),
+      ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
+    });
+    try {
+      const value = await fn();
+      const receipt = await this.settle({
+        reservationId: reserved.reservationId,
+        actualMicroUsd: input.actualMicroUsd ?? input.estMicroUsd,
+        outcome: "COMPLETED",
+      });
+      return { value, receipt };
+    } catch (error) {
+      await this.settle({ reservationId: reserved.reservationId, actualMicroUsd: 0, outcome: "CANCELLED" }).catch(
+        () => undefined,
+      );
+      throw error;
+    }
   }
 
   noopLease(model: string, downgraded = false): ReservationLease {
