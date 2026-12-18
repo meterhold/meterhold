@@ -28,7 +28,8 @@ describe("wallet sdk helpers", () => {
       { tenantId: "acme", runId: "run", action: "exa.search", estMicroUsd: 15_000, maxRunMicroUsd: 100_000 },
       async () => "ok",
     );
-    expect(held.value).toBe("ok");
+    expect(held.decision).toBe("HELD");
+    if (held.decision === "HELD") expect(held.value).toBe("ok");
     await expect(
       client.holdAction(
         { tenantId: "acme", runId: "run", action: "exa.search", estMicroUsd: 15_000, maxRunMicroUsd: 100_000 },

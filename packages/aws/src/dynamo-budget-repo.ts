@@ -27,6 +27,8 @@ import {
   fitsBudget,
   loopApplies,
   periodOf,
+  boundReceiptSummary,
+  judgeDedupe,
   requestFingerprint,
   reservationIdFor,
   shouldRetryAfterReclaim,
@@ -37,6 +39,7 @@ import {
   type ClockPort,
   type DomainEvent,
   type IdGeneratorPort,
+  type DedupeRecord,
   type RateCard,
   type ReserveRequest,
   type ReserveResult,
@@ -50,6 +53,7 @@ import { classifyCancellation, onlyIndexFailed, type CancellationReason } from "
 import {
   META_SK,
   capSk,
+  dedupePk,
   ledgerPk,
   ledgerSk,
   openGsiPk,
@@ -209,6 +213,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         events: [],
       };
     }
+    const gated = await this.gateDedupe(prepared, ctx);
+    if (gated) return gated;
     const fingerprint = fingerprintOf(prepared);
     const reservationId = prepared.idempotencyKey
       ? reservationIdFor(prepared.tenantId, prepared.idempotencyKey)
@@ -250,6 +256,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       warnAt,
     });
     const primaryResult = await this.write(primaryWrite);
+    const dedupeLoss = await this.dedupeLoss(prepared, ctx, primaryResult, primaryWrite.TransactItems?.length ?? 0);
+    if (dedupeLoss) return dedupeLoss;
     if (primaryResult.ok) {
       const events = await this.maybeSoftWarn(prepared.tenantId, ctx, primary);
       return this.reserved(prepared, ctx, reservationId, prepared.model, primary, false, events);
@@ -337,19 +345,20 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const eligible =
       fallbackEst !== undefined && (throttled || fallbackEst < primary) && fitsBudget(spent, reserved, fallbackEst, hard);
     if (!eligible || fallbackEst === undefined) return undefined;
-    const fallbackResult = await this.write(
-      this.reserveTransact({
-        ctx,
-        prepared,
-        reservationId,
-        fingerprint,
-        approvedModel: fallbackModel,
-        est: fallbackEst,
-        allowThrottled: true,
-        window,
-        warnAt,
-      }),
-    );
+    const fallbackWrite = this.reserveTransact({
+      ctx,
+      prepared,
+      reservationId,
+      fingerprint,
+      approvedModel: fallbackModel,
+      est: fallbackEst,
+      allowThrottled: true,
+      window,
+      warnAt,
+    });
+    const fallbackResult = await this.write(fallbackWrite);
+    const fallbackLoss = await this.dedupeLoss(prepared, ctx, fallbackResult, fallbackWrite.TransactItems?.length ?? 0);
+    if (fallbackLoss) return fallbackLoss;
     if (fallbackResult.ok) {
       const events = await this.maybeSoftWarn(prepared.tenantId, ctx, fallbackEst);
       return this.reserved(prepared, ctx, reservationId, fallbackModel, fallbackEst, true, events);
@@ -559,7 +568,78 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         },
       });
     }
+    const dedupe = dedupePut(this.options.tableName, input);
+    if (dedupe) items.push(dedupe);
     return { TransactItems: items };
+  }
+
+  private async gateDedupe(prepared: ReserveRequest, ctx: Engine): Promise<ReserveResult | undefined> {
+    if (prepared.dedupeKey === undefined) return undefined;
+    const record = dedupeFromItem(await this.getItem(dedupePk(prepared.dedupeKey), META_SK));
+    const verdict = judgeDedupe(record, ctx.nowEpoch);
+    if (verdict.kind === "conflict") {
+      return {
+        ok: false,
+        httpStatus: 409,
+        error: "IN_FLIGHT_CONFLICT",
+        body: { error: "IN_FLIGHT_CONFLICT", decision: "IN_FLIGHT_CONFLICT", retryAfterMs: verdict.retryAfterMs },
+        events: [],
+      };
+    }
+    if (verdict.kind === "replay") {
+      const holdMicroUsd = prepared.estMicroUsd ?? verdict.record.holdMicroUsd;
+      await this.addPrevented(prepared.tenantId, ctx, holdMicroUsd);
+      return {
+        ok: true,
+        httpStatus: 200,
+        reservationId: verdict.record.reservationId ?? `res_${verdict.record.dedupeKey.slice(0, 32)}`,
+        tenantId: prepared.tenantId,
+        period: ctx.period,
+        requestedModel: prepared.model,
+        approvedModel: prepared.model,
+        estMicroUsd: 0,
+        downgraded: false,
+        expiresAt: new Date(verdict.record.ttl * 1000).toISOString(),
+        idempotent: true,
+        decision: "DEDUPED_REPLAY",
+        chargedMicroUsd: 0,
+        preventedMicroUsd: holdMicroUsd,
+        ...(verdict.record.cachedReceipt === undefined ? {} : { cachedReceipt: verdict.record.cachedReceipt }),
+        events: [],
+      };
+    }
+    if (verdict.kind === "release" && verdict.record.reservationId) {
+      await this.settle({ reservationId: verdict.record.reservationId, outcome: "FAILED_RETRYABLE" });
+    }
+    return undefined;
+  }
+
+  private async dedupeLoss(
+    prepared: ReserveRequest,
+    ctx: Engine,
+    result: { ok: boolean; reasons?: CancellationReason[] },
+    itemCount: number,
+  ): Promise<ReserveResult | undefined> {
+    if (result.ok || prepared.dedupeKey === undefined) return undefined;
+    if (result.reasons?.[itemCount - 1]?.Code !== "ConditionalCheckFailed") return undefined;
+    return this.gateDedupe(prepared, ctx);
+  }
+
+  private async addPrevented(tenantId: string, ctx: Engine, amount: number): Promise<void> {
+    if (amount <= 0) return;
+    try {
+      await this.options.doc.send(
+        new UpdateCommand({
+          TableName: this.options.tableName,
+          Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
+          ConditionExpression: "attribute_exists(PK)",
+          UpdateExpression: "SET preventedMicroUsd = if_not_exists(preventedMicroUsd, :zero) + :inc, updatedAt = :now",
+          ExpressionAttributeValues: { ":zero": 0, ":inc": amount, ":now": ctx.now.toISOString() },
+        }),
+      );
+    } catch (error) {
+      if (!isConditionalFailure(error)) throw error;
+    }
   }
 
   private async reclaimExpired(
@@ -798,7 +878,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       replay,
     );
     if (committed !== true) return committed;
-    const nextStatus = request.outcome === "CANCELLED" ? "CANCELLED" : "SETTLED";
+    const nextStatus = request.outcome === "COMPLETED" ? "SETTLED" : "CANCELLED";
     return {
       ok: true,
       httpStatus: 200,
@@ -864,7 +944,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const est = num(item, "estMicroUsd") ?? 0;
     const status = str(item, "status");
     const open = status === "OPEN";
-    const nextStatus = request.outcome === "CANCELLED" ? "CANCELLED" : "SETTLED";
+    const nextStatus = request.outcome === "COMPLETED" ? "SETTLED" : "CANCELLED";
     const refund = est - actual;
     const resUpdate = open
       ? "SET #status = :next, actualMicroUsd = :actual, settledAt = :now, #ttl = :ttl REMOVE GSI1PK, GSI1SK"
@@ -935,6 +1015,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     for (const runId of runIds) {
       items.push(runRelease(this.options.tableName, tenantId, runId, open, est, actual, refund));
     }
+    const dedupe = dedupeSettle(this.options.tableName, item, request, actual, nowEpoch);
+    if (dedupe) items.push(dedupe);
     return { TransactItems: items };
   }
 
@@ -1015,7 +1097,7 @@ function preventedOf(
   const requestedModel = str(item, "requestedModel") ?? "";
   const approvedModel = str(item, "approvedModel") ?? "";
   let fallback = 0;
-  if (request.outcome !== "CANCELLED" && requestedModel !== approvedModel) {
+  if (request.outcome === "COMPLETED" && requestedModel !== approvedModel) {
     const requested = lookupRate(card, requestedModel);
     const approved = lookupRate(card, approvedModel);
     if (requested && approved) {
@@ -1089,7 +1171,7 @@ function fingerprintOf(prepared: ReserveRequest): string {
 }
 
 function actualOf(request: SettleRequest, approvedModel: string, card: RateCard): number | undefined {
-  if (request.outcome === "CANCELLED") return 0;
+  if (request.outcome !== "COMPLETED") return 0;
   if (request.actualMicroUsd !== undefined) return request.actualMicroUsd;
   const entry = lookupRate(card, approvedModel);
   if (!entry) return undefined;
@@ -1271,7 +1353,114 @@ function reservationItem(input: ReserveWrite): Item {
   if (input.prepared.runId) item.runId = input.prepared.runId;
   if (input.prepared.rootRunId) item.rootRunId = input.prepared.rootRunId;
   if (input.prepared.idempotencyKey) item.idempotencyKey = input.prepared.idempotencyKey;
+  if (input.prepared.dedupeKey) {
+    item.dedupeKey = input.prepared.dedupeKey;
+    item.receiptTtlSeconds = input.prepared.receiptTtlSeconds ?? 86_400;
+  }
   return item;
+}
+
+function dedupePut(
+  tableName: string,
+  input: ReserveWrite,
+): NonNullable<TransactWriteCommandInput["TransactItems"]>[number] | undefined {
+  const key = input.prepared.dedupeKey;
+  if (key === undefined) return undefined;
+  const lease = input.prepared.leaseTtlSeconds ?? 90;
+  const expires = input.ctx.nowEpoch + lease;
+  return {
+    Put: {
+      TableName: tableName,
+      Item: {
+        PK: dedupePk(key),
+        SK: META_SK,
+        dedupeKey: key,
+        tenantId: input.prepared.tenantId,
+        status: "IN_FLIGHT",
+        leaseExpiresAtEpoch: expires,
+        ttl: expires,
+        reservationId: input.reservationId,
+        holdMicroUsd: input.est,
+        receiptTtlSeconds: input.prepared.receiptTtlSeconds ?? 86_400,
+      },
+      ConditionExpression:
+        "attribute_not_exists(PK) OR #status = :released OR (#status = :inflight AND leaseExpiresAtEpoch <= :now) OR (#status = :committed AND #ttl <= :now)",
+      ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
+      ExpressionAttributeValues: {
+        ":released": "RELEASED",
+        ":inflight": "IN_FLIGHT",
+        ":committed": "COMMITTED",
+        ":now": input.ctx.nowEpoch,
+      },
+    },
+  };
+}
+
+function dedupeFromItem(item: Item | undefined): DedupeRecord | undefined {
+  if (!item) return undefined;
+  const dedupeKey = str(item, "dedupeKey");
+  const status = str(item, "status");
+  if (dedupeKey === undefined) return undefined;
+  if (status !== "IN_FLIGHT" && status !== "COMMITTED" && status !== "RELEASED") return undefined;
+  const cached = item.cachedReceipt;
+  return {
+    dedupeKey,
+    tenantId: str(item, "tenantId") ?? "",
+    status,
+    leaseExpiresAtEpoch: num(item, "leaseExpiresAtEpoch") ?? 0,
+    ttl: num(item, "ttl") ?? 0,
+    ...(str(item, "reservationId") === undefined ? {} : { reservationId: str(item, "reservationId") }),
+    holdMicroUsd: num(item, "holdMicroUsd") ?? 0,
+    receiptTtlSeconds: num(item, "receiptTtlSeconds") ?? 86_400,
+    ...(str(item, "receiptSummary") === undefined ? {} : { receiptSummary: str(item, "receiptSummary") }),
+    ...(typeof cached === "object" && cached !== null && !Array.isArray(cached)
+      ? { cachedReceipt: cached as Record<string, unknown> }
+      : {}),
+  };
+}
+
+function dedupeSettle(
+  tableName: string,
+  item: Item,
+  request: SettleRequest,
+  actual: number,
+  nowEpoch: number,
+): NonNullable<TransactWriteCommandInput["TransactItems"]>[number] | undefined {
+  const key = str(item, "dedupeKey");
+  if (key === undefined) return undefined;
+  const completed = request.outcome === "COMPLETED";
+  const summary = boundReceiptSummary(
+    request.receiptSummary ?? JSON.stringify({ reservationId: request.reservationId, actualMicroUsd: actual }),
+  );
+  const ttl = completed ? nowEpoch + (num(item, "receiptTtlSeconds") ?? 86_400) : nowEpoch + 60;
+  if (!completed) {
+    return {
+      Update: {
+        TableName: tableName,
+        Key: { PK: dedupePk(key), SK: META_SK },
+        ConditionExpression: "#status = :inflight OR #status = :released",
+        UpdateExpression: "SET #status = :released, #ttl = :ttl",
+        ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
+        ExpressionAttributeValues: { ":inflight": "IN_FLIGHT", ":released": "RELEASED", ":ttl": ttl },
+      },
+    };
+  }
+  return {
+    Update: {
+      TableName: tableName,
+      Key: { PK: dedupePk(key), SK: META_SK },
+      ConditionExpression: "#status = :inflight OR #status = :committed",
+      UpdateExpression: "SET #status = :committed, #ttl = :ttl, receiptSummary = :summary, cachedReceipt = :cached",
+      ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
+      ExpressionAttributeValues: {
+        ":inflight": "IN_FLIGHT",
+        ":committed": "COMMITTED",
+        ":ttl": ttl,
+        ":summary": summary,
+        ":cached": { receiptSummary: summary, reservationId: request.reservationId, actualMicroUsd: actual },
+      },
+    },
+  };
 }
 
 function runReserveClause(input: ReserveWrite): {

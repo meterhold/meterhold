@@ -34,6 +34,6 @@ describe("meterhold mcp", () => {
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "meterhold_set_tenant_state", arguments: { tenantId: "acme", state: "ACTIVE" } } },
       operator,
     );
-    expect(JSON.stringify(denied)).toContain("READ_ONLY");
+    expect(JSON.stringify(denied)).toContain("WRITE_DISABLED_PASS_ALLOW_WRITE");
   });
 });

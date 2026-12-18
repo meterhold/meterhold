@@ -1,8 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { BudgetRepositoryPort, DomainEvent, EventBusPort } from "@meterhold/core";
+import type { BudgetRepositoryPort, DomainEvent, EventBusPort, ReserveSuccess } from "@meterhold/core";
 import { header, route, type HttpEvent } from "./router.js";
 
-export const SERVICE_VERSION = "0.3.0";
+export const SERVICE_VERSION = "0.3.1";
 
 export interface HandlerResponse {
   statusCode: number;
@@ -63,21 +63,29 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
     const result = await deps.repo.reserve(routed.body);
     await publish(deps.bus, result.events);
     if (!result.ok) return json(result.httpStatus, result.body);
-    return json(200, {
-      reservationId: result.reservationId,
-      tenantId: result.tenantId,
-      period: result.period,
-      requestedModel: result.requestedModel,
-      approvedModel: result.approvedModel,
-      estMicroUsd: result.estMicroUsd,
-      downgraded: result.downgraded,
-      expiresAt: result.expiresAt,
-      idempotent: result.idempotent,
-    });
+    return json(200, reservePayload(result));
   }
   const settled = await deps.repo.settle(routed.body);
   if (!settled.ok) return json(settled.httpStatus, settled.body);
   return json(200, { status: settled.status, idempotent: settled.idempotent, receipt: settled.receipt });
+}
+
+function reservePayload(result: ReserveSuccess): Record<string, unknown> {
+  return {
+    reservationId: result.reservationId,
+    tenantId: result.tenantId,
+    period: result.period,
+    requestedModel: result.requestedModel,
+    approvedModel: result.approvedModel,
+    estMicroUsd: result.estMicroUsd,
+    downgraded: result.downgraded,
+    expiresAt: result.expiresAt,
+    idempotent: result.idempotent,
+    ...(result.decision === undefined ? {} : { decision: result.decision }),
+    ...(result.chargedMicroUsd === undefined ? {} : { chargedMicroUsd: result.chargedMicroUsd }),
+    ...(result.preventedMicroUsd === undefined ? {} : { preventedMicroUsd: result.preventedMicroUsd }),
+    ...(result.cachedReceipt === undefined ? {} : { cachedReceipt: result.cachedReceipt }),
+  };
 }
 
 async function publish(bus: EventBusPort | undefined, events: DomainEvent[]): Promise<void> {

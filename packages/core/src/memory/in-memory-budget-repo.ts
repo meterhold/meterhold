@@ -1,5 +1,6 @@
 import { DEFAULT_RATE_CARD } from "../domain/rate-card.js";
 import { applyRunCapDefault, IDENTIFIER_PATTERN, PERIOD_PATTERN, ReserveRequestSchema, SettleRequestSchema } from "../domain/schemas.js";
+import { armInFlight, gateActionDedupe, syncSettledDedupe } from "../domain/action-dedupe.js";
 import {
   applyReserve,
   applySettle,
@@ -56,7 +57,12 @@ export class InMemoryBudgetRepository implements BudgetRepositoryPort {
           events: [],
         };
       }
-      return applyReserve(this.db, parsed.data, this.engine());
+      const engine = this.engine();
+      const gated = gateActionDedupe(this.db, parsed.data, engine);
+      if (gated) return gated;
+      const reserved = applyReserve(this.db, parsed.data, engine);
+      if (reserved.ok) armInFlight(this.db, parsed.data, reserved.reservationId, engine.now);
+      return reserved;
     });
   }
 
@@ -74,7 +80,10 @@ export class InMemoryBudgetRepository implements BudgetRepositoryPort {
           },
         };
       }
-      return applySettle(this.db, parsed.data, this.engine());
+      const engine = this.engine();
+      const settled = applySettle(this.db, parsed.data, engine);
+      if (settled.ok && !settled.idempotent) syncSettledDedupe(this.db, parsed.data, settled.receipt, engine.now);
+      return settled;
     });
   }
 

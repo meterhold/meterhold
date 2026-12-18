@@ -1,6 +1,15 @@
 {
   "name": "@meterhold/aws",
-  "version": "0.3.0",
+  "version": "0.3.1",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/masterkarr/meterhold.git",
+    "directory": "packages/aws"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "exports": {
     ".": {

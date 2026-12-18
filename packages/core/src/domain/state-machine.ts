@@ -30,6 +30,7 @@ import {
   type TenantStatusBody,
   type TokenCounts,
 } from "./types.js";
+import type { DedupeRecord } from "./dedupe-key.js";
 import type { ReserveRequest, SettleRequest } from "./schemas.js";
 import { epochSeconds, endOfBillingMonthEpoch, periodOf } from "../ports/clock.js";
 
@@ -38,6 +39,7 @@ export interface MemoryDb {
   reservations: Map<string, ReservationRecord>;
   runs: Map<string, RunRecord>;
   ledger: LedgerRecord[];
+  dedupes: Map<string, DedupeRecord>;
 }
 
 export interface TenantCapSeed {
@@ -61,6 +63,7 @@ export function createMemoryDb(): MemoryDb {
     reservations: new Map(),
     runs: new Map(),
     ledger: [],
+    dedupes: new Map(),
   };
 }
 
@@ -778,7 +781,7 @@ function savingsOf(
   actual: number,
 ): { fallbackSavingsMicroUsd: number; estimatedLoopSavingsMicroUsd: number; preventedMicroUsd: number } {
   let fallback = 0;
-  if (request.outcome !== "CANCELLED" && reservation.requestedModel !== reservation.approvedModel) {
+  if (request.outcome === "COMPLETED" && reservation.requestedModel !== reservation.approvedModel) {
     const requested = lookupRate(card, reservation.requestedModel);
     const approved = lookupRate(card, reservation.approvedModel);
     if (requested && approved) {
@@ -812,7 +815,7 @@ function savingsOf(
 }
 
 function actualOf(reservation: ReservationRecord, request: SettleRequest, card: RateCard): number | undefined {
-  if (request.outcome === "CANCELLED") return 0;
+  if (request.outcome !== "COMPLETED") return 0;
   if (request.actualMicroUsd !== undefined) return request.actualMicroUsd;
   const entry = lookupRate(card, reservation.approvedModel);
   if (!entry) return undefined;
@@ -906,7 +909,7 @@ export function applySettle(db: MemoryDb, request: SettleRequest, config: Engine
 
   const nowIso = config.now.toISOString();
   const nowEpoch = epochSeconds(config.now);
-  const nextStatus = request.outcome === "CANCELLED" ? "CANCELLED" : "SETTLED";
+  const nextStatus = request.outcome === "COMPLETED" ? "SETTLED" : "CANCELLED";
   const cap = db.caps.get(capMapKey(reservation.tenantId, reservation.period));
   if (!cap || !captureCap(db, reservation, cap, actual, nowIso)) {
     return settleFailure(500, "INTERNAL", { reservationId: reservation.reservationId });

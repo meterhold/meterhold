@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { canonicalizeJson } from "./canonicalize.js";
+import { planDedupe } from "./dedupe-key.js";
 
 export const IDENTIFIER_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
 export const STEP_FINGERPRINT_PATTERN = /^[a-fA-F0-9]{16,64}$/;
@@ -41,6 +43,17 @@ const reserveObject = z.object({
   maxIdenticalStepRepeats: z.number().int().min(2).max(10).optional().default(3),
   rootRunId: IdentifierSchema.optional(),
   maxRootRunMicroUsd: z.number().int().nonnegative().optional(),
+  actionId: IdentifierSchema.optional(),
+  toolVendor: IdentifierSchema.optional(),
+  args: z.unknown().optional(),
+  idempotency: z
+    .object({
+      mode: z.enum(["off", "step", "run"]).optional(),
+      stepKey: IdentifierSchema.optional(),
+      leaseTtlSeconds: z.number().int().min(1).max(3_600).optional(),
+      receiptTtlSeconds: z.number().int().min(60).max(604_800).optional(),
+    })
+    .optional(),
 });
 
 export const ReserveRequestSchema = reserveObject
@@ -110,6 +123,17 @@ export const ReserveRequestSchema = reserveObject
         path: ["stepFingerprint"],
       });
     }
+    if (val.args !== undefined) {
+      try {
+        canonicalizeJson(val.args);
+      } catch (error) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: error instanceof Error ? error.message : "invalid args",
+          path: ["args"],
+        });
+      }
+    }
   })
   .transform((val) => {
     const kind = val.kind ?? "llm";
@@ -119,6 +143,18 @@ export const ReserveRequestSchema = reserveObject
     if (model === undefined || maxOutputTokens === undefined) {
       throw new Error("reserve fields missing after validation");
     }
+    const dedupe = planDedupe({
+      tenantId: val.tenantId,
+      rootRunId: val.rootRunId,
+      toolVendor: val.toolVendor,
+      toolName: actionName,
+      actionId: val.actionId,
+      args: val.args,
+      mode: val.idempotency?.mode,
+      stepKey: val.idempotency?.stepKey,
+      leaseTtlSeconds: val.idempotency?.leaseTtlSeconds,
+      receiptTtlSeconds: val.idempotency?.receiptTtlSeconds,
+    });
     return {
       tenantId: val.tenantId,
       ...(kind === "llm" ? {} : { kind }),
@@ -137,6 +173,7 @@ export const ReserveRequestSchema = reserveObject
       ...(val.stepFingerprint === undefined ? {} : { stepFingerprint: val.stepFingerprint }),
       ...(val.rootRunId === undefined ? {} : { rootRunId: val.rootRunId }),
       ...(val.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: val.maxRootRunMicroUsd }),
+      ...(dedupe === undefined ? {} : dedupe),
     };
   });
 
@@ -150,7 +187,8 @@ export const SettleRequestSchema = z.object({
   cacheWriteTokens: TokenCountSchema.optional().default(0),
   reasoningTokens: TokenCountSchema.optional().default(0),
   actualMicroUsd: z.number().int().nonnegative().optional(),
-  outcome: z.enum(["COMPLETED", "CANCELLED"]).optional().default("COMPLETED"),
+  outcome: z.enum(["COMPLETED", "CANCELLED", "FAILED_RETRYABLE"]).optional().default("COMPLETED"),
+  receiptSummary: z.string().max(65_536).optional(),
   isSalvageTurn: z.boolean().optional(),
   maxExpectedLoopSteps: z.number().int().min(1).max(100).optional(),
   salvageTriggerStep: z.number().int().min(1).max(100).optional(),
