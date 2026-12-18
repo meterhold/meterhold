@@ -282,21 +282,21 @@ A reserve is one conditional write in your region, not a proxy in front of the t
 node benchmarks/compare-overhead.mjs
 ```
 
-The HTTP sidecar is the Lambda plus DynamoDB round trip, not the raw write. `pnpm smoke:live` applies an isolated on-demand stack, measures it, and destroys it. It does not run unless `CONFIRM_LIVE_AWS=1`.
+The HTTP sidecar is the Lambda plus DynamoDB round trip, not the proxy in front of the token stream. `pnpm smoke:live` applies an isolated on-demand stack, measures it, and destroys it. It does not run unless `CONFIRM_LIVE_AWS=1`.
 
-On 2026-12-18 that smoke used a 256 MB ARM64 Node.js 22 Lambda in us-east-1, IAM SigV4, and nearest-rank percentiles. The HTTP API and Function URL figures are 20 warm reserves after one cold call and two warmups. The in-process figures are all 20 reserves from the test machine, so they include the network round trip to DynamoDB. That run admitted **10**, denied **10**, and overshot by **0 micro-USD**.
+On 2026-12-18 the smoke used a 512 MB ARM64 Node.js 22 Lambda in us-east-1 and IAM SigV4. Percentiles are nearest-rank over 20 steady reserves after one cold call and two warmups, on a tenant capped at $100 with $0.01 holds so the warn probe stays cached. `Server-Timing` is the Lambda handler duration in us-east-1, including DynamoDB. Client time is this workstation's round trip to us-east-1, so it includes WAN. That run admitted **10**, denied **10**, and overshot by **0 micro-USD**.
 
-| Check | Measured result |
-| :--- | :--- |
-| Signed HTTP API reserve | p50 **792.1 ms**, p95 **931.8 ms**, cold **2492.9 ms** |
-| Signed Function URL reserve | p50 **655.6 ms**, p95 **750.8 ms**, cold **840.2 ms** |
-| In-process reserve | p50 **146.4 ms**, p95 **157.3 ms** |
-| 20 parallel reserves on a $1 cap | 10 admitted, 10 `429 BUDGET_EXCEEDED`, 0 micro-USD overshoot |
-| 80% warning | 1 `BudgetThresholdReached` on the EventBridge rule's SQS target |
-| Monthly breach | 1 `BudgetBreached` on the EventBridge rule's SQS target |
-| Fallback | `claude-sonnet-4-5` downgraded to `claude-haiku-4-5` at 5 micro-USD |
-| Idempotent retry | same reservation, `idempotent: true` |
-| Salvage | three identical steps: two reserves, then one salvage turn and no second |
+| Check | In-region handler | Client round trip |
+| :--- | :--- | :--- |
+| Signed HTTP API reserve | p50 **25.4 ms**, p95 **28.6 ms**, cold **372.7 ms** | p50 **122.2 ms**, p95 **136.2 ms**, cold **2038.5 ms** |
+| Signed Function URL reserve | p50 **23.3 ms**, p95 **28.4 ms**, cold **61.7 ms** | p50 **107.7 ms**, p95 **149.2 ms**, cold **371.2 ms** |
+| In-process reserve | — | p50 **82.7 ms**, p95 **88.0 ms**, cold **1098.3 ms** |
+| 20 parallel reserves on a $1 cap | 10 admitted, 10 `429 BUDGET_EXCEEDED`, 0 micro-USD overshoot | |
+| 80% warning | 1 `BudgetThresholdReached` on the EventBridge rule's SQS target | |
+| Monthly breach | 1 `BudgetBreached` on the EventBridge rule's SQS target | |
+| Fallback | `claude-sonnet-4-5` downgraded to `claude-haiku-4-5` at 5 micro-USD | |
+| Idempotent retry | same reservation, `idempotent: true` | |
+| Salvage | three identical steps: two reserves, then one salvage turn and no second | |
 
 ## OSS and Pro
 
@@ -349,6 +349,17 @@ variable "aws_region" {
   description = "AWS region for the meterhold stack."
   type        = string
   default     = "us-east-1"
+}
+
+variable "memory_size" {
+  description = "Lambda memory in MB. 512 MB is the arm64 default so V8, TLS, Zod, and SigV4 are not scheduled on the small CPU share that comes with 128 MB. Idle cost stays zero because Lambda bills only for duration."
+  type        = number
+  default     = 512
+
+  validation {
+    condition     = var.memory_size >= 128 && var.memory_size <= 10240
+    error_message = "memory_size must be between 128 and 10240 MB."
+  }
 }
 
 variable "environment" {

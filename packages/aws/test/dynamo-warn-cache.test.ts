@@ -65,6 +65,33 @@ describe("soft-warn probe cache", () => {
     expect(mock.commandCalls(UpdateCommand)).toHaveLength(2);
   });
 
+  it("decrements cached headroom and probes when later reserves reach the warn line", async () => {
+    mock.on(UpdateCommand).rejects(
+      failedWith({ headroomMicroUsd: 210, softWarnHeadroomMicroUsd: 200, hardCapMicroUsd: 1_000 }),
+    );
+    await repo.reserve({ ...reserve, tenantId: "debit", idempotencyKey: "debit-1" });
+    for (let index = 2; index <= 10; index += 1) {
+      await repo.reserve({ ...reserve, tenantId: "debit", idempotencyKey: `debit-${index}` });
+    }
+    expect(mock.commandCalls(UpdateCommand)).toHaveLength(1);
+    await repo.reserve({ ...reserve, tenantId: "debit", idempotencyKey: "debit-11" });
+    expect(mock.commandCalls(UpdateCommand)).toHaveLength(2);
+  });
+
+  it("reads a marshalled ALL_OLD item and still skips the next probe", async () => {
+    mock.on(UpdateCommand).rejects(
+      failedWith({
+        headroomMicroUsd: { N: "500" },
+        softWarnHeadroomMicroUsd: { N: "200" },
+        hardCapMicroUsd: { N: "1000" },
+      }),
+    );
+    await repo.reserve({ ...reserve, tenantId: "json", idempotencyKey: "json-1" });
+    now.setUTCSeconds(30);
+    await repo.reserve({ ...reserve, tenantId: "json", idempotencyKey: "json-2" });
+    expect(mock.commandCalls(UpdateCommand)).toHaveLength(1);
+  });
+
   it("probes immediately when the cached headroom would cross the warn line", async () => {
     mock.on(UpdateCommand).rejects(
       failedWith({ headroomMicroUsd: 210, softWarnHeadroomMicroUsd: 200, hardCapMicroUsd: 1_000 }),

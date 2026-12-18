@@ -57,6 +57,7 @@ describe("lambda handler", () => {
     );
     expect(health.statusCode).toBe(200);
     expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.2.1" });
+    expect(health.headers["server-timing"]).toMatch(/^meterhold;dur=\d+\.\d$/);
   });
 
   it("rejects oversized decoded bodies, including multi-byte utf-8", async () => {

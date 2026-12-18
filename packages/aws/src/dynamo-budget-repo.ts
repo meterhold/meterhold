@@ -94,13 +94,15 @@ interface Engine {
   softWarnPct: number;
 }
 
-interface WarnMemory {
-  alreadyWarned: boolean;
-  headroomMicroUsd: number;
-  softWarnHeadroomMicroUsd: number;
-  hardCapMicroUsd: number;
-  refreshedAtEpoch: number;
-}
+type WarnMemory =
+  | { kind: "fired" }
+  | {
+      kind: "under";
+      headroomMicroUsd: number;
+      warnLineMicroUsd: number;
+      hardCapMicroUsd: number;
+      refreshAtMs: number;
+    };
 
 export class DynamoBudgetRepository implements BudgetRepositoryPort {
   private readonly ids: IdGeneratorPort;
@@ -630,7 +632,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
 
   private async maybeSoftWarn(tenantId: string, ctx: Engine, est: number): Promise<DomainEvent[]> {
     const key = warnKey(tenantId, ctx.period);
-    if (this.skipSoftWarn(key, ctx.nowEpoch, est)) {
+    const nowMs = ctx.nowEpoch * 1000;
+    if (this.skipSoftWarn(key, nowMs, est)) {
       this.debitWarnHeadroom(key, est);
       return [];
     }
@@ -647,7 +650,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
           ReturnValuesOnConditionCheckFailure: "ALL_OLD",
         }),
       );
-      this.warnMemory.set(key, warnedMemory(ctx.nowEpoch));
+      this.warnMemory.set(key, { kind: "fired" });
       const attrs = updated.Attributes ?? {};
       return [
         {
@@ -665,33 +668,31 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       ];
     } catch (error) {
       if (!isConditionalFailure(error)) return [];
-      this.rememberWarnFailure(key, ctx.nowEpoch, conditionalItem(error));
+      this.rememberWarnFailure(key, nowMs, conditionalItem(error));
       return [];
     }
   }
 
-  private skipSoftWarn(key: string, nowEpoch: number, est: number): boolean {
+  /** Skip the warn UpdateItem while the in-memory headroom stays above the line and before refreshAtMs. */
+  private skipSoftWarn(key: string, nowMs: number, est: number): boolean {
     const cached = this.warnMemory.get(key);
     if (!cached) return false;
-    if (cached.alreadyWarned) return true;
+    if (cached.kind === "fired") return true;
     const projected = cached.headroomMicroUsd - est;
-    if (projected <= cached.softWarnHeadroomMicroUsd) return false;
-    const hard = cached.hardCapMicroUsd;
-    const utilization = hard > 0 ? (hard - projected) / hard : 1;
-    const ttlSeconds = utilization < 0.6 ? 60 : 10;
-    return nowEpoch - cached.refreshedAtEpoch < ttlSeconds;
+    if (projected <= cached.warnLineMicroUsd) return false;
+    return nowMs < cached.refreshAtMs;
   }
 
   private debitWarnHeadroom(key: string, est: number): void {
     const cached = this.warnMemory.get(key);
-    if (!cached || cached.alreadyWarned) return;
+    if (!cached || cached.kind !== "under") return;
     this.warnMemory.set(key, { ...cached, headroomMicroUsd: cached.headroomMicroUsd - est });
   }
 
-  private rememberWarnFailure(key: string, nowEpoch: number, item: Item | undefined): void {
+  private rememberWarnFailure(key: string, nowMs: number, item: Item | undefined): void {
     if (!item) return;
     if (num(item, "lastWarnAlertEpoch") !== undefined) {
-      this.warnMemory.set(key, warnedMemory(nowEpoch));
+      this.warnMemory.set(key, { kind: "fired" });
       return;
     }
     const headroom = num(item, "headroomMicroUsd");
@@ -699,11 +700,11 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const hard = num(item, "hardCapMicroUsd");
     if (headroom === undefined || warnAt === undefined || hard === undefined) return;
     this.warnMemory.set(key, {
-      alreadyWarned: false,
+      kind: "under",
       headroomMicroUsd: headroom,
-      softWarnHeadroomMicroUsd: warnAt,
+      warnLineMicroUsd: warnAt,
       hardCapMicroUsd: hard,
-      refreshedAtEpoch: nowEpoch,
+      refreshAtMs: nowMs + refreshDelayMs(headroom, hard),
     });
   }
 
@@ -1045,21 +1046,36 @@ function warnKey(tenantId: string, period: string): string {
   return `${tenantId}#${period}`;
 }
 
-function warnedMemory(nowEpoch: number): WarnMemory {
-  return {
-    alreadyWarned: true,
-    headroomMicroUsd: 0,
-    softWarnHeadroomMicroUsd: 0,
-    hardCapMicroUsd: 0,
-    refreshedAtEpoch: nowEpoch,
-  };
+function refreshDelayMs(headroomMicroUsd: number, hardCapMicroUsd: number): number {
+  const utilization = hardCapMicroUsd > 0 ? (hardCapMicroUsd - headroomMicroUsd) / hardCapMicroUsd : 1;
+  return utilization < 0.6 ? 60_000 : 10_000;
 }
 
 function conditionalItem(error: unknown): Item | undefined {
   if (typeof error !== "object" || error === null || !("Item" in error)) return undefined;
   const item = error.Item;
   if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
-  return item as Item;
+  const parsed: Item = {};
+  for (const [key, value] of Object.entries(item)) {
+    const field = attributeValue(value);
+    if (field !== undefined) parsed[key] = field;
+  }
+  return parsed;
+}
+
+function attributeValue(value: unknown): unknown {
+  if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== 1) return undefined;
+  if (typeof record.N === "string") {
+    const parsed = Number(record.N);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  if (typeof record.S === "string") return record.S;
+  if (typeof record.BOOL === "boolean") return record.BOOL;
+  return undefined;
 }
 
 function named(error: unknown, name: string): boolean {
