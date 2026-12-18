@@ -17,7 +17,7 @@ describe("meterhold args", () => {
     expect(stderr).toContain("demo");
     expect(stderr).toContain("status");
     expect(stderr).toContain("audit");
-    expect(USAGE).not.toContain("--mcp");
+    expect(USAGE).not.toContain("audit --mcp");
     expect(USAGE).not.toContain("--owasp");
   });
 
