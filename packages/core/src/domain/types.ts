@@ -2,6 +2,25 @@ export type TenantStatus = "ACTIVE" | "THROTTLED" | "FROZEN";
 export type ReservationStatus = "OPEN" | "SETTLED" | "CANCELLED" | "EXPIRED";
 export type SettlementOutcome = "COMPLETED" | "CANCELLED" | "FAILED_RETRYABLE";
 export type LoopPattern = "IDENTICAL_RETRY" | "PING_PONG";
+export type CostCategory = "COGS" | "R_AND_D" | "EVAL";
+export type CostBucketAttr =
+  | "cogsSpentMicroUsd"
+  | "rndSpentMicroUsd"
+  | "evalSpentMicroUsd"
+  | "unclassifiedSpentMicroUsd";
+
+export function costBucketAttr(costCategory?: CostCategory): CostBucketAttr {
+  switch (costCategory) {
+    case "COGS":
+      return "cogsSpentMicroUsd";
+    case "R_AND_D":
+      return "rndSpentMicroUsd";
+    case "EVAL":
+      return "evalSpentMicroUsd";
+    default:
+      return "unclassifiedSpentMicroUsd";
+  }
+}
 
 export type MeterHoldErrorCode =
   | "UNKNOWN_MODEL"
@@ -35,6 +54,7 @@ export interface RateCardEntry {
   fallbackModel?: string;
   longContextThresholdTokens?: number;
   longContextInputMultiplierBps?: number;
+  longContextOutputMultiplierBps?: number;
 }
 
 export type RateCard = Record<string, RateCardEntry>;
@@ -61,6 +81,10 @@ export interface CapRecord {
   preventedMicroUsd?: number;
   blockedBurstMicroUsd?: number;
   deniedRequestsCount?: number;
+  cogsSpentMicroUsd?: number;
+  rndSpentMicroUsd?: number;
+  evalSpentMicroUsd?: number;
+  unclassifiedSpentMicroUsd?: number;
   updatedAt: string;
 }
 
@@ -86,6 +110,9 @@ export interface ReservationRecord {
   idempotencyKey?: string;
   dedupeKey?: string;
   receiptTtlSeconds?: number;
+  costCategory?: CostCategory;
+  settledAfterExpiry?: boolean;
+  receiptSummary?: string;
 }
 
 export interface RunRecord {
@@ -117,6 +144,9 @@ export interface LedgerRecord {
   actualMicroUsd: number;
   outcome: SettlementOutcome;
   createdAt: string;
+  costCategory?: CostCategory;
+  settledAfterExpiry?: boolean;
+  receiptSummary?: string;
 }
 
 export interface SettlementReceipt {
@@ -127,6 +157,8 @@ export interface SettlementReceipt {
   approvedModel: string;
   actualMicroUsd: number;
   settledAt: string;
+  costCategory?: CostCategory;
+  settledAfterExpiry?: boolean;
   schema?: "compositelogic.meterhold.receipt.v1";
   fallbackSavingsMicroUsd?: number;
   estimatedLoopSavingsMicroUsd?: number;
@@ -143,6 +175,7 @@ export interface ReserveSuccess {
   approvedModel: string;
   estMicroUsd: number;
   downgraded: boolean;
+  tenantStatus?: "ACTIVE" | "THROTTLED";
   expiresAt: string;
   idempotent: boolean;
   decision?: "DEDUPED_REPLAY";
@@ -191,6 +224,10 @@ export interface TenantStatusBody {
   preventedMicroUsd?: number;
   blockedBurstMicroUsd?: number;
   deniedRequestsCount?: number;
+  cogsSpentMicroUsd?: number;
+  rndSpentMicroUsd?: number;
+  evalSpentMicroUsd?: number;
+  unclassifiedSpentMicroUsd?: number;
 }
 
 export type StatusResult =

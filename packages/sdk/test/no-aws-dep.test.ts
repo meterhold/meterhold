@@ -3,11 +3,12 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { SettlementReceipt as CoreReceipt } from "@meterhold/core";
-import type { SettlementReceipt as SdkReceipt } from "../src/lease.js";
+import type { CostCategory as CoreCostCategory, SettlementReceipt as CoreReceipt } from "@meterhold/core";
+import type { CostCategory as SdkCostCategory, SettlementReceipt as SdkReceipt } from "../src/index.js";
 
 type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 const receiptsMatch: Equal<SdkReceipt, CoreReceipt> = true;
+const categoriesMatch: Equal<SdkCostCategory, CoreCostCategory> = true;
 
 function sourceFiles(dir: string): string[] {
   const found: string[] = [];
@@ -34,6 +35,7 @@ describe("sdk packaging", () => {
       expect(text).not.toContain("node:crypto");
     }
     expect(receiptsMatch).toBe(true);
+    expect(categoriesMatch).toBe(true);
     const sdkRoot = path.resolve(root, "../");
     const tsc = path.resolve(sdkRoot, "../../node_modules/typescript/bin/tsc");
     execFileSync(process.execPath, [tsc, "-p", "tsconfig.build.json"], { cwd: sdkRoot, stdio: "pipe" });

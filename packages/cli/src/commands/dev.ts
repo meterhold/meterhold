@@ -7,7 +7,9 @@ import {
   InMemoryBudgetRepository,
   PERIOD_PATTERN,
   periodOf,
+  resolveReserveBaggage,
   type RateCard,
+  type ReserveSuccess,
   type TenantCapSeed,
 } from "@meterhold/core";
 
@@ -21,8 +23,10 @@ export async function startDevServer(options: {
   hardCapMicroUsd?: number;
   rateCard?: RateCard;
   dir?: string;
+  trustBaggageHeaders?: boolean;
 } = {}): Promise<DevServer> {
   const config = await loadDevConfig(options.dir ?? process.cwd());
+  const trustBaggageHeaders = options.trustBaggageHeaders === true;
   const repo = new InMemoryBudgetRepository({
     defaultHardCapMicroUsd: options.hardCapMicroUsd ?? config.defaultHardCapMicroUsd ?? 500_000_000,
     rateCard: options.rateCard ?? config.rateCard ?? DEFAULT_RATE_CARD,
@@ -34,7 +38,16 @@ export async function startDevServer(options: {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      const outcome = await routeDev(repo, req.method ?? "GET", url, () => readBody(req));
+      const rawBaggage = req.headers.baggage;
+      const baggageHeader = Array.isArray(rawBaggage) ? rawBaggage.join(", ") : rawBaggage;
+      const outcome = await routeDev(
+        repo,
+        req.method ?? "GET",
+        url,
+        baggageHeader,
+        trustBaggageHeaders,
+        () => readBody(req),
+      );
       send(res, outcome.status, outcome.body);
     } catch {
       send(res, 400, { error: "VALIDATION_ERROR" });
@@ -58,10 +71,12 @@ async function routeDev(
   repo: InMemoryBudgetRepository,
   method: string,
   url: URL,
+  baggageHeader: string | undefined,
+  trustBaggageHeaders: boolean,
   read: () => Promise<string>,
 ): Promise<{ status: number; body: unknown }> {
   if (method === "GET" && url.pathname === "/health") {
-    return { status: 200, body: { ok: true, service: "meterhold", version: "0.3.1" } };
+    return { status: 200, body: { ok: true, service: "meterhold", version: "0.4.0" } };
   }
   const statusMatch = /^\/v1\/tenants\/([^/]+)\/status$/.exec(url.pathname);
   const encodedTenant = statusMatch?.[1];
@@ -79,7 +94,7 @@ async function routeDev(
     return { status: status.httpStatus, body: status.body };
   }
   if (method === "POST" && (url.pathname === "/v1/reserve" || url.pathname === "/v1/settle")) {
-    return writeDev(repo, url.pathname, await read());
+    return writeDev(repo, url.pathname, await read(), baggageHeader, trustBaggageHeaders);
   }
   return { status: 404, body: { error: "NOT_FOUND" } };
 }
@@ -88,10 +103,16 @@ async function writeDev(
   repo: InMemoryBudgetRepository,
   pathname: string,
   raw: string,
+  baggageHeader: string | undefined,
+  trustBaggageHeaders: boolean,
 ): Promise<{ status: number; body: unknown }> {
   const parsed: unknown = raw.length > 0 ? (JSON.parse(raw) as unknown) : {};
   if (pathname === "/v1/reserve") {
-    const result = await repo.reserve(parsed);
+    const resolved = resolveReserveBaggage(parsed, baggageHeader, { trustBaggageHeaders });
+    if (!resolved.ok) {
+      return { status: 400, body: { error: "VALIDATION_ERROR", message: resolved.issue } };
+    }
+    const result = await repo.reserve(resolved.body);
     return { status: result.httpStatus, body: result.ok ? publicReserve(result) : result.body };
   }
   const settled = await repo.settle(parsed);
@@ -101,17 +122,7 @@ async function writeDev(
   return { status: settled.httpStatus, body };
 }
 
-function publicReserve(result: {
-  reservationId: string;
-  tenantId: string;
-  period: string;
-  requestedModel: string;
-  approvedModel: string;
-  estMicroUsd: number;
-  downgraded: boolean;
-  expiresAt: string;
-  idempotent: boolean;
-}): Record<string, unknown> {
+function publicReserve(result: ReserveSuccess): Record<string, unknown> {
   return {
     reservationId: result.reservationId,
     tenantId: result.tenantId,
@@ -120,8 +131,13 @@ function publicReserve(result: {
     approvedModel: result.approvedModel,
     estMicroUsd: result.estMicroUsd,
     downgraded: result.downgraded,
+    ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
     expiresAt: result.expiresAt,
     idempotent: result.idempotent,
+    ...(result.decision === undefined ? {} : { decision: result.decision }),
+    ...(result.chargedMicroUsd === undefined ? {} : { chargedMicroUsd: result.chargedMicroUsd }),
+    ...(result.preventedMicroUsd === undefined ? {} : { preventedMicroUsd: result.preventedMicroUsd }),
+    ...(result.cachedReceipt === undefined ? {} : { cachedReceipt: result.cachedReceipt }),
   };
 }
 

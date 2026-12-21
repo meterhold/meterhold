@@ -31,14 +31,17 @@ export function quoteToolHold(input: {
   extractMultiplier?: number;
 }): number {
   if (input.holdMicroUsd !== undefined) return input.holdMicroUsd;
-  const overridden = input.rateCardOverride?.[input.tool];
+  const overridden =
+    input.rateCardOverride !== undefined && Object.hasOwn(input.rateCardOverride, input.tool)
+      ? input.rateCardOverride[input.tool]
+      : undefined;
   if (overridden !== undefined) return overridden;
   if (input.tool === "firecrawl.scrape") return input.creditMicroUsd ?? FIRECRAWL_CREDIT_MICRO_USD;
   if (input.tool === "firecrawl.extractJson") {
     const credit = input.creditMicroUsd ?? FIRECRAWL_CREDIT_MICRO_USD;
     return credit * (input.extractMultiplier ?? 5);
   }
-  if (input.tool in TOOL_RATE_CARDS) return TOOL_RATE_CARDS[input.tool as ToolRateName];
+  if (Object.hasOwn(TOOL_RATE_CARDS, input.tool)) return TOOL_RATE_CARDS[input.tool as ToolRateName];
   throw new ToolRateError("UNKNOWN_TOOL", `no preset for ${input.tool}`);
 }
 

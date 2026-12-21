@@ -5,9 +5,13 @@ export {
   STEP_FINGERPRINT_PATTERN,
   PERIOD_PATTERN,
   MAX_TOKEN_COUNT,
+  MIN_RESERVATION_LEASE_TTL_SECONDS,
+  MAX_RESERVATION_LEASE_TTL_SECONDS,
+  DEFAULT_RESERVATION_LEASE_TTL_SECONDS,
   IdentifierSchema,
   StepFingerprintSchema,
   TokenCountSchema,
+  CostCategorySchema,
   RateCardEntrySchema,
   RateCardSchema,
   ReserveRequestSchema,
@@ -19,12 +23,15 @@ export type { ReserveRequest, SettleRequest } from "./domain/schemas.js";
 
 export {
   EVENT_SOURCE,
+  costBucketAttr,
 } from "./domain/types.js";
 export type {
   TenantStatus,
   ReservationStatus,
   SettlementOutcome,
   LoopPattern,
+  CostCategory,
+  CostBucketAttr,
   MeterHoldErrorCode,
   TokenCounts,
   RateCardEntry,
@@ -52,7 +59,14 @@ export {
   crossesSoftWarn,
   softWarnHeadroom,
 } from "./domain/estimator.js";
-export { DEFAULT_RATE_CARD, RATE_CARD_AS_OF, rateCardFromJson, lookupRate, scaleLongContext } from "./domain/rate-card.js";
+export {
+  DEFAULT_RATE_CARD,
+  RATE_CARD_AS_OF,
+  rateCardFromJson,
+  lookupRate,
+  totalContextInputTokens,
+  scaleLongContext,
+} from "./domain/rate-card.js";
 export {
   FIRECRAWL_CREDIT_MICRO_USD,
   TOOL_RATE_CARDS,
@@ -95,6 +109,16 @@ export {
   appendFingerprint,
 } from "./domain/loop-detector.js";
 export type { LoopVerdict } from "./domain/loop-detector.js";
+
+export {
+  parseMeterHoldBaggageStrict,
+  resolveReserveBaggage,
+} from "./domain/baggage.js";
+export type {
+  MeterHoldBaggageValues,
+  StrictBaggageParseResult,
+  ResolveReserveBaggageResult,
+} from "./domain/baggage.js";
 
 export {
   createMemoryDb,

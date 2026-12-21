@@ -1,5 +1,5 @@
 import { crossesSoftWarn, estimateMicroUsd, fitsBudget } from "./estimator.js";
-import { lookupRate, scaleLongContext } from "./rate-card.js";
+import { lookupRate, scaleLongContext, totalContextInputTokens } from "./rate-card.js";
 import {
   RECEIPT_SCHEMA_VERSION,
   estimatedLoopSavingsMicroUsd,
@@ -13,6 +13,7 @@ import {
 import { appendFingerprint, evaluateLoop, loopApplies } from "./loop-detector.js";
 import {
   EVENT_SOURCE,
+  costBucketAttr,
   type CapRecord,
   type DomainEvent,
   type LedgerRecord,
@@ -30,8 +31,12 @@ import {
   type TenantStatusBody,
   type TokenCounts,
 } from "./types.js";
-import type { DedupeRecord } from "./dedupe-key.js";
-import type { ReserveRequest, SettleRequest } from "./schemas.js";
+import { boundReceiptSummary, type DedupeRecord } from "./dedupe-key.js";
+import {
+  DEFAULT_RESERVATION_LEASE_TTL_SECONDS,
+  type ReserveRequest,
+  type SettleRequest,
+} from "./schemas.js";
 import { epochSeconds, endOfBillingMonthEpoch, periodOf } from "../ports/clock.js";
 
 export interface MemoryDb {
@@ -99,7 +104,10 @@ interface Seed {
 }
 
 function seedFor(tenantId: string, config: EngineConfig): Seed {
-  const override = config.tenantCaps?.[tenantId];
+  const override =
+    config.tenantCaps !== undefined && Object.hasOwn(config.tenantCaps, tenantId)
+      ? config.tenantCaps[tenantId]
+      : undefined;
   if (override) {
     return { hardCap: override.hardCapMicroUsd, fallback: override.fallbackModel };
   }
@@ -120,13 +128,15 @@ function quotePrimary(prepared: ReserveRequest, card: RateCard): number | undefi
   if (prepared.estMicroUsd !== undefined) return prepared.estMicroUsd;
   const entry = lookupRate(card, prepared.model);
   if (!entry) return undefined;
-  return estimateMicroUsd(tokensFor(prepared), scaleLongContext(entry, prepared.estimatedInputTokens));
+  const tokens = tokensFor(prepared);
+  return estimateMicroUsd(tokens, scaleLongContext(entry, totalContextInputTokens(tokens)));
 }
 
 function quoteModel(model: string, prepared: ReserveRequest, card: RateCard): number | undefined {
   const entry = lookupRate(card, model);
   if (!entry) return undefined;
-  return estimateMicroUsd(tokensFor(prepared), scaleLongContext(entry, prepared.estimatedInputTokens));
+  const tokens = tokensFor(prepared);
+  return estimateMicroUsd(tokens, scaleLongContext(entry, totalContextInputTokens(tokens)));
 }
 
 function fingerprintOf(prepared: ReserveRequest): string {
@@ -146,6 +156,8 @@ function fingerprintOf(prepared: ReserveRequest): string {
     rootRunId: prepared.rootRunId,
     maxRootRunMicroUsd: prepared.maxRootRunMicroUsd,
     actionName: prepared.actionName,
+    costCategory: prepared.costCategory,
+    leaseTtlSeconds: prepared.reservationLeaseTtlSeconds,
   };
   return requestFingerprint(input);
 }
@@ -295,7 +307,8 @@ function attemptCommit(db: MemoryDb, input: CommitInput): { ok: true; cap: CapRe
   const rootResult = debitRoot(db, input, nowEpoch);
   if (!rootResult.ok) return rootResult;
 
-  const expiresAtEpoch = nowEpoch + 900;
+  const expiresAtEpoch =
+    nowEpoch + (input.prepared.reservationLeaseTtlSeconds ?? DEFAULT_RESERVATION_LEASE_TTL_SECONDS);
   db.caps.set(capMapKey(input.prepared.tenantId, input.period), capResult.cap);
   if (runResult.run && input.prepared.runId) {
     db.runs.set(runMapKey(input.prepared.tenantId, input.prepared.runId), runResult.run);
@@ -363,14 +376,25 @@ function openReservation(input: CommitInput, expiresAtEpoch: number, nowIso: str
     ttl: Math.max(expiresAtEpoch + 3600, endOfBillingMonthEpoch(input.period) + 3600),
     createdAt: nowIso,
     ...(input.prepared.idempotencyKey === undefined ? {} : { idempotencyKey: input.prepared.idempotencyKey }),
+    ...(input.prepared.costCategory === undefined ? {} : { costCategory: input.prepared.costCategory }),
   };
+}
+
+function activeTenantStatus(cap: CapRecord | undefined): ReserveSuccess["tenantStatus"] {
+  return cap?.status === "THROTTLED"
+    ? "THROTTLED"
+    : cap?.status === "ACTIVE"
+      ? "ACTIVE"
+      : undefined;
 }
 
 function successFrom(
   reservation: ReservationRecord,
   idempotent: boolean,
   events: DomainEvent[],
+  cap?: CapRecord,
 ): ReserveSuccess {
+  const tenantStatus = activeTenantStatus(cap);
   return {
     ok: true,
     httpStatus: 200,
@@ -381,6 +405,7 @@ function successFrom(
     approvedModel: reservation.approvedModel,
     estMicroUsd: reservation.estMicroUsd,
     downgraded: reservation.approvedModel !== reservation.requestedModel,
+    ...(tenantStatus === undefined ? {} : { tenantStatus }),
     expiresAt: new Date(reservation.expiresAtEpoch * 1000).toISOString(),
     idempotent,
     events,
@@ -444,7 +469,7 @@ function finishCommit(cap: CapRecord, reservationId: string, db: MemoryDb, nowEp
   }
   const events: DomainEvent[] = [];
   if (claimSoftWarn(cap, nowEpoch)) events.push(softWarnEvent(cap));
-  return successFrom(reservation, false, events);
+  return successFrom(reservation, false, events, cap);
 }
 
 function resolveDuplicate(
@@ -458,7 +483,8 @@ function resolveDuplicate(
     return failure(409, "IDEMPOTENCY_CONFLICT", { reservationId, tenantId });
   }
   if (existing.status === "OPEN" && existing.requestFingerprint === fingerprint) {
-    return successFrom(existing, true, []);
+    const cap = db.caps.get(capMapKey(existing.tenantId, existing.period));
+    return successFrom(existing, true, [], cap);
   }
   return failure(409, "IDEMPOTENCY_CONFLICT", {
     reservationId,
@@ -602,6 +628,7 @@ function fallbackReserve(
   },
 ): ReserveResult | undefined {
   const { commitBase, cap, seed, card, primary, prepared, nowEpoch } = input;
+  if (prepared.kind === "action") return undefined;
   const fallbackModel = suggestRescue(cap, seed, card, prepared.model);
   if (!fallbackModel || fallbackModel === prepared.model) return undefined;
   const fallbackEst = quoteModel(fallbackModel, prepared, card);
@@ -689,13 +716,19 @@ export function applyReserve(
   const reservationId = prepared.idempotencyKey
     ? reservationIdFor(prepared.tenantId, prepared.idempotencyKey)
     : config.newReservationId();
+  const existingCap = db.caps.get(capMapKey(prepared.tenantId, period));
+  const rescue =
+    prepared.kind === "action"
+      ? undefined
+      : suggestRescue(existingCap, seed, config.rateCard, prepared.model);
+  const allowThrottled = rescue === undefined || rescue === prepared.model;
   const commitBase: CommitInput = {
     prepared,
     fingerprint,
     reservationId,
     approvedModel: prepared.model,
     est: primary,
-    allowThrottled: false,
+    allowThrottled,
     window: loop.window,
     period,
     now: config.now,
@@ -763,6 +796,8 @@ function receiptOf(reservation: ReservationRecord): SettlementReceipt {
     approvedModel: reservation.approvedModel,
     actualMicroUsd: reservation.actualMicroUsd ?? 0,
     settledAt: reservation.settledAt ?? reservation.createdAt,
+    ...(reservation.costCategory === undefined ? {} : { costCategory: reservation.costCategory }),
+    ...(reservation.settledAfterExpiry ? { settledAfterExpiry: true } : {}),
     ...(reservation.preventedMicroUsd === undefined
       ? {}
       : {
@@ -785,16 +820,17 @@ function savingsOf(
     const requested = lookupRate(card, reservation.requestedModel);
     const approved = lookupRate(card, reservation.approvedModel);
     if (requested && approved) {
-      const tokens = {
+      const tokens: TokenCounts = {
         input: request.inputTokens,
         output: request.outputTokens,
         cacheRead: request.cacheReadTokens,
         cacheWrite: request.cacheWriteTokens,
         reasoning: request.reasoningTokens,
       };
+      const totalInput = totalContextInputTokens(tokens);
       fallback = fallbackSavingsMicroUsd(
-        estimateMicroUsd(tokens, scaleLongContext(requested, request.inputTokens)),
-        estimateMicroUsd(tokens, scaleLongContext(approved, request.inputTokens)),
+        estimateMicroUsd(tokens, scaleLongContext(requested, totalInput)),
+        estimateMicroUsd(tokens, scaleLongContext(approved, totalInput)),
       );
     }
   }
@@ -819,16 +855,14 @@ function actualOf(reservation: ReservationRecord, request: SettleRequest, card: 
   if (request.actualMicroUsd !== undefined) return request.actualMicroUsd;
   const entry = lookupRate(card, reservation.approvedModel);
   if (!entry) return undefined;
-  return estimateMicroUsd(
-    {
-      input: request.inputTokens,
-      output: request.outputTokens,
-      cacheRead: request.cacheReadTokens,
-      cacheWrite: request.cacheWriteTokens,
-      reasoning: request.reasoningTokens,
-    },
-    entry,
-  );
+  const tokens: TokenCounts = {
+    input: request.inputTokens,
+    output: request.outputTokens,
+    cacheRead: request.cacheReadTokens,
+    cacheWrite: request.cacheWriteTokens,
+    reasoning: request.reasoningTokens,
+  };
+  return estimateMicroUsd(tokens, scaleLongContext(entry, totalContextInputTokens(tokens)));
 }
 
 function shiftHeadroom(current: number | undefined, delta: number): number {
@@ -868,6 +902,7 @@ function captureCap(
   reservation: ReservationRecord,
   cap: CapRecord,
   actual: number,
+  outcome: SettleRequest["outcome"],
   nowIso: string,
 ): boolean {
   if (reservation.status === "OPEN") {
@@ -875,6 +910,10 @@ function captureCap(
     cap.reservedMicroUsd -= reservation.estMicroUsd;
     cap.spentMicroUsd += actual;
     cap.headroomMicroUsd = shiftHeadroom(cap.headroomMicroUsd, reservation.estMicroUsd - actual);
+    if (outcome === "COMPLETED" && actual > 0) {
+      const bucket = costBucketAttr(reservation.costCategory);
+      cap[bucket] = (cap[bucket] ?? 0) + actual;
+    }
     cap.updatedAt = nowIso;
     captureRun(db, reservation, actual, true);
     return true;
@@ -882,6 +921,10 @@ function captureCap(
   if (reservation.status !== "EXPIRED") return false;
   cap.spentMicroUsd += actual;
   cap.headroomMicroUsd = shiftHeadroom(cap.headroomMicroUsd, -actual);
+  if (outcome === "COMPLETED" && actual > 0) {
+    const bucket = costBucketAttr(reservation.costCategory);
+    cap[bucket] = (cap[bucket] ?? 0) + actual;
+  }
   cap.updatedAt = nowIso;
   captureRun(db, reservation, actual, false);
   return true;
@@ -907,11 +950,12 @@ export function applySettle(db: MemoryDb, request: SettleRequest, config: Engine
     return settleFailure(400, "UNKNOWN_MODEL", { model: reservation.approvedModel });
   }
 
+  const wasExpired = reservation.status === "EXPIRED";
   const nowIso = config.now.toISOString();
   const nowEpoch = epochSeconds(config.now);
   const nextStatus = request.outcome === "COMPLETED" ? "SETTLED" : "CANCELLED";
   const cap = db.caps.get(capMapKey(reservation.tenantId, reservation.period));
-  if (!cap || !captureCap(db, reservation, cap, actual, nowIso)) {
+  if (!cap || !captureCap(db, reservation, cap, actual, request.outcome, nowIso)) {
     return settleFailure(500, "INTERNAL", { reservationId: reservation.reservationId });
   }
 
@@ -922,10 +966,18 @@ export function applySettle(db: MemoryDb, request: SettleRequest, config: Engine
     reservation.estimatedLoopSavingsMicroUsd = savings.estimatedLoopSavingsMicroUsd;
     reservation.preventedMicroUsd = savings.preventedMicroUsd;
   }
+  const summary =
+    request.receiptSummary === undefined ? undefined : boundReceiptSummary(request.receiptSummary);
   reservation.status = nextStatus;
   reservation.actualMicroUsd = actual;
   reservation.settledAt = nowIso;
   reservation.ttl = nowEpoch + 604_800;
+  if (wasExpired) {
+    reservation.settledAfterExpiry = true;
+  }
+  if (summary !== undefined) {
+    reservation.receiptSummary = summary;
+  }
 
   db.ledger.push({
     pk: ledgerPk(reservation.tenantId, reservation.period),
@@ -944,6 +996,9 @@ export function applySettle(db: MemoryDb, request: SettleRequest, config: Engine
     actualMicroUsd: actual,
     outcome: request.outcome,
     createdAt: nowIso,
+    ...(reservation.costCategory === undefined ? {} : { costCategory: reservation.costCategory }),
+    ...(wasExpired ? { settledAfterExpiry: true } : {}),
+    ...(summary === undefined ? {} : { receiptSummary: summary }),
   });
 
   return {
@@ -977,6 +1032,12 @@ export function readStatus(db: MemoryDb, tenantId: string, period: string): Stat
     ...(cap.preventedMicroUsd === undefined ? {} : { preventedMicroUsd: cap.preventedMicroUsd }),
     ...(cap.blockedBurstMicroUsd === undefined ? {} : { blockedBurstMicroUsd: cap.blockedBurstMicroUsd }),
     ...(cap.deniedRequestsCount === undefined ? {} : { deniedRequestsCount: cap.deniedRequestsCount }),
+    ...(cap.cogsSpentMicroUsd === undefined ? {} : { cogsSpentMicroUsd: cap.cogsSpentMicroUsd }),
+    ...(cap.rndSpentMicroUsd === undefined ? {} : { rndSpentMicroUsd: cap.rndSpentMicroUsd }),
+    ...(cap.evalSpentMicroUsd === undefined ? {} : { evalSpentMicroUsd: cap.evalSpentMicroUsd }),
+    ...(cap.unclassifiedSpentMicroUsd === undefined
+      ? {}
+      : { unclassifiedSpentMicroUsd: cap.unclassifiedSpentMicroUsd }),
   };
   return { ok: true, httpStatus: 200, body };
 }

@@ -6,6 +6,7 @@ import {
   lookupRate,
   periodOf,
   scaleLongContext,
+  totalContextInputTokens,
 } from "@meterhold/core";
 import { capSk, createMeterHold, ledgerPk, tenantPk } from "@meterhold/aws";
 import type { McpOperator } from "./mcp.js";
@@ -87,11 +88,21 @@ export function dynamoOperator(options: { table: string; region: string; period?
       if (!entry) return { error: "UNKNOWN_MODEL", model };
       const inputTokens = typeof input.inputTokens === "number" ? input.inputTokens : 0;
       const outputTokens = typeof input.outputTokens === "number" ? input.outputTokens : 0;
+      const cacheReadTokens = typeof input.cacheReadTokens === "number" ? input.cacheReadTokens : 0;
+      const cacheWriteTokens = typeof input.cacheWriteTokens === "number" ? input.cacheWriteTokens : 0;
+      const reasoningTokens = typeof input.reasoningTokens === "number" ? input.reasoningTokens : 0;
+      const tokens = {
+        input: inputTokens,
+        output: outputTokens,
+        cacheRead: cacheReadTokens,
+        cacheWrite: cacheWriteTokens,
+        reasoning: reasoningTokens,
+      };
       return {
         model,
         estMicroUsd: estimateMicroUsd(
-          { input: inputTokens, output: outputTokens, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
-          scaleLongContext(entry, inputTokens),
+          tokens,
+          scaleLongContext(entry, totalContextInputTokens(tokens)),
         ),
       };
     },

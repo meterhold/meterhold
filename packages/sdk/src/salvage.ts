@@ -27,6 +27,8 @@ export function salvageReserveBody(
     reasoningTokens: Math.min(request.reasoningTokens ?? 0, 512),
     ...(model === request.model && request.estMicroUsd !== undefined ? { estMicroUsd: request.estMicroUsd } : {}),
     ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    ...(request.costCategory === undefined ? {} : { costCategory: request.costCategory }),
+    ...(request.leaseTtlSeconds === undefined ? {} : { leaseTtlSeconds: request.leaseTtlSeconds }),
   };
 }
 

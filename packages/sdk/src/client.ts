@@ -1,5 +1,5 @@
 import { MeterHoldDeniedError, MeterHoldUnavailableError } from "./errors.js";
-import { ReservationLease, type SettlementReceipt } from "./lease.js";
+import { ReservationLease, type CostCategory, type SettlementReceipt } from "./lease.js";
 import { withCap, type CapFnResult, type CapRequest, type CapSuccess, type LeaseView } from "./with-cap.js";
 
 export type UnavailablePolicy = "fail-closed" | "fail-open" | { fallbackModel: string };
@@ -47,6 +47,8 @@ export interface ReserveBody {
   actionId?: string;
   toolVendor?: string;
   args?: unknown;
+  costCategory?: CostCategory;
+  leaseTtlSeconds?: number;
   idempotency?: {
     mode?: "off" | "step" | "run";
     stepKey?: string;
@@ -63,6 +65,7 @@ export interface ReserveResponse {
   approvedModel: string;
   estMicroUsd: number;
   downgraded: boolean;
+  tenantStatus?: "ACTIVE" | "THROTTLED";
   expiresAt: string;
   idempotent: boolean;
   decision?: "DEDUPED_REPLAY";
@@ -121,6 +124,7 @@ export class MeterHoldClient {
       response.downgraded,
       (body) => this.settle(body),
       extras,
+      response.tenantStatus,
     );
   }
 
@@ -141,6 +145,8 @@ export class MeterHoldClient {
       actionId?: string;
       toolVendor?: string;
       args?: unknown;
+      costCategory?: CostCategory;
+      leaseTtlSeconds?: number;
       idempotency?: {
         mode?: "off" | "step" | "run";
         stepKey?: string;
@@ -174,6 +180,8 @@ export class MeterHoldClient {
         ...(input.actionId === undefined ? {} : { actionId: input.actionId }),
         ...(input.toolVendor === undefined ? {} : { toolVendor: input.toolVendor }),
         ...(input.args === undefined ? {} : { args: input.args }),
+        ...(input.costCategory === undefined ? {} : { costCategory: input.costCategory }),
+        ...(input.leaseTtlSeconds === undefined ? {} : { leaseTtlSeconds: input.leaseTtlSeconds }),
         ...(input.idempotency === undefined ? {} : { idempotency: input.idempotency }),
       });
     } catch (error) {
@@ -280,7 +288,10 @@ function actionEstimate(input: {
   rateCardOverride?: Record<string, number>;
 }): number {
   if (input.holdMicroUsd !== undefined) return input.holdMicroUsd;
-  const overridden = input.rateCardOverride?.[input.action];
+  const overridden =
+    input.rateCardOverride !== undefined && Object.hasOwn(input.rateCardOverride, input.action)
+      ? input.rateCardOverride[input.action]
+      : undefined;
   if (overridden !== undefined) return overridden;
   return input.estMicroUsd;
 }

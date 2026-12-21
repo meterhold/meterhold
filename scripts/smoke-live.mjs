@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -226,22 +226,11 @@ async function outputs() {
   };
 }
 
-function sha256(value) {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
 function signedFetch(awsMod, mode) {
-  const base = awsMod.createSigV4Fetch({
-    region: REGION,
-    service: mode.service,
+  return awsMod.createSigV4Fetch({
+    ...(mode?.service ? { service: mode.service } : {}),
     credentials: awsMod.defaultAwsCredentials,
   });
-  return async (input, init) => {
-    const headers = new Headers(init?.headers ?? {});
-    const body = typeof init?.body === "string" ? init.body : undefined;
-    if (mode.hashBody && body !== undefined) headers.set("x-amz-content-sha256", sha256(body));
-    return base(input, { ...init, headers });
-  };
 }
 
 async function readBody(response) {
@@ -341,8 +330,8 @@ async function probeModes(awsMod, endpoint, modes, label) {
 async function probeRound(awsMod, endpoint, modes, label, round, attempts) {
   let permanent = false;
   for (const mode of modes) {
-    const hashLabel = mode.hashBody ? "hash" : "plain";
-    const probed = await probeOnce(awsMod, endpoint, mode, `${label}-cold-${mode.service}-${hashLabel}-${round}`);
+    const serviceLabel = mode.service ?? "auto";
+    const probed = await probeOnce(awsMod, endpoint, mode, `${label}-cold-${serviceLabel}-${round}`);
     attempts.push(probed.attempt);
     if (probed.attempt.status === 200) {
       return {
@@ -406,8 +395,8 @@ async function measureSigned(awsMod, endpoint, label, modes) {
     coldServerMs: roundMs(probed.coldServerMs),
     client: series(clientSamples),
     serverTiming: series(serverSamples),
-    service: probed.mode.service,
-    signedContentHash: probed.mode.hashBody,
+    service: probed.mode.service ?? awsMod.inferAwsEndpointTarget(new URL(endpoint)).service,
+    signedContentHash: true,
     failures,
   };
   const ok =
@@ -942,10 +931,7 @@ async function main() {
   await wireQueue(ACCOUNT, httpOutputs.eventBusName);
   const awsMod = await import("../packages/aws/dist/index.js");
   const sdk = await import("../packages/sdk/dist/index.js");
-  const http = await measureSigned(awsMod, httpOutputs.apiEndpoint, "http-api", [
-    { service: "execute-api", hashBody: false },
-    { service: "execute-api", hashBody: true },
-  ]);
+  const http = await measureSigned(awsMod, httpOutputs.apiEndpoint, "http-api", [{}]);
   metrics.httpApi = http?.summary ?? null;
   if (http?.fetchImpl) {
     const endpoint = httpOutputs.apiEndpoint;
@@ -975,11 +961,7 @@ async function main() {
     if (!urlOutputs.functionUrl) {
       record("function url signed reserve", false, { functionUrl: null });
     } else {
-      const url = await measureSigned(awsMod, urlOutputs.functionUrl.replace(/\/$/, ""), "function-url", [
-        { service: "lambda", hashBody: true },
-        { service: "lambda", hashBody: false },
-        { service: "execute-api", hashBody: true },
-      ]);
+      const url = await measureSigned(awsMod, urlOutputs.functionUrl.replace(/\/$/, ""), "function-url", [{}]);
       metrics.functionUrl = url?.summary ?? null;
     }
   } catch (error) {

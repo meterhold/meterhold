@@ -14,6 +14,8 @@
     "build:lambda": "node packages/lambda-api/src/build.mjs",
     "llms": "node scripts/gen-llms-txt.mjs",
     "gen:llms": "node scripts/gen-llms-txt.mjs",
+    "sync:rate-cards": "node scripts/sync-rate-cards.mjs",
+    "check:rate-cards": "node scripts/sync-rate-cards.mjs --check",
     "smoke:live": "node scripts/smoke-live.mjs"
   },
   "devDependencies": {

@@ -1,16 +1,20 @@
 import { describe, expect, it } from "vitest";
-import type { ReserveRequest } from "../src/domain/schemas.js";
+import { DEFAULT_RATE_CARD } from "../src/domain/rate-card.js";
+import { ReserveRequestSchema, type ReserveRequest } from "../src/domain/schemas.js";
 import {
   applyReserve,
   applySettle,
   capMapKey,
+  costBucketAttr,
   createMemoryDb,
   ledgerPk,
+  readStatus,
+  reclaimExpired,
   reclaimReservation,
   shouldRetryAfterReclaim,
   sumLedger,
   type EngineConfig,
-} from "../src/domain/state-machine.js";
+} from "../src/index.js";
 import type { RateCard } from "../src/domain/types.js";
 
 const card: RateCard = {
@@ -94,6 +98,31 @@ describe("state machine", () => {
       spentMicroUsd: 0,
       reservedMicroUsd: 0,
       status: "ACTIVE",
+    });
+  });
+
+  it("returns 400 UNKNOWN_MODEL for model: constructor and seeds default cap for tenantId: constructor", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-17T00:00:00.000Z");
+    const cfg = engine(now, {
+      defaultHardCapMicroUsd: 750,
+      tenantCaps: { acme: { hardCapMicroUsd: 1_000, fallbackModel: "cheap" } },
+    });
+
+    const badModel = applyReserve(db, request({ model: "constructor" }), cfg);
+    expect(badModel.ok).toBe(false);
+    if (!badModel.ok) {
+      expect(badModel.httpStatus).toBe(400);
+      expect(badModel.error).toBe("UNKNOWN_MODEL");
+    }
+
+    const protoTenant = applyReserve(db, request({ tenantId: "constructor" }), cfg);
+    expect(protoTenant.ok).toBe(true);
+    expect(db.caps.get(capMapKey("constructor", "2026-12"))).toMatchObject({
+      tenantId: "constructor",
+      hardCapMicroUsd: 750,
+      reservedMicroUsd: 100,
+      headroomMicroUsd: 650,
     });
   });
 
@@ -350,5 +379,455 @@ describe("state machine", () => {
     expect(unknown.ok).toBe(false);
     if (unknown.ok) return;
     expect(unknown.error).toBe("UNKNOWN_MODEL");
+  });
+
+  it("scales reserve, settle, and fallback savings identically when input + cacheRead exceeds 200k tokens", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(now, { defaultHardCapMicroUsd: 5_000_000, rateCard: DEFAULT_RATE_CARD });
+    const reserved = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-sonnet-4-5",
+        estimatedInputTokens: 30_000,
+        cacheReadTokens: 180_000,
+        maxOutputTokens: 1_000,
+      }),
+      cfg,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+    expect(reserved.downgraded).toBe(false);
+    expect(reserved.tenantStatus).toBe("ACTIVE");
+    expect(reserved.estMicroUsd).toBe(310_500);
+
+    const settled = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 30_000,
+        cacheReadTokens: 180_000,
+        cacheWriteTokens: 0,
+        outputTokens: 1_000,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+      },
+      cfg,
+    );
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.receipt.actualMicroUsd).toBe(reserved.estMicroUsd);
+
+    const tightDb = createMemoryDb();
+    const tightCfg = engine(now, { defaultHardCapMicroUsd: 100_000, rateCard: DEFAULT_RATE_CARD });
+    const downgraded = applyReserve(
+      tightDb,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-sonnet-4-5",
+        estimatedInputTokens: 30_000,
+        cacheReadTokens: 180_000,
+        maxOutputTokens: 1_000,
+      }),
+      tightCfg,
+    );
+    expect(downgraded.ok).toBe(true);
+    if (!downgraded.ok) return;
+    expect(downgraded.downgraded).toBe(true);
+    expect(downgraded.approvedModel).toBe("claude-haiku-4-5");
+    expect(downgraded.estMicroUsd).toBe(53_000);
+
+    const downgradedSettled = applySettle(
+      tightDb,
+      {
+        reservationId: downgraded.reservationId,
+        inputTokens: 30_000,
+        cacheReadTokens: 180_000,
+        cacheWriteTokens: 0,
+        outputTokens: 1_000,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+      },
+      tightCfg,
+    );
+    expect(downgradedSettled.ok).toBe(true);
+    if (!downgradedSettled.ok) return;
+    expect(downgradedSettled.receipt.fallbackSavingsMicroUsd).toBe(257_500);
+  });
+
+  it("downgrades flagship models on THROTTLED caps while admitting terminal fast models and action holds", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const period = "2026-12";
+    const cfg = engine(now, { defaultHardCapMicroUsd: 1_000_000, rateCard: DEFAULT_RATE_CARD });
+
+    db.caps.set(capMapKey("acme", period), {
+      tenantId: "acme",
+      period,
+      hardCapMicroUsd: 1_000_000,
+      spentMicroUsd: 0,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 1_000_000,
+      status: "THROTTLED",
+      softWarnPct: 80,
+      updatedAt: now.toISOString(),
+    });
+
+    const sonnet = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-sonnet-4-5",
+        estimatedInputTokens: 1_000,
+        maxOutputTokens: 500,
+      }),
+      cfg,
+    );
+    expect(sonnet.ok).toBe(true);
+    if (!sonnet.ok) return;
+    expect(sonnet.downgraded).toBe(true);
+    expect(sonnet.approvedModel).toBe("claude-haiku-4-5");
+    expect(sonnet.tenantStatus).toBe("THROTTLED");
+
+    const haiku = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-haiku-4-5",
+        estimatedInputTokens: 1_000,
+        maxOutputTokens: 500,
+        idempotencyKey: "haiku-hold",
+      }),
+      cfg,
+    );
+    expect(haiku.ok).toBe(true);
+    if (!haiku.ok) return;
+    expect(haiku.downgraded).toBe(false);
+    expect(haiku.approvedModel).toBe("claude-haiku-4-5");
+    expect(haiku.tenantStatus).toBe("THROTTLED");
+
+    const cap = db.caps.get(capMapKey("acme", period))!;
+    cap.fallbackModel = "claude-haiku-4-5";
+
+    const action = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "exa.search",
+        estMicroUsd: 15_000,
+      }),
+      cfg,
+    );
+    expect(action.ok).toBe(true);
+    if (!action.ok) return;
+    expect(action.downgraded).toBe(false);
+    expect(action.approvedModel).toBe("action:exa.search");
+    expect(action.estMicroUsd).toBe(15_000);
+    expect(action.tenantStatus).toBe("THROTTLED");
+
+    const overBudgetThrottled = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "exa.search",
+        estMicroUsd: 2_000_000,
+      }),
+      cfg,
+    );
+    expect(overBudgetThrottled.ok).toBe(false);
+    if (overBudgetThrottled.ok) return;
+    expect(overBudgetThrottled.error).toBe("BUDGET_EXCEEDED");
+
+    const idempotentWhileThrottled = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-haiku-4-5",
+        estimatedInputTokens: 1_000,
+        maxOutputTokens: 500,
+        idempotencyKey: "haiku-hold",
+      }),
+      cfg,
+    );
+    expect(idempotentWhileThrottled.ok).toBe(true);
+    if (!idempotentWhileThrottled.ok) return;
+    expect(idempotentWhileThrottled.idempotent).toBe(true);
+    expect(idempotentWhileThrottled.tenantStatus).toBe("THROTTLED");
+
+    const currentCap = db.caps.get(capMapKey("acme", period))!;
+    currentCap.status = "FROZEN";
+    const idempotentWhileFrozen = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-haiku-4-5",
+        estimatedInputTokens: 1_000,
+        maxOutputTokens: 500,
+        idempotencyKey: "haiku-hold",
+      }),
+      cfg,
+    );
+    expect(idempotentWhileFrozen.ok).toBe(true);
+    if (!idempotentWhileFrozen.ok) return;
+    expect(idempotentWhileFrozen.idempotent).toBe(true);
+    expect(idempotentWhileFrozen.tenantStatus).toBeUndefined();
+
+    const frozenHaiku = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "claude-haiku-4-5",
+        estimatedInputTokens: 1_000,
+        maxOutputTokens: 500,
+      }),
+      cfg,
+    );
+    expect(frozenHaiku.ok).toBe(false);
+    if (frozenHaiku.ok) return;
+    expect(frozenHaiku.error).toBe("TENANT_FROZEN");
+
+    const frozenAction = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "exa.search",
+        estMicroUsd: 15_000,
+      }),
+      cfg,
+    );
+    expect(frozenAction.ok).toBe(false);
+    if (frozenAction.ok) return;
+    expect(frozenAction.error).toBe("TENANT_FROZEN");
+  });
+
+  it("reconciles GAAP costCategory spend buckets 100% with spentMicroUsd and skips 0-spend or cancelled buckets", () => {
+    expect(costBucketAttr("COGS")).toBe("cogsSpentMicroUsd");
+    expect(costBucketAttr("R_AND_D")).toBe("rndSpentMicroUsd");
+    expect(costBucketAttr("EVAL")).toBe("evalSpentMicroUsd");
+    expect(costBucketAttr(undefined)).toBe("unclassifiedSpentMicroUsd");
+
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(now);
+
+    const cogsRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "COGS",
+    }), cfg);
+    const rndRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "R_AND_D",
+    }), cfg);
+    const unclassifiedRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+    }), cfg);
+    const evalZeroRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "EVAL",
+    }), cfg);
+    const evalCancelRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "EVAL",
+    }), cfg);
+    if (!cogsRes.ok || !rndRes.ok || !unclassifiedRes.ok || !evalZeroRes.ok || !evalCancelRes.ok) {
+      throw new Error("expected reserves to pass");
+    }
+
+    const zeroTokens = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    };
+    const s1 = applySettle(db, { ...zeroTokens, reservationId: cogsRes.reservationId, actualMicroUsd: 120, outcome: "COMPLETED" }, cfg);
+    const s2 = applySettle(db, { ...zeroTokens, reservationId: rndRes.reservationId, actualMicroUsd: 80, outcome: "COMPLETED" }, cfg);
+    const s3 = applySettle(db, { ...zeroTokens, reservationId: unclassifiedRes.reservationId, actualMicroUsd: 50, outcome: "COMPLETED" }, cfg);
+    const s4 = applySettle(db, { ...zeroTokens, reservationId: evalZeroRes.reservationId, actualMicroUsd: 0, outcome: "COMPLETED" }, cfg);
+    const s5 = applySettle(db, { ...zeroTokens, reservationId: evalCancelRes.reservationId, actualMicroUsd: 99, outcome: "CANCELLED" }, cfg);
+    expect(s1.ok && s2.ok && s3.ok && s4.ok && s5.ok).toBe(true);
+    if (s1.ok) expect(s1.receipt.costCategory).toBe("COGS");
+    if (s2.ok) expect(s2.receipt.costCategory).toBe("R_AND_D");
+    if (s3.ok) expect(s3.receipt.costCategory).toBeUndefined();
+
+    const status = readStatus(db, "acme", "2026-12");
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    expect(status.body.cogsSpentMicroUsd).toBe(120);
+    expect(status.body.rndSpentMicroUsd).toBe(80);
+    expect(status.body.evalSpentMicroUsd).toBeUndefined();
+    expect(status.body.unclassifiedSpentMicroUsd).toBe(50);
+    expect(
+      (status.body.cogsSpentMicroUsd ?? 0) +
+        (status.body.rndSpentMicroUsd ?? 0) +
+        (status.body.unclassifiedSpentMicroUsd ?? 0),
+    ).toBe(status.body.spentMicroUsd);
+    expect(status.body.spentMicroUsd).toBe(250);
+  });
+
+  it("honors custom 60s reservation leaseTtlSeconds, tags late EXPIRED settlements with settledAfterExpiry, bounds receiptSummary on ledger, and replays idempotently", () => {
+    const db = createMemoryDb();
+    const t0 = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(t0);
+
+    const reserved = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "flagship",
+        estimatedInputTokens: 100,
+        maxOutputTokens: 0,
+        costCategory: "COGS",
+        leaseTtlSeconds: 60,
+      }),
+      cfg,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+    expect(reserved.expiresAt).toBe("2026-12-21T00:01:00.000Z");
+
+    const t1 = new Date("2026-12-21T00:01:01.000Z");
+    const reclaimed = reclaimExpired(
+      db,
+      "acme",
+      "2026-12",
+      Math.floor(t1.getTime() / 1000),
+      t1.toISOString(),
+    );
+    expect(reclaimed.reclaimedCount).toBe(1);
+    expect(db.reservations.get(reserved.reservationId)?.status).toBe("EXPIRED");
+
+    cfg.now = t1;
+    const hugeSummary = "x".repeat(5_000);
+    const settled = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 85,
+        outcome: "COMPLETED",
+        receiptSummary: hugeSummary,
+      },
+      cfg,
+    );
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.idempotent).toBe(false);
+    expect(settled.receipt.settledAfterExpiry).toBe(true);
+    expect(settled.receipt.costCategory).toBe("COGS");
+    expect(settled.receipt.actualMicroUsd).toBe(85);
+
+    const ledgerRow = db.ledger[0];
+    expect(ledgerRow).toBeDefined();
+    expect(ledgerRow?.settledAfterExpiry).toBe(true);
+    expect(ledgerRow?.costCategory).toBe("COGS");
+    expect(ledgerRow?.receiptSummary?.startsWith("sha256:")).toBe(true);
+    expect(new TextEncoder().encode(ledgerRow?.receiptSummary ?? "").byteLength).toBeLessThanOrEqual(
+      4_096,
+    );
+    expect(db.reservations.get(reserved.reservationId)?.receiptSummary).toBe(
+      ledgerRow?.receiptSummary,
+    );
+    expect(db.reservations.get(reserved.reservationId)?.settledAfterExpiry).toBe(true);
+
+    const status = readStatus(db, "acme", "2026-12");
+    expect(status.ok && status.body.spentMicroUsd).toBe(85);
+    expect(status.ok && status.body.cogsSpentMicroUsd).toBe(85);
+
+    const retry = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 999,
+        outcome: "COMPLETED",
+      },
+      cfg,
+    );
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(retry.idempotent).toBe(true);
+    expect(retry.receipt).toEqual(settled.receipt);
+    expect(db.ledger).toHaveLength(1);
+  });
+
+  it("settles OPEN overage (actualMicroUsd > estMicroUsd) without settledAfterExpiry and reconciles spend", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(now, { defaultHardCapMicroUsd: 150 });
+
+    const reserved = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "flagship",
+        estimatedInputTokens: 100,
+        maxOutputTokens: 0,
+        estMicroUsd: 100,
+        costCategory: "EVAL",
+      }),
+      cfg,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+
+    const settled = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 180,
+        outcome: "COMPLETED",
+        receiptSummary: "overage-audit",
+      },
+      cfg,
+    );
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.receipt.actualMicroUsd).toBe(180);
+    expect(settled.receipt.costCategory).toBe("EVAL");
+    expect(settled.receipt.settledAfterExpiry).toBeUndefined();
+    expect(db.ledger[0]?.settledAfterExpiry).toBeUndefined();
+    expect(db.ledger[0]?.receiptSummary).toBe("overage-audit");
+    expect(db.reservations.get(reserved.reservationId)?.receiptSummary).toBe("overage-audit");
+
+    const status = readStatus(db, "acme", "2026-12");
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    expect(status.body.spentMicroUsd).toBe(180);
+    expect(status.body.reservedMicroUsd).toBe(0);
+    expect(status.body.remainingMicroUsd).toBe(-30);
+    expect(status.body.evalSpentMicroUsd).toBe(180);
   });
 });
