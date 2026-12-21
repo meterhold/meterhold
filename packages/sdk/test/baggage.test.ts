@@ -13,6 +13,60 @@ describe("wallet sdk helpers", () => {
     });
   });
 
+  it("strips W3C ;property metadata, splits on first =, and ignores malformed % sequences safely", () => {
+    const header =
+      "otel-trace=1;sampled=true, meterhold-tenant=acme;prop=1, meterhold-root-run=r1=sub;ttl=60, meterhold-root-cap=25000;u=micro, bad-key=%ZZ";
+    expect(parseMeterHoldBaggage(header)).toEqual({
+      tenantId: "acme",
+      rootRunId: "r1=sub",
+      maxRootRunMicroUsd: 25_000,
+    });
+    expect(() => parseMeterHoldBaggage("meterhold-tenant=%ZZ, meterhold-root-cap=-5")).not.toThrow();
+    expect(parseMeterHoldBaggage("meterhold-tenant=%ZZ, meterhold-root-cap=-5")).toEqual({});
+  });
+
+  it("propagates costCategory, leaseTtlSeconds, tenantStatus, and settledAfterExpiry across SDK types and lease helpers", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const client = new MeterHoldClient({
+      endpoint: "https://gate.example",
+      fetchImpl: async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        bodies.push(parsed);
+        if (!("outcome" in parsed)) {
+          return jsonResponse(200, {
+            ...reserveOk,
+            tenantStatus: "THROTTLED",
+          });
+        }
+        return jsonResponse(200, {
+          receipt: {
+            ...receipt,
+            costCategory: "COGS",
+            settledAfterExpiry: true,
+          },
+        });
+      },
+    });
+
+    const reserved = await client.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 128,
+      costCategory: "COGS",
+      leaseTtlSeconds: 120,
+    });
+    expect(reserved.tenantStatus).toBe("THROTTLED");
+    const lease = client.openLease(reserved);
+    expect(lease.tenantStatus).toBe("THROTTLED");
+    const settled = await lease.settle({ inputTokens: 10, outputTokens: 20 });
+    expect(settled.costCategory).toBe("COGS");
+    expect(settled.settledAfterExpiry).toBe(true);
+    expect(bodies[0]).toMatchObject({
+      costCategory: "COGS",
+      leaseTtlSeconds: 120,
+    });
+  });
+
   it("settles an action hold and releases it when the action throws", async () => {
     const bodies: unknown[] = [];
     const client = new MeterHoldClient({

@@ -1,4 +1,5 @@
 import { sha256Hex } from "./sha256.js";
+import type { CostCategory } from "./types.js";
 
 export { sha256Hex };
 
@@ -18,6 +19,8 @@ export interface FingerprintInput {
   rootRunId?: string;
   maxRootRunMicroUsd?: number;
   actionName?: string;
+  costCategory?: CostCategory;
+  leaseTtlSeconds?: number;
 }
 
 /** Period is intentionally absent so a UTC-midnight retry keeps the same reservation. */
@@ -49,6 +52,8 @@ export function canonicalFingerprintPayload(input: FingerprintInput): Record<str
   if (input.rootRunId !== undefined) payload.rootRunId = input.rootRunId;
   if (input.maxRootRunMicroUsd !== undefined) payload.maxRootRunMicroUsd = input.maxRootRunMicroUsd;
   if (input.actionName !== undefined) payload.actionName = input.actionName;
+  if (input.costCategory !== undefined) payload.costCategory = input.costCategory;
+  if (input.leaseTtlSeconds !== undefined) payload.leaseTtlSeconds = input.leaseTtlSeconds;
   return payload;
 }
 

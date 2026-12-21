@@ -5,13 +5,16 @@ import {
   applyReserve,
   applySettle,
   capMapKey,
+  costBucketAttr,
   createMemoryDb,
   ledgerPk,
+  readStatus,
+  reclaimExpired,
   reclaimReservation,
   shouldRetryAfterReclaim,
   sumLedger,
   type EngineConfig,
-} from "../src/domain/state-machine.js";
+} from "../src/index.js";
 import type { RateCard } from "../src/domain/types.js";
 
 const card: RateCard = {
@@ -574,5 +577,232 @@ describe("state machine", () => {
     expect(frozenAction.ok).toBe(false);
     if (frozenAction.ok) return;
     expect(frozenAction.error).toBe("TENANT_FROZEN");
+  });
+
+  it("reconciles GAAP costCategory spend buckets 100% with spentMicroUsd and skips 0-spend or cancelled buckets", () => {
+    expect(costBucketAttr("COGS")).toBe("cogsSpentMicroUsd");
+    expect(costBucketAttr("R_AND_D")).toBe("rndSpentMicroUsd");
+    expect(costBucketAttr("EVAL")).toBe("evalSpentMicroUsd");
+    expect(costBucketAttr(undefined)).toBe("unclassifiedSpentMicroUsd");
+
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(now);
+
+    const cogsRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "COGS",
+    }), cfg);
+    const rndRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "R_AND_D",
+    }), cfg);
+    const unclassifiedRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+    }), cfg);
+    const evalZeroRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "EVAL",
+    }), cfg);
+    const evalCancelRes = applyReserve(db, ReserveRequestSchema.parse({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 200,
+      maxOutputTokens: 0,
+      costCategory: "EVAL",
+    }), cfg);
+    if (!cogsRes.ok || !rndRes.ok || !unclassifiedRes.ok || !evalZeroRes.ok || !evalCancelRes.ok) {
+      throw new Error("expected reserves to pass");
+    }
+
+    const zeroTokens = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    };
+    const s1 = applySettle(db, { ...zeroTokens, reservationId: cogsRes.reservationId, actualMicroUsd: 120, outcome: "COMPLETED" }, cfg);
+    const s2 = applySettle(db, { ...zeroTokens, reservationId: rndRes.reservationId, actualMicroUsd: 80, outcome: "COMPLETED" }, cfg);
+    const s3 = applySettle(db, { ...zeroTokens, reservationId: unclassifiedRes.reservationId, actualMicroUsd: 50, outcome: "COMPLETED" }, cfg);
+    const s4 = applySettle(db, { ...zeroTokens, reservationId: evalZeroRes.reservationId, actualMicroUsd: 0, outcome: "COMPLETED" }, cfg);
+    const s5 = applySettle(db, { ...zeroTokens, reservationId: evalCancelRes.reservationId, actualMicroUsd: 99, outcome: "CANCELLED" }, cfg);
+    expect(s1.ok && s2.ok && s3.ok && s4.ok && s5.ok).toBe(true);
+    if (s1.ok) expect(s1.receipt.costCategory).toBe("COGS");
+    if (s2.ok) expect(s2.receipt.costCategory).toBe("R_AND_D");
+    if (s3.ok) expect(s3.receipt.costCategory).toBeUndefined();
+
+    const status = readStatus(db, "acme", "2026-12");
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    expect(status.body.cogsSpentMicroUsd).toBe(120);
+    expect(status.body.rndSpentMicroUsd).toBe(80);
+    expect(status.body.evalSpentMicroUsd).toBeUndefined();
+    expect(status.body.unclassifiedSpentMicroUsd).toBe(50);
+    expect(
+      (status.body.cogsSpentMicroUsd ?? 0) +
+        (status.body.rndSpentMicroUsd ?? 0) +
+        (status.body.unclassifiedSpentMicroUsd ?? 0),
+    ).toBe(status.body.spentMicroUsd);
+    expect(status.body.spentMicroUsd).toBe(250);
+  });
+
+  it("honors custom 60s reservation leaseTtlSeconds, tags late EXPIRED settlements with settledAfterExpiry, bounds receiptSummary on ledger, and replays idempotently", () => {
+    const db = createMemoryDb();
+    const t0 = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(t0);
+
+    const reserved = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "flagship",
+        estimatedInputTokens: 100,
+        maxOutputTokens: 0,
+        costCategory: "COGS",
+        leaseTtlSeconds: 60,
+      }),
+      cfg,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+    expect(reserved.expiresAt).toBe("2026-12-21T00:01:00.000Z");
+
+    const t1 = new Date("2026-12-21T00:01:01.000Z");
+    const reclaimed = reclaimExpired(
+      db,
+      "acme",
+      "2026-12",
+      Math.floor(t1.getTime() / 1000),
+      t1.toISOString(),
+    );
+    expect(reclaimed.reclaimedCount).toBe(1);
+    expect(db.reservations.get(reserved.reservationId)?.status).toBe("EXPIRED");
+
+    cfg.now = t1;
+    const hugeSummary = "x".repeat(5_000);
+    const settled = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 85,
+        outcome: "COMPLETED",
+        receiptSummary: hugeSummary,
+      },
+      cfg,
+    );
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.idempotent).toBe(false);
+    expect(settled.receipt.settledAfterExpiry).toBe(true);
+    expect(settled.receipt.costCategory).toBe("COGS");
+    expect(settled.receipt.actualMicroUsd).toBe(85);
+
+    const ledgerRow = db.ledger[0];
+    expect(ledgerRow).toBeDefined();
+    expect(ledgerRow?.settledAfterExpiry).toBe(true);
+    expect(ledgerRow?.costCategory).toBe("COGS");
+    expect(ledgerRow?.receiptSummary?.startsWith("sha256:")).toBe(true);
+    expect(new TextEncoder().encode(ledgerRow?.receiptSummary ?? "").byteLength).toBeLessThanOrEqual(
+      4_096,
+    );
+    expect(db.reservations.get(reserved.reservationId)?.receiptSummary).toBe(
+      ledgerRow?.receiptSummary,
+    );
+    expect(db.reservations.get(reserved.reservationId)?.settledAfterExpiry).toBe(true);
+
+    const status = readStatus(db, "acme", "2026-12");
+    expect(status.ok && status.body.spentMicroUsd).toBe(85);
+    expect(status.ok && status.body.cogsSpentMicroUsd).toBe(85);
+
+    const retry = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 999,
+        outcome: "COMPLETED",
+      },
+      cfg,
+    );
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(retry.idempotent).toBe(true);
+    expect(retry.receipt).toEqual(settled.receipt);
+    expect(db.ledger).toHaveLength(1);
+  });
+
+  it("settles OPEN overage (actualMicroUsd > estMicroUsd) without settledAfterExpiry and reconciles spend", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(now, { defaultHardCapMicroUsd: 150 });
+
+    const reserved = applyReserve(
+      db,
+      ReserveRequestSchema.parse({
+        tenantId: "acme",
+        model: "flagship",
+        estimatedInputTokens: 100,
+        maxOutputTokens: 0,
+        estMicroUsd: 100,
+        costCategory: "EVAL",
+      }),
+      cfg,
+    );
+    expect(reserved.ok).toBe(true);
+    if (!reserved.ok) return;
+
+    const settled = applySettle(
+      db,
+      {
+        reservationId: reserved.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 180,
+        outcome: "COMPLETED",
+        receiptSummary: "overage-audit",
+      },
+      cfg,
+    );
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.receipt.actualMicroUsd).toBe(180);
+    expect(settled.receipt.costCategory).toBe("EVAL");
+    expect(settled.receipt.settledAfterExpiry).toBeUndefined();
+    expect(db.ledger[0]?.settledAfterExpiry).toBeUndefined();
+    expect(db.ledger[0]?.receiptSummary).toBe("overage-audit");
+    expect(db.reservations.get(reserved.reservationId)?.receiptSummary).toBe("overage-audit");
+
+    const status = readStatus(db, "acme", "2026-12");
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    expect(status.body.spentMicroUsd).toBe(180);
+    expect(status.body.reservedMicroUsd).toBe(0);
+    expect(status.body.remainingMicroUsd).toBe(-30);
+    expect(status.body.evalSpentMicroUsd).toBe(180);
   });
 });

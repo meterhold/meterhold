@@ -1,3 +1,5 @@
+export type CostCategory = "COGS" | "R_AND_D" | "EVAL";
+
 export interface SettlementReceipt {
   reservationId: string;
   tenantId: string;
@@ -6,6 +8,12 @@ export interface SettlementReceipt {
   approvedModel: string;
   actualMicroUsd: number;
   settledAt: string;
+  costCategory?: CostCategory;
+  settledAfterExpiry?: boolean;
+  schema?: "compositelogic.meterhold.receipt.v1";
+  fallbackSavingsMicroUsd?: number;
+  estimatedLoopSavingsMicroUsd?: number;
+  preventedMicroUsd?: number;
 }
 
 export interface Usage {
@@ -43,6 +51,7 @@ export class ReservationLease implements AsyncDisposable {
     readonly downgraded: boolean,
     private readonly postSettle: (body: Record<string, unknown>) => Promise<SettlementReceipt>,
     private readonly extras: Record<string, unknown> = {},
+    readonly tenantStatus?: "ACTIVE" | "THROTTLED",
   ) {}
 
   settle(usage: Usage = {}): Promise<SettlementReceipt> {

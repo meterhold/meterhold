@@ -6,10 +6,14 @@ export const IDENTIFIER_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
 export const STEP_FINGERPRINT_PATTERN = /^[a-fA-F0-9]{16,64}$/;
 export const PERIOD_PATTERN = /^\d{4}-\d{2}$/;
 export const MAX_TOKEN_COUNT = 100_000_000;
+export const MIN_RESERVATION_LEASE_TTL_SECONDS = 60;
+export const MAX_RESERVATION_LEASE_TTL_SECONDS = 900;
+export const DEFAULT_RESERVATION_LEASE_TTL_SECONDS = 900;
 
 export const IdentifierSchema = z.string().regex(IDENTIFIER_PATTERN);
 export const StepFingerprintSchema = z.string().regex(STEP_FINGERPRINT_PATTERN);
 export const TokenCountSchema = z.number().int().nonnegative().max(MAX_TOKEN_COUNT);
+export const CostCategorySchema = z.enum(["COGS", "R_AND_D", "EVAL"]);
 
 export const RateCardEntrySchema = z.object({
   inputMicroUsdPer1M: z.number().int().nonnegative(),
@@ -47,6 +51,13 @@ const reserveObject = z.object({
   actionId: IdentifierSchema.optional(),
   toolVendor: IdentifierSchema.optional(),
   args: z.unknown().optional(),
+  costCategory: CostCategorySchema.optional(),
+  leaseTtlSeconds: z
+    .number()
+    .int()
+    .min(MIN_RESERVATION_LEASE_TTL_SECONDS)
+    .max(MAX_RESERVATION_LEASE_TTL_SECONDS)
+    .optional(),
   idempotency: z
     .object({
       mode: z.enum(["off", "step", "run"]).optional(),
@@ -174,6 +185,8 @@ export const ReserveRequestSchema = reserveObject
       ...(val.stepFingerprint === undefined ? {} : { stepFingerprint: val.stepFingerprint }),
       ...(val.rootRunId === undefined ? {} : { rootRunId: val.rootRunId }),
       ...(val.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: val.maxRootRunMicroUsd }),
+      ...(val.costCategory === undefined ? {} : { costCategory: val.costCategory }),
+      ...(val.leaseTtlSeconds === undefined ? {} : { reservationLeaseTtlSeconds: val.leaseTtlSeconds }),
       ...(dedupe === undefined ? {} : dedupe),
     };
   });
@@ -206,6 +219,8 @@ export const SettlementReceiptSchema = z.object({
   approvedModel: IdentifierSchema,
   actualMicroUsd: z.number().int().nonnegative(),
   settledAt: z.string().datetime(),
+  costCategory: CostCategorySchema.optional(),
+  settledAfterExpiry: z.boolean().optional(),
 });
 
 export function applyRunCapDefault(
