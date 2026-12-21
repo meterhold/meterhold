@@ -10,18 +10,20 @@ The hold operates against an **internal integer budget or tenant credit counter*
 
 ## Scope and boundaries
 
-- **Long-context cliff scaling included:** Rate-card entries support `longContextThresholdTokens` and `longContextInputMultiplierBps` (`scaleLongContext`), alongside prompt-cache (`cacheRead`, `cacheWrite`) and `reasoning` token dimensions. Override defaults with `RATE_CARD_JSON` or `meterhold.config.json`.
+- **Long-context cliff scaling included:** Rate-card entries support `longContextThresholdTokens`, `longContextInputMultiplierBps`, and `longContextOutputMultiplierBps` (`scaleLongContext` over `totalContextInputTokens`: `input + cacheRead + cacheWrite`), alongside `reasoning` token dimensions. Override defaults with `RATE_CARD_JSON` or `meterhold.config.json`.
+- **GAAP cost attribution (`costCategory`):** Tag holds as `"COGS"`, `"R_AND_D"`, or `"EVAL"` (omitted calls bucket into `unclassifiedSpentMicroUsd`) so settled spend reconciles cleanly and internal R&D/evaluation runs never pollute customer gross-margin reporting.
+- **Configurable hold leases (`leaseTtlSeconds`):** Tune reservation expiry per call (`60..900` seconds; default `900` / 15 minutes). Late settlements after lease reclamation record `settledAfterExpiry: true` on the ledger receipt.
 - **Zero prompt or key custody:** Prompts, completions, raw tool arguments, and provider keys are never sent to or stored in meterhold.
-- **Stripe-ready settlement receipts:** Every completed settlement emits a structured receipt (`actualMicroUsd`, `preventedMicroUsd`, `fallbackSavingsMicroUsd`). The MIT runtime writes receipts to DynamoDB and does not call Stripe directly.
+- **Stripe-ready settlement receipts:** Every completed settlement emits a structured receipt (`actualMicroUsd`, `preventedMicroUsd`, `fallbackSavingsMicroUsd`, `costCategory`). The MIT runtime writes receipts to DynamoDB and does not call Stripe directly.
 - **Single-shot salvage:** When a per-run cap or 3-turn loop trips, salvage executes at most once on the fallback model with tools stripped and output capped.
-- **IAM-first auth:** Terraform defaults to `AWS_IAM` (`createSigV4Fetch` or in-process transport).
+- **IAM-first auth & strict W3C `baggage`:** Terraform defaults to `AWS_IAM` (`createSigV4Fetch` or in-process transport) and `trust_baggage_headers = false` (`TRUST_BAGGAGE_HEADERS`). Malformed or conflicting `meterhold-*` baggage members always fail closed with `400 VALIDATION_ERROR`; omitted `rootRunId` / `maxRootRunMicroUsd` hydrate from `baggage` only when `TRUST_BAGGAGE_HEADERS="true"` (or `meterhold dev --trust-baggage`) is enabled behind a trusted caller boundary.
 
 | Financial primitive | meterhold |
 | :--- | :--- |
 | Pre-authorization hold | `POST /v1/reserve` locks estimated micro-USD against `TENANT#{tenant}` |
 | Graceful tier-down | Automatically downgrades flagship requests to `fallbackModel` when budget is tight |
 | Capture | `POST /v1/settle` records actual token or action spend and refunds unused hold headroom |
-| Expiry void | Unsettled open holds expire after 15 minutes |
+| Expiry void | Unsettled open holds expire after `leaseTtlSeconds` (`60..900s`, default 15 minutes) |
 | Ledger receipt | Immutable row on `TENANT#{tenant}#LEDGER#{period}` |
 
 Three budget scopes can be enforced atomically in a single DynamoDB transaction: a **monthly tenant envelope**, an optional **per-run cap** (with identical-retry and ping-pong loop detection), and an optional **hierarchical `rootRunId` envelope** propagated across sub-agents via W3C `baggage`.
@@ -240,11 +242,13 @@ All monetary fields are integer micro-USD (`1 USD = 1_000_000`).
   "runHardCapMicroUsd": 1500000,
   "rootRunId": "workflow-9",
   "maxRootRunMicroUsd": 5000000,
-  "stepFingerprint": "0123456789abcdef"
+  "stepFingerprint": "0123456789abcdef",
+  "costCategory": "COGS",
+  "leaseTtlSeconds": 300
 }
 ```
 
-`200` returns `reservationId`, `approvedModel`, `estMicroUsd`, `downgraded`, `expiresAt`, and `idempotent`. Retrying the same `idempotencyKey` and payload returns the original reservation idempotently.
+`200` returns `reservationId`, `approvedModel`, `estMicroUsd`, `downgraded`, `tenantStatus` (`"ACTIVE" | "THROTTLED"`), `expiresAt`, and `idempotent`. Retrying the same `idempotencyKey` and payload returns the original reservation idempotently.
 
 `POST /v1/settle`
 
@@ -308,7 +312,7 @@ In the observed **2026-12-18** run on a **512 MB ARM64 Node.js 22 Lambda** in `u
 | Deployment boundary | 100% in your AWS account (`infra/terraform` / [`terraform-aws-meterhold`](https://github.com/meterhold/terraform-aws-meterhold)) | 100% in your AWS account (PR-delivered IaC; zero vendor prompt or prod IAM write custody) |
 | Atomic tenant, `runId`, and `rootRunId` holds | Included | Included |
 | Model tier-down, 3-turn loop salvage, `x402` tool holds & RFC 8785 action dedupe | Included | Included |
-| Operator CLI & stdio MCP (`--allow-write` off by default) | Included (`status`, `set-cap`, `freeze`, `unfreeze`, `audit`, `mcp`) | Multi-account AWS Organizations FinOps rollups & RBAC workflows |
+| Operator CLI & stdio MCP (`--allow-write` off by default) | Included (`replay`, `status`, `set-cap`, `freeze`, `unfreeze`, `audit`, `mcp`) | Multi-account AWS Organizations FinOps rollups & RBAC workflows |
 | Multi-account EventBridge forwarding (`control_plane_event_bus_arn`) | Optional secondary bus ARN inside your AWS Org (`null` by default) | Pre-wired cross-account FinOps aggregation & anomaly routing |
 | B2B prepaid usage-credit wallets & Stripe Billing Meters / Credit Grants settlement | Structured DynamoDB receipt ready | Fixed-scope 48-Hour AI Margin Diagnostics & 10-Day In-VPC Production Rollouts |
 
@@ -325,9 +329,12 @@ pnpm -r build
 node packages/lambda-api/src/build.mjs
 CONFIRM_LIVE_AWS=1 pnpm smoke:live
 
-# Local setup, status, governance & AWS FinOps checks
+# Offline gross-margin replay, local dev, status, governance & AWS FinOps checks
+npx meterhold replay ./spend-logs.jsonl --unit-revenue-usd 99 --cap-usd 99 --revenue-map ./org-revenue.csv
 npx meterhold init --cursor --claude
+npx meterhold dev --port 8787 --trust-baggage
 npx meterhold status --tenant acme-corp --table meterhold-prod
+npx meterhold status --tenant acme-corp --endpoint https://xyz.lambda-url.us-east-1.on.aws --sigv4
 npx meterhold set-cap --tenant acme-corp --usd 250 --table meterhold-prod
 npx meterhold freeze --tenant acme-corp --table meterhold-prod
 npx meterhold unfreeze --tenant acme-corp --table meterhold-prod
@@ -335,6 +342,8 @@ npx meterhold mcp --table meterhold-prod
 npx meterhold audit --region us-east-1
 ```
 
+- `meterhold replay <file>` streams Normalized, LiteLLM SpendLogs, or AWS Bedrock Model Invocation `.jsonl`/`.csv` logs locally in constant memory with zero network calls, reconciling `COGS`, `R_AND_D`, `EVAL`, and `unclassified` spend and projecting recoverable customer gross margin (`--unit-revenue-usd` / `--seat-usd`, `--revenue-map`, `--cap-usd`, `--fallback`, `--soft-warn-pct`, `--json`).
+- `meterhold status --sigv4` signs IAM requests against Lambda Function URLs or API Gateway HTTP APIs (auto-inferring target service and AWS region from the endpoint hostname when `--region` is omitted).
 - `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
 - `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
 

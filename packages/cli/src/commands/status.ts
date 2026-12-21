@@ -1,5 +1,6 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { createSigV4Fetch, defaultAwsCredentials } from "@meterhold/aws";
 import { periodOf, type TenantStatus, type TenantStatusBody } from "@meterhold/core";
 
 export function resolveApiKey(flag: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -13,6 +14,7 @@ export async function status(options: {
   table?: string;
   region?: string;
   apiKey?: string;
+  sigv4?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<{ exitCode: number; text: string }> {
   const period = options.period ?? periodOf(new Date());
@@ -20,12 +22,20 @@ export async function status(options: {
     const url = `${options.endpoint.replace(/\/$/, "")}/v1/tenants/${encodeURIComponent(options.tenant)}/status?period=${period}`;
     const headers: Record<string, string> = {};
     if (options.apiKey) headers["x-meterhold-key"] = options.apiKey;
-    const response = await (options.fetchImpl ?? fetch)(url, { headers });
+    const fetcher = options.sigv4
+      ? createSigV4Fetch({
+          credentials: defaultAwsCredentials,
+          ...(options.region ? { region: options.region } : {}),
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        })
+      : (options.fetchImpl ?? fetch);
+    const response = await fetcher(url, { headers });
     const text = await response.text();
     return { exitCode: response.ok ? 0 : 1, text: renderStatus(text, response.ok) };
   }
   if (options.table) {
-    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: options.region ?? "us-east-1" }));
+    const region = options.region ?? process.env.AWS_REGION ?? "us-east-1";
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
     const item = await doc.send(
       new GetCommand({
         TableName: options.table,
@@ -66,16 +76,35 @@ export function normalizeStatus(payload: unknown): TenantStatusBody | Record<str
   };
   if (typeof record.fallbackModel === "string") body.fallbackModel = record.fallbackModel;
   if (typeof record.preventedMicroUsd === "number") body.preventedMicroUsd = record.preventedMicroUsd;
+  if (typeof record.blockedBurstMicroUsd === "number") body.blockedBurstMicroUsd = record.blockedBurstMicroUsd;
+  if (typeof record.deniedRequestsCount === "number") body.deniedRequestsCount = record.deniedRequestsCount;
+  if (typeof record.cogsSpentMicroUsd === "number") body.cogsSpentMicroUsd = record.cogsSpentMicroUsd;
+  if (typeof record.rndSpentMicroUsd === "number") body.rndSpentMicroUsd = record.rndSpentMicroUsd;
+  if (typeof record.evalSpentMicroUsd === "number") body.evalSpentMicroUsd = record.evalSpentMicroUsd;
+  if (typeof record.unclassifiedSpentMicroUsd === "number") {
+    body.unclassifiedSpentMicroUsd = record.unclassifiedSpentMicroUsd;
+  }
   return body;
 }
 
 export function formatStatusText(body: TenantStatusBody): string {
   const usd = (micro: number) => (micro / 1_000_000).toFixed(2);
   const prevented = body.preventedMicroUsd ?? 0;
-  return [
+  const lines = [
     JSON.stringify(body, null, 2),
     `Settled Spend: $${usd(body.spentMicroUsd)} | In-Flight Reserved: $${usd(body.reservedMicroUsd)} | Remaining Headroom: $${usd(body.remainingMicroUsd)} | State: ${body.status} | Prevented Overspend: $${usd(prevented)}`,
-  ].join("\n");
+  ];
+  const hasCategories =
+    body.cogsSpentMicroUsd !== undefined ||
+    body.rndSpentMicroUsd !== undefined ||
+    body.evalSpentMicroUsd !== undefined ||
+    body.unclassifiedSpentMicroUsd !== undefined;
+  if (hasCategories) {
+    lines.push(
+      `Categories: COGS $${usd(body.cogsSpentMicroUsd ?? 0)} | R&D $${usd(body.rndSpentMicroUsd ?? 0)} | Eval $${usd(body.evalSpentMicroUsd ?? 0)} | Unclassified $${usd(body.unclassifiedSpentMicroUsd ?? 0)}`,
+    );
+  }
+  return lines.join("\n");
 }
 
 function statusFromItem(tenantId: string, period: string, item: Record<string, unknown>): TenantStatusBody {
@@ -93,6 +122,12 @@ function statusFromItem(tenantId: string, period: string, item: Record<string, u
     status: item.status,
     fallbackModel: item.fallbackModel,
     preventedMicroUsd: item.preventedMicroUsd,
+    blockedBurstMicroUsd: item.blockedBurstMicroUsd,
+    deniedRequestsCount: item.deniedRequestsCount,
+    cogsSpentMicroUsd: item.cogsSpentMicroUsd,
+    rndSpentMicroUsd: item.rndSpentMicroUsd,
+    evalSpentMicroUsd: item.evalSpentMicroUsd,
+    unclassifiedSpentMicroUsd: item.unclassifiedSpentMicroUsd,
   }) as TenantStatusBody;
 }
 
