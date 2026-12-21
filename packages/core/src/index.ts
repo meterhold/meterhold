@@ -52,7 +52,14 @@ export {
   crossesSoftWarn,
   softWarnHeadroom,
 } from "./domain/estimator.js";
-export { DEFAULT_RATE_CARD, RATE_CARD_AS_OF, rateCardFromJson, lookupRate, scaleLongContext } from "./domain/rate-card.js";
+export {
+  DEFAULT_RATE_CARD,
+  RATE_CARD_AS_OF,
+  rateCardFromJson,
+  lookupRate,
+  totalContextInputTokens,
+  scaleLongContext,
+} from "./domain/rate-card.js";
 export {
   FIRECRAWL_CREDIT_MICRO_USD,
   TOOL_RATE_CARDS,

@@ -38,7 +38,7 @@ function config(): EngineConfig {
 
 describe("v0.3 wallet primitives", () => {
   it("dates the default rate card and strips a Bedrock regional prefix", () => {
-    expect(RATE_CARD_AS_OF).toBe("2026-12-18");
+    expect(RATE_CARD_AS_OF).toBe("2026-12-21");
     expect(lookupRate(card, "us.flagship")?.inputMicroUsdPer1M).toBe(1_000_000);
   });
 

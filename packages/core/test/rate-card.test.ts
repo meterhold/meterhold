@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_RATE_CARD, lookupRate, rateCardFromJson } from "../src/domain/rate-card.js";
+import {
+  DEFAULT_RATE_CARD,
+  lookupRate,
+  rateCardFromJson,
+  scaleLongContext,
+  totalContextInputTokens,
+} from "../src/index.js";
+import { RateCardEntrySchema } from "../src/domain/schemas.js";
 
 describe("default rate card", () => {
   it("ships December 2026 flagship and fast pairs with cache and reasoning ratios", () => {
@@ -68,5 +75,72 @@ describe("lookupRate", () => {
     };
     expect(lookupRate(card, "us.amazon.nova-pro")?.inputMicroUsdPer1M).toBe(1);
     expect(lookupRate(card, "amazon.nova-pro")?.inputMicroUsdPer1M).toBe(800_000);
+  });
+});
+
+describe("totalContextInputTokens & scaleLongContext", () => {
+  it("sums input, cacheRead, and cacheWrite and ceiling-scales input and output rates above 200k total context", () => {
+    const total = totalContextInputTokens({ input: 30_000, cacheRead: 180_000, cacheWrite: 0 });
+    expect(total).toBe(210_000);
+    expect(totalContextInputTokens({ input: 30_000, cacheRead: 180_000, cacheWrite: 5_000 })).toBe(
+      215_000,
+    );
+
+    const sonnet = DEFAULT_RATE_CARD["claude-sonnet-4-5"];
+    if (!sonnet) throw new Error("missing claude-sonnet-4-5");
+    expect(scaleLongContext(sonnet, 200_000)).toBe(sonnet);
+
+    const scaled = scaleLongContext(sonnet, total);
+    expect(scaled).toMatchObject({
+      inputMicroUsdPer1M: 6_000_000,
+      cacheReadMicroUsdPer1M: 600_000,
+      cacheWriteMicroUsdPer1M: 7_500_000,
+      outputMicroUsdPer1M: 22_500_000,
+      reasoningMicroUsdPer1M: 22_500_000,
+    });
+  });
+
+  it("configures 200k 2.0x input / 1.5x output scaling on the four long-context flagship models", () => {
+    const scaledModels = [
+      "claude-opus-4-5",
+      "claude-sonnet-4-5",
+      "anthropic.claude-sonnet-4-5",
+      "gemini-3-pro",
+    ];
+    for (const model of scaledModels) {
+      expect(DEFAULT_RATE_CARD[model]).toMatchObject({
+        longContextThresholdTokens: 200_000,
+        longContextInputMultiplierBps: 20_000,
+        longContextOutputMultiplierBps: 15_000,
+      });
+    }
+    expect(DEFAULT_RATE_CARD["claude-haiku-4-5"]?.longContextThresholdTokens).toBeUndefined();
+    expect(DEFAULT_RATE_CARD["gpt-5.2"]?.longContextThresholdTokens).toBeUndefined();
+  });
+
+  it("validates longContextOutputMultiplierBps and ceiling-rounds non-divisible bps multipliers", () => {
+    const parsed = RateCardEntrySchema.safeParse({
+      inputMicroUsdPer1M: 3,
+      outputMicroUsdPer1M: 3,
+      cacheReadMicroUsdPer1M: 1,
+      cacheWriteMicroUsdPer1M: 1,
+      reasoningMicroUsdPer1M: 3,
+      longContextThresholdTokens: 100,
+      longContextInputMultiplierBps: 15_000,
+      longContextOutputMultiplierBps: 13_333,
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const scaled = scaleLongContext(parsed.data, 101);
+    expect(scaled.inputMicroUsdPer1M).toBe(5);
+    expect(scaled.outputMicroUsdPer1M).toBe(4);
+    expect(scaled.reasoningMicroUsdPer1M).toBe(4);
+
+    expect(
+      RateCardEntrySchema.safeParse({
+        ...parsed.data,
+        longContextOutputMultiplierBps: 0,
+      }).success,
+    ).toBe(false);
   });
 });

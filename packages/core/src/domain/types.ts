@@ -35,6 +35,7 @@ export interface RateCardEntry {
   fallbackModel?: string;
   longContextThresholdTokens?: number;
   longContextInputMultiplierBps?: number;
+  longContextOutputMultiplierBps?: number;
 }
 
 export type RateCard = Record<string, RateCardEntry>;
@@ -143,6 +144,7 @@ export interface ReserveSuccess {
   approvedModel: string;
   estMicroUsd: number;
   downgraded: boolean;
+  tenantStatus?: "ACTIVE" | "THROTTLED";
   expiresAt: string;
   idempotent: boolean;
   decision?: "DEDUPED_REPLAY";

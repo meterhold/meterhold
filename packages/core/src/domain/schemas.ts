@@ -20,6 +20,7 @@ export const RateCardEntrySchema = z.object({
   fallbackModel: IdentifierSchema.optional(),
   longContextThresholdTokens: z.number().int().positive().optional(),
   longContextInputMultiplierBps: z.number().int().positive().optional(),
+  longContextOutputMultiplierBps: z.number().int().positive().optional(),
 });
 
 export const RateCardSchema = z.record(IdentifierSchema, RateCardEntrySchema);

@@ -1,5 +1,5 @@
 import { crossesSoftWarn, estimateMicroUsd, fitsBudget } from "./estimator.js";
-import { lookupRate, scaleLongContext } from "./rate-card.js";
+import { lookupRate, scaleLongContext, totalContextInputTokens } from "./rate-card.js";
 import {
   RECEIPT_SCHEMA_VERSION,
   estimatedLoopSavingsMicroUsd,
@@ -120,13 +120,15 @@ function quotePrimary(prepared: ReserveRequest, card: RateCard): number | undefi
   if (prepared.estMicroUsd !== undefined) return prepared.estMicroUsd;
   const entry = lookupRate(card, prepared.model);
   if (!entry) return undefined;
-  return estimateMicroUsd(tokensFor(prepared), scaleLongContext(entry, prepared.estimatedInputTokens));
+  const tokens = tokensFor(prepared);
+  return estimateMicroUsd(tokens, scaleLongContext(entry, totalContextInputTokens(tokens)));
 }
 
 function quoteModel(model: string, prepared: ReserveRequest, card: RateCard): number | undefined {
   const entry = lookupRate(card, model);
   if (!entry) return undefined;
-  return estimateMicroUsd(tokensFor(prepared), scaleLongContext(entry, prepared.estimatedInputTokens));
+  const tokens = tokensFor(prepared);
+  return estimateMicroUsd(tokens, scaleLongContext(entry, totalContextInputTokens(tokens)));
 }
 
 function fingerprintOf(prepared: ReserveRequest): string {
@@ -366,11 +368,21 @@ function openReservation(input: CommitInput, expiresAtEpoch: number, nowIso: str
   };
 }
 
+function activeTenantStatus(cap: CapRecord | undefined): ReserveSuccess["tenantStatus"] {
+  return cap?.status === "THROTTLED"
+    ? "THROTTLED"
+    : cap?.status === "ACTIVE"
+      ? "ACTIVE"
+      : undefined;
+}
+
 function successFrom(
   reservation: ReservationRecord,
   idempotent: boolean,
   events: DomainEvent[],
+  cap?: CapRecord,
 ): ReserveSuccess {
+  const tenantStatus = activeTenantStatus(cap);
   return {
     ok: true,
     httpStatus: 200,
@@ -381,6 +393,7 @@ function successFrom(
     approvedModel: reservation.approvedModel,
     estMicroUsd: reservation.estMicroUsd,
     downgraded: reservation.approvedModel !== reservation.requestedModel,
+    ...(tenantStatus === undefined ? {} : { tenantStatus }),
     expiresAt: new Date(reservation.expiresAtEpoch * 1000).toISOString(),
     idempotent,
     events,
@@ -444,7 +457,7 @@ function finishCommit(cap: CapRecord, reservationId: string, db: MemoryDb, nowEp
   }
   const events: DomainEvent[] = [];
   if (claimSoftWarn(cap, nowEpoch)) events.push(softWarnEvent(cap));
-  return successFrom(reservation, false, events);
+  return successFrom(reservation, false, events, cap);
 }
 
 function resolveDuplicate(
@@ -458,7 +471,8 @@ function resolveDuplicate(
     return failure(409, "IDEMPOTENCY_CONFLICT", { reservationId, tenantId });
   }
   if (existing.status === "OPEN" && existing.requestFingerprint === fingerprint) {
-    return successFrom(existing, true, []);
+    const cap = db.caps.get(capMapKey(existing.tenantId, existing.period));
+    return successFrom(existing, true, [], cap);
   }
   return failure(409, "IDEMPOTENCY_CONFLICT", {
     reservationId,
@@ -602,6 +616,7 @@ function fallbackReserve(
   },
 ): ReserveResult | undefined {
   const { commitBase, cap, seed, card, primary, prepared, nowEpoch } = input;
+  if (prepared.kind === "action") return undefined;
   const fallbackModel = suggestRescue(cap, seed, card, prepared.model);
   if (!fallbackModel || fallbackModel === prepared.model) return undefined;
   const fallbackEst = quoteModel(fallbackModel, prepared, card);
@@ -689,13 +704,19 @@ export function applyReserve(
   const reservationId = prepared.idempotencyKey
     ? reservationIdFor(prepared.tenantId, prepared.idempotencyKey)
     : config.newReservationId();
+  const existingCap = db.caps.get(capMapKey(prepared.tenantId, period));
+  const rescue =
+    prepared.kind === "action"
+      ? undefined
+      : suggestRescue(existingCap, seed, config.rateCard, prepared.model);
+  const allowThrottled = rescue === undefined || rescue === prepared.model;
   const commitBase: CommitInput = {
     prepared,
     fingerprint,
     reservationId,
     approvedModel: prepared.model,
     est: primary,
-    allowThrottled: false,
+    allowThrottled,
     window: loop.window,
     period,
     now: config.now,
@@ -785,16 +806,17 @@ function savingsOf(
     const requested = lookupRate(card, reservation.requestedModel);
     const approved = lookupRate(card, reservation.approvedModel);
     if (requested && approved) {
-      const tokens = {
+      const tokens: TokenCounts = {
         input: request.inputTokens,
         output: request.outputTokens,
         cacheRead: request.cacheReadTokens,
         cacheWrite: request.cacheWriteTokens,
         reasoning: request.reasoningTokens,
       };
+      const totalInput = totalContextInputTokens(tokens);
       fallback = fallbackSavingsMicroUsd(
-        estimateMicroUsd(tokens, scaleLongContext(requested, request.inputTokens)),
-        estimateMicroUsd(tokens, scaleLongContext(approved, request.inputTokens)),
+        estimateMicroUsd(tokens, scaleLongContext(requested, totalInput)),
+        estimateMicroUsd(tokens, scaleLongContext(approved, totalInput)),
       );
     }
   }
@@ -819,16 +841,14 @@ function actualOf(reservation: ReservationRecord, request: SettleRequest, card: 
   if (request.actualMicroUsd !== undefined) return request.actualMicroUsd;
   const entry = lookupRate(card, reservation.approvedModel);
   if (!entry) return undefined;
-  return estimateMicroUsd(
-    {
-      input: request.inputTokens,
-      output: request.outputTokens,
-      cacheRead: request.cacheReadTokens,
-      cacheWrite: request.cacheWriteTokens,
-      reasoning: request.reasoningTokens,
-    },
-    entry,
-  );
+  const tokens: TokenCounts = {
+    input: request.inputTokens,
+    output: request.outputTokens,
+    cacheRead: request.cacheReadTokens,
+    cacheWrite: request.cacheWriteTokens,
+    reasoning: request.reasoningTokens,
+  };
+  return estimateMicroUsd(tokens, scaleLongContext(entry, totalContextInputTokens(tokens)));
 }
 
 function shiftHeadroom(current: number | undefined, delta: number): number {
