@@ -2,7 +2,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { replay } from "../src/commands/replay.js";
+import { parseUtcTimestamp, replay } from "../src/commands/replay.js";
 import { main } from "../src/index.js";
 
 const originalFetch = globalThis.fetch;
@@ -332,5 +332,84 @@ describe("meterhold replay", () => {
     expect(zeroRev.exitCode).toBe(0);
     expect(zeroRev.report?.baseline.grossMarginPct).toBeNull();
     expect(zeroRev.report?.projected.grossMarginPct).toBeNull();
+  });
+
+  it("rejects unknown --fallback model IDs with exitCode 1 instead of silently denying throttled traffic", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-bad-fallback-"));
+    const logPath = path.join(dir, "sample.jsonl");
+    await writeFile(
+      logPath,
+      `${JSON.stringify({
+        timestamp: "2026-12-01T12:00:00Z",
+        tenantId: "acme",
+        model: "claude-sonnet-4-5",
+        inputTokens: 1_000,
+        outputTokens: 500,
+      })}\n`,
+      "utf8",
+    );
+
+    const programmatic = await replay({
+      file: logPath,
+      fallbackModel: "claude-haiku-nonexistent-sku",
+    });
+    expect(programmatic.exitCode).toBe(1);
+    expect(programmatic.report).toBeUndefined();
+    expect(programmatic.text).toMatch(/--fallback|unknown/i);
+
+    let stderr = "";
+    const cliCode = await main(
+      ["replay", logPath, "--fallback", "claude-haiku-nonexistent-sku"],
+      {
+        stdout: () => undefined,
+        stderr: (text) => {
+          stderr += text;
+        },
+      },
+    );
+    expect(cliCode).toBe(1);
+    expect(stderr).toMatch(/--fallback|unknown/i);
+  });
+
+  it("parses timezone-naive ISO-8601 T-separated timestamps as UTC across month boundaries", async () => {
+    expect(parseUtcTimestamp("2026-12-01T00:15:00.123456")?.toISOString()).toBe(
+      "2026-12-01T00:15:00.123Z",
+    );
+
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-naive-iso-"));
+    const logPath = path.join(dir, "litellm-naive-iso.jsonl");
+    const rows = [
+      // Python datetime.utcnow().isoformat() style timestamps without trailing Z:
+      // Must stay in 2026-11 UTC (would shift to 2026-12 if parsed as UTC-7 local time)
+      JSON.stringify({
+        timestamp: "2026-11-30T23:45:00.123456",
+        tenantId: "acme-utc",
+        model: "claude-opus-4-5",
+        inputTokens: 100_000,
+        outputTokens: 20_000, // $3.00 > $1.00 revenue -> negative margin in 2026-11
+        costCategory: "COGS",
+      }),
+      // Must stay in 2026-12 UTC (would shift to 2026-11 if parsed as UTC+1..+14 local time)
+      JSON.stringify({
+        timestamp: "2026-12-01T00:15:00.123456",
+        tenantId: "acme-utc",
+        model: "claude-opus-4-5",
+        inputTokens: 100_000,
+        outputTokens: 20_000, // $3.00 > $1.00 revenue -> negative margin in 2026-12
+        costCategory: "COGS",
+      }),
+    ];
+    await writeFile(logPath, `${rows.join("\n")}\n`, "utf8");
+
+    const res = await replay({
+      file: logPath,
+      unitRevenueUsd: 1,
+      capUsd: 50,
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.report?.baseline.activeTenantMonths).toBe(2);
+    expect(res.report?.outOfOrderTimestamps).toBe(0);
+    const periods = res.report?.topNegativeMarginTenantMonths.map((r) => r.period).sort();
+    expect(periods).toEqual(["2026-11", "2026-12"]);
   });
 });

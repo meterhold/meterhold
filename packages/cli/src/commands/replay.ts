@@ -270,6 +270,12 @@ function validateOptions(
   }
   const fallbackModel =
     rawFallback !== undefined ? normalizeModelId(rawFallback.trim(), rateCard) : null;
+  if (fallbackModel !== null && lookupRate(rateCard, fallbackModel) === undefined) {
+    return {
+      ok: false,
+      error: `Unknown --fallback model "${fallbackModel}"; must match a configured rate-card SKU\n`,
+    };
+  }
 
   const revenueMapFile = options.revenueMapPath ?? options.revenueMap;
   return {
@@ -1345,7 +1351,7 @@ function resolveBedrockCandidate(candidate: string, rateCard: RateCard): string 
   return undefined;
 }
 
-function parseUtcTimestamp(raw: unknown): Date | null {
+export function parseUtcTimestamp(raw: unknown): Date | null {
   if (typeof raw === "number") {
     if (!Number.isFinite(raw) || raw <= 0) return null;
     const ms = raw < 1e11 ? raw * 1000 : raw;
@@ -1365,8 +1371,8 @@ function parseUtcTimestamp(raw: unknown): Date | null {
   }
 
   let normalized = trimmed;
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(normalized)) {
-    normalized = normalized.replace(" ", "T");
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/i.test(normalized)) {
+    normalized = normalized.replace(/^(\d{4}-\d{2}-\d{2})[T ]/i, "$1T");
     if (!/(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(normalized)) {
       normalized = `${normalized}Z`;
     }
