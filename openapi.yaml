@@ -474,7 +474,7 @@ components:
         receiptSummary:
           type: "string"
           maxLength: 65536
-          description: "Optional settlement summary persisted (UTF-8 bounded to 1,024 bytes) on reservation, ledger, and dedupe records."
+          description: "Optional settlement summary persisted (UTF-8 bounded to 4,096 bytes) on reservation, ledger, and dedupe records."
         isSalvageTurn:
           type: "boolean"
         maxExpectedLoopSteps:

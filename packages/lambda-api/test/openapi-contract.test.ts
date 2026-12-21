@@ -245,7 +245,11 @@ describe("openapi.yaml 3.1.0 contract", () => {
     expect(reserveResProps.tenantStatus).toBeDefined();
 
     const settleReqProps = asMap(asMap(schemas.SettleRequest, "SettleRequest").properties, "SettleRequest.properties");
-    expect(settleReqProps.receiptSummary).toBeDefined();
+    const receiptSummarySchema = asMap(
+      settleReqProps.receiptSummary,
+      "SettleRequest.properties.receiptSummary",
+    );
+    expect(String(receiptSummarySchema.description)).toContain("4,096 bytes");
 
     const receiptProps = asMap(
       asMap(schemas.SettlementReceipt, "SettlementReceipt").properties,

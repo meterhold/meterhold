@@ -1,8 +1,9 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DEFAULT_RATE_CARD } from "@meterhold/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseUtcTimestamp, replay } from "../src/commands/replay.js";
+import { normalizeModelId, parseUtcTimestamp, replay } from "../src/commands/replay.js";
 import { main } from "../src/index.js";
 
 const originalFetch = globalThis.fetch;
@@ -411,5 +412,58 @@ describe("meterhold replay", () => {
     expect(res.report?.outOfOrderTimestamps).toBe(0);
     const periods = res.report?.topNegativeMarginTenantMonths.map((r) => r.period).sort();
     expect(periods).toEqual(["2026-11", "2026-12"]);
+  });
+
+  it("parses UTF-8 BOM quoted-CSV headers, normalizes multi-slash router & YYYY-MM-DD model IDs, and guards Object.prototype keys", async () => {
+    expect(normalizeModelId("openrouter/anthropic/claude-sonnet-4-5", DEFAULT_RATE_CARD)).toBe(
+      "claude-sonnet-4-5",
+    );
+    expect(
+      normalizeModelId(
+        "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        DEFAULT_RATE_CARD,
+      ),
+    ).toBe("anthropic.claude-sonnet-4-5");
+    expect(normalizeModelId("gpt-5.2-2026-12-01", DEFAULT_RATE_CARD)).toBe("gpt-5.2");
+    expect(
+      normalizeModelId("openrouter/openai/gpt-5.2-mini-2026-12-01", DEFAULT_RATE_CARD),
+    ).toBe("gpt-5.2-mini");
+    expect(normalizeModelId("constructor", DEFAULT_RATE_CARD)).toBe("constructor");
+    expect(normalizeModelId("openrouter/constructor", DEFAULT_RATE_CARD)).toBe(
+      "openrouter/constructor",
+    );
+
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-bom-csv-"));
+    const bomCsvPath = path.join(dir, "bom-quoted.csv");
+    const bomCsvRows = [
+      '\uFEFF"startTime","team_id","model","prompt_tokens","completion_tokens","spend","cost_category"',
+      '"2026-12-01 10:00:00","constructor","openrouter/anthropic/claude-sonnet-4-5","100000","180000","","COGS"',
+      '"2026-12-01 10:01:00","constructor","bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0","100000","180000","","COGS"',
+      '"2026-12-01 10:02:00","acme","gpt-5.2-2026-12-01","20000","5000","","COGS"',
+      '"2026-12-01 10:03:00","acme","constructor","1000","500","1.25","COGS"',
+      '"2026-12-01 10:04:00","acme","constructor","1000","500","","COGS"',
+    ];
+    await writeFile(bomCsvPath, `${bomCsvRows.join("\r\n")}\r\n`, "utf8");
+
+    const res = await replay({
+      file: bomCsvPath,
+      unitRevenueUsd: 10,
+      capUsd: 3.6, // Row 1 ($3.00 >= 80% of $3.60) throttles "constructor" with $0.60 headroom; built-in Haiku fallback ($1.00) would deny, so only seeded --fallback gpt-5.2-mini ($0.123) downgrades!
+      softWarnPct: 80,
+      fallbackModel: "gpt-5.2-mini",
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.report?.totalRecords).toBe(4);
+    expect(res.report?.skippedLines).toBe(1); // model: "constructor" without spend is skipped cleanly
+    expect(res.report?.unmappedSpendRecords).toBe(1); // model: "constructor" with spend: 1.25
+    expect(res.report?.projected.downgradedCalls).toBe(1); // tenantId: "constructor" received seeded fallbackModel!
+    expect(res.report?.projected.monthlyCapDenials).toBe(0);
+    // Baseline:
+    // Row 1 (claude-sonnet-4-5): 100k*$3 + 180k*$15 = 3,000,000
+    // Row 2 (anthropic.claude-sonnet-4-5): 100k*$3 + 180k*$15 = 3,000,000
+    // Row 3 (gpt-5.2): 20k*$2.5 + 5k*$10 = 100,000
+    // Row 4 (constructor spend=1.25): 1,250,000
+    expect(res.report?.baseline.totalMicroUsd).toBe(7_350_000);
   });
 });

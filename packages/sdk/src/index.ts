@@ -11,7 +11,14 @@ export {
   type ReserveResponse,
 } from "./client.js";
 export { MeterHoldError, MeterHoldDeniedError, MeterHoldUnavailableError, isLoopOrRunCap } from "./errors.js";
-export { ReservationLease, usageFrom, type Usage, type FinalizeAction, type SettlementReceipt } from "./lease.js";
+export {
+  ReservationLease,
+  usageFrom,
+  type CostCategory,
+  type Usage,
+  type FinalizeAction,
+  type SettlementReceipt,
+} from "./lease.js";
 export { hashStep, type StepIdentity } from "./hash-step.js";
 export { estimateTokensFromText } from "./tokens.js";
 export { wrapAsyncIterable, wrapStream, type StreamFinalizer, type WrapStreamOptions } from "./wrap-stream.js";

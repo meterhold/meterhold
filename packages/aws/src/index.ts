@@ -17,7 +17,11 @@ export {
   type SigV4FetchOptions,
 } from "./sigv4-fetch.js";
 export { signAwsRequest, type AwsCredentials } from "./sigv4.js";
-export { inProcessTransport, type InProcessResult } from "./in-process-transport.js";
+export {
+  inProcessTransport,
+  type InProcessReserveValue,
+  type InProcessResult,
+} from "./in-process-transport.js";
 export {
   META_SK,
   tenantPk,

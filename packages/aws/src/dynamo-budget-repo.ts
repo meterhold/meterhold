@@ -32,6 +32,7 @@ import {
   duplicateResult,
   fingerprintOf,
   internal,
+  isRootRunCancellation,
   num,
   preventedOf,
   quoteModel,
@@ -197,11 +198,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     }
     if (primaryResult.kind === "validation" || primaryResult.kind === "unknown") return internal();
     if (primaryResult.kind === "run") {
-      const rootIndex = prepared.runId !== undefined ? 3 : 2;
-      const isRoot =
-        prepared.rootRunId !== undefined &&
-        prepared.rootRunId !== prepared.runId &&
-        onlyIndexFailed(primaryResult.reasons, rootIndex);
+      const isRoot = isRootRunCancellation(prepared, primaryResult.reasons);
       return this.runDenied(prepared, primary, isRoot ? "root_run" : "run");
     }
     if (!retried) {
@@ -311,7 +308,10 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     if (fallbackResult.kind === "idempotency") {
       return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId, cap);
     }
-    if (fallbackResult.kind === "run") return this.runDenied(prepared, targetEst, "run");
+    if (fallbackResult.kind === "run") {
+      const isRoot = isRootRunCancellation(prepared, fallbackResult.reasons);
+      return this.runDenied(prepared, targetEst, isRoot ? "root_run" : "run");
+    }
     return undefined;
   }
 
@@ -323,9 +323,13 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
   ): Promise<ReserveResult> {
     const item = await this.getItem(reservationPk(reservationId), META_SK);
     const period = str(item ?? {}, "period");
+    const matchedCap =
+      knownCap !== undefined && period !== undefined && str(knownCap, "period") === period
+        ? knownCap
+        : undefined;
     const cap =
       item && str(item, "status") === "OPEN" && str(item, "requestFingerprint") === fingerprint
-        ? (knownCap ?? (period ? await this.getItem(tenantPk(tenantId), capSk(period)) : undefined))
+        ? (matchedCap ?? (period ? await this.getItem(tenantPk(tenantId), capSk(period)) : undefined))
         : undefined;
     return duplicateResult(reservationId, fingerprint, tenantId, item, cap);
   }

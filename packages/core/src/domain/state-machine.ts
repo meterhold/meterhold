@@ -104,7 +104,10 @@ interface Seed {
 }
 
 function seedFor(tenantId: string, config: EngineConfig): Seed {
-  const override = config.tenantCaps?.[tenantId];
+  const override =
+    config.tenantCaps !== undefined && Object.hasOwn(config.tenantCaps, tenantId)
+      ? config.tenantCaps[tenantId]
+      : undefined;
   if (override) {
     return { hardCap: override.hardCapMicroUsd, fallback: override.fallbackModel };
   }

@@ -288,7 +288,10 @@ function actionEstimate(input: {
   rateCardOverride?: Record<string, number>;
 }): number {
   if (input.holdMicroUsd !== undefined) return input.holdMicroUsd;
-  const overridden = input.rateCardOverride?.[input.action];
+  const overridden =
+    input.rateCardOverride !== undefined && Object.hasOwn(input.rateCardOverride, input.action)
+      ? input.rateCardOverride[input.action]
+      : undefined;
   if (overridden !== undefined) return overridden;
   return input.estMicroUsd;
 }

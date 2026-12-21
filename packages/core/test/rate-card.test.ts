@@ -76,6 +76,12 @@ describe("lookupRate", () => {
     expect(lookupRate(card, "us.amazon.nova-pro")?.inputMicroUsdPer1M).toBe(1);
     expect(lookupRate(card, "amazon.nova-pro")?.inputMicroUsdPer1M).toBe(800_000);
   });
+
+  it("ignores Object.prototype keys instead of returning inherited prototype functions", () => {
+    for (const protoKey of ["constructor", "toString", "valueOf", "__proto__", "us.constructor", "eu.toString"]) {
+      expect(lookupRate(DEFAULT_RATE_CARD, protoKey)).toBeUndefined();
+    }
+  });
 });
 
 describe("totalContextInputTokens & scaleLongContext", () => {

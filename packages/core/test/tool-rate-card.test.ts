@@ -12,6 +12,9 @@ describe("TOOL_RATE_CARDS", () => {
     expect(quoteToolHold({ tool: "serpapi.search", rateCardOverride: { "serpapi.search": 4_000 } })).toBe(4_000);
     expect(quoteToolHold({ tool: "apollo.enrichPerson", holdMicroUsd: 7, rateCardOverride: { "apollo.enrichPerson": 99 } })).toBe(7);
     expect(quoteToolHold({ tool: "twilio.smsOutbound" })).toBe(TOOL_RATE_CARDS["twilio.smsOutbound"]);
+    expect(() => quoteToolHold({ tool: "constructor", rateCardOverride: { "serpapi.search": 4_000 } })).toThrow(
+      ToolRateError,
+    );
   });
 
   it("rejects an x402 price above the caller ceiling", () => {

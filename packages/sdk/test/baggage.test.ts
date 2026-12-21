@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { MeterHoldClient } from "../src/client.js";
-import { formatMeterHoldBaggage, parseMeterHoldBaggage } from "../src/baggage.js";
+import {
+  MeterHoldClient,
+  formatMeterHoldBaggage,
+  parseMeterHoldBaggage,
+  type CostCategory,
+} from "../src/index.js";
 import { jsonResponse, receipt, reserveOk } from "./support.js";
 
 describe("wallet sdk helpers", () => {
@@ -48,11 +52,12 @@ describe("wallet sdk helpers", () => {
       },
     });
 
+    const category: CostCategory = "COGS";
     const reserved = await client.reserve({
       tenantId: "acme",
       model: "flagship",
       maxOutputTokens: 128,
-      costCategory: "COGS",
+      costCategory: category,
       leaseTtlSeconds: 120,
     });
     expect(reserved.tenantStatus).toBe("THROTTLED");

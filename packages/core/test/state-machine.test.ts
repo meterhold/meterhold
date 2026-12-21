@@ -101,6 +101,31 @@ describe("state machine", () => {
     });
   });
 
+  it("returns 400 UNKNOWN_MODEL for model: constructor and seeds default cap for tenantId: constructor", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-17T00:00:00.000Z");
+    const cfg = engine(now, {
+      defaultHardCapMicroUsd: 750,
+      tenantCaps: { acme: { hardCapMicroUsd: 1_000, fallbackModel: "cheap" } },
+    });
+
+    const badModel = applyReserve(db, request({ model: "constructor" }), cfg);
+    expect(badModel.ok).toBe(false);
+    if (!badModel.ok) {
+      expect(badModel.httpStatus).toBe(400);
+      expect(badModel.error).toBe("UNKNOWN_MODEL");
+    }
+
+    const protoTenant = applyReserve(db, request({ tenantId: "constructor" }), cfg);
+    expect(protoTenant.ok).toBe(true);
+    expect(db.caps.get(capMapKey("constructor", "2026-12"))).toMatchObject({
+      tenantId: "constructor",
+      hardCapMicroUsd: 750,
+      reservedMicroUsd: 100,
+      headroomMicroUsd: 650,
+    });
+  });
+
   it("settles an OPEN hold, forces cancel to zero, and is idempotent", () => {
     const db = createMemoryDb();
     const config = engine(new Date("2026-12-17T00:00:00.000Z"));

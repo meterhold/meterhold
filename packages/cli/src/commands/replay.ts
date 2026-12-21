@@ -328,7 +328,10 @@ function createSimulationState(params: {
   rateCard: RateCard;
 }): SimulationState {
   let reservationSeq = 0;
-  const tenantCaps: Record<string, TenantCapSeed> = {};
+  const tenantCaps: Record<string, TenantCapSeed> = Object.create(null) as Record<
+    string,
+    TenantCapSeed
+  >;
   const engineConfig: EngineConfig = {
     defaultHardCapMicroUsd: params.capMicroUsd,
     tenantCaps,
@@ -396,7 +399,7 @@ function processRecord(state: SimulationState, record: NormalizedRecord): void {
     state.hasObservedRunId = true;
   }
 
-  if (state.fallbackModel !== null && state.tenantCaps[record.tenantId] === undefined) {
+  if (state.fallbackModel !== null && !Object.hasOwn(state.tenantCaps, record.tenantId)) {
     state.tenantCaps[record.tenantId] = {
       hardCapMicroUsd: state.capMicroUsd,
       fallbackModel: state.fallbackModel,
@@ -1027,16 +1030,19 @@ async function streamCsvFile(
     crlfDelay: Infinity,
   });
   let headers: string[] | undefined;
+  let isFirstLine = true;
   for await (const rawLine of rl) {
-    const trimmed = rawLine.trim();
+    const line = isFirstLine ? rawLine.replace(/^\uFEFF/, "") : rawLine;
+    isFirstLine = false;
+    const trimmed = line.trim();
     if (trimmed.length === 0) continue;
-    const cols = parseCsvLine(rawLine);
+    const cols = parseCsvLine(line);
     if (!cols) {
       onSkip();
       continue;
     }
     if (!headers) {
-      headers = cols.map((col) => col.replace(/^\uFEFF/, "").trim());
+      headers = cols.map((col) => col.trim());
       continue;
     }
     const rowObj: Record<string, unknown> = {};
@@ -1310,22 +1316,28 @@ function normalizeLogRecord(raw: unknown, rateCard: RateCard): NormalizedRecord 
   };
 }
 
+function hasOwnRate(rateCard: RateCard, model: string): boolean {
+  return Object.hasOwn(rateCard, model) && rateCard[model] !== undefined;
+}
+
 export function normalizeModelId(rawModel: string, rateCard: RateCard): string {
   const trimmed = rawModel.trim();
-  if (rateCard[trimmed] !== undefined) return trimmed;
+  if (hasOwnRate(rateCard, trimmed)) return trimmed;
 
   let candidate = trimmed;
   // Strip Bedrock ARN prefix (foundation-model/... or inference-profile/...)
   if (candidate.startsWith("arn:aws:") && candidate.includes("/")) {
     candidate = candidate.slice(candidate.lastIndexOf("/") + 1);
-    if (rateCard[candidate] !== undefined) return candidate;
+    if (hasOwnRate(rateCard, candidate)) return candidate;
   }
 
-  // Strip LiteLLM provider slash prefix (e.g. openai/gpt-5.2, bedrock/us.anthropic...)
-  if (candidate.includes("/")) {
-    const slashStripped = candidate.slice(candidate.indexOf("/") + 1);
-    if (rateCard[slashStripped] !== undefined) return slashStripped;
-    const nextAttempt = resolveBedrockCandidate(slashStripped, rateCard);
+  // Progressively strip provider / router slash prefixes (e.g. openai/gpt-5.2, openrouter/anthropic/..., bedrock/converse/...)
+  let slashCandidate = candidate;
+  while (slashCandidate.includes("/")) {
+    slashCandidate = slashCandidate.slice(slashCandidate.indexOf("/") + 1);
+    if (slashCandidate.length === 0) break;
+    if (hasOwnRate(rateCard, slashCandidate)) return slashCandidate;
+    const nextAttempt = resolveBedrockCandidate(slashCandidate, rateCard);
     if (nextAttempt !== undefined) return nextAttempt;
   }
 
@@ -1335,18 +1347,18 @@ export function normalizeModelId(rawModel: string, rateCard: RateCard): string {
 
 function resolveBedrockCandidate(candidate: string, rateCard: RateCard): string | undefined {
   let current = candidate.replace(/^(?:us|eu|apac|global)\./, "");
-  if (rateCard[current] !== undefined) return current;
+  if (hasOwnRate(rateCard, current)) return current;
 
   current = current.replace(/-v\d+:\d+$/, "").replace(/:\d+$/, "");
-  if (rateCard[current] !== undefined) return current;
+  if (hasOwnRate(rateCard, current)) return current;
 
-  current = current.replace(/-\d{8}$/, "");
-  if (rateCard[current] !== undefined) return current;
+  current = current.replace(/-\d{4}-\d{2}-\d{2}$/, "").replace(/-\d{8}$/, "");
+  if (hasOwnRate(rateCard, current)) return current;
 
   const dotIdx = current.indexOf(".");
   if (dotIdx > 0) {
     const withoutVendor = current.slice(dotIdx + 1);
-    if (rateCard[withoutVendor] !== undefined) return withoutVendor;
+    if (hasOwnRate(rateCard, withoutVendor)) return withoutVendor;
   }
   return undefined;
 }

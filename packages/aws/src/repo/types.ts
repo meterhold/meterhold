@@ -32,7 +32,7 @@ import {
   type TenantStatus,
   type TokenCounts,
 } from "@meterhold/core";
-import type { CancellationReason } from "../cancellation-reasons.js";
+import { onlyIndexFailed, type CancellationReason } from "../cancellation-reasons.js";
 import { META_SK, runPk } from "../keys.js";
 
 export type Item = Record<string, unknown>;
@@ -136,7 +136,10 @@ export function suggestFallback(model: string, ctx: Engine, capFallback: string 
 
 export function buildEngine(options: DynamoBudgetOptions, tenantId: string): Engine {
   const now = (options.clock ?? systemClock).now();
-  const override = options.tenantCaps?.[tenantId];
+  const override =
+    options.tenantCaps !== undefined && Object.hasOwn(options.tenantCaps, tenantId)
+      ? options.tenantCaps[tenantId]
+      : undefined;
   return {
     now,
     period: periodOf(now),
@@ -191,6 +194,22 @@ export function isCanceled(error: unknown): error is { CancellationReasons?: Can
 
 export function isConditionalFailure(error: unknown): boolean {
   return named(error, "ConditionalCheckFailedException") || named(error, "TransactionCanceledException");
+}
+
+export function isRootRunCancellation(
+  prepared: ReserveRequest,
+  reasons: readonly CancellationReason[] | undefined,
+): boolean {
+  if (
+    prepared.rootRunId === undefined ||
+    prepared.maxRootRunMicroUsd === undefined ||
+    prepared.rootRunId === prepared.runId
+  ) {
+    return false;
+  }
+  const hasRun = prepared.runId !== undefined && prepared.runHardCapMicroUsd !== undefined;
+  const rootIndex = hasRun ? 3 : 2;
+  return onlyIndexFailed(reasons, rootIndex);
 }
 
 export function validation(issues: string[]): ReserveResult {

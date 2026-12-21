@@ -13,11 +13,11 @@ export function rateCardFromJson(raw: string | undefined): RateCard {
 const BEDROCK_REGION_PREFIX = /^(?:us|eu|apac|global)\./;
 
 export function lookupRate(card: RateCard, model: string): RateCardEntry | undefined {
-  const direct = card[model];
+  const direct = Object.hasOwn(card, model) ? card[model] : undefined;
   if (direct !== undefined) return direct;
   const stripped = model.replace(BEDROCK_REGION_PREFIX, "");
   if (stripped === model) return undefined;
-  return card[stripped];
+  return Object.hasOwn(card, stripped) ? card[stripped] : undefined;
 }
 
 export function totalContextInputTokens(

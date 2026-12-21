@@ -41,6 +41,21 @@ describe("salvage-final-answer", () => {
     expect(body.reasoningTokens).toBe(512);
     expect(body.idempotencyKey).toBe(`${"k".repeat(120)}:salvage`);
     expect(body.idempotencyKey?.length).toBeLessThanOrEqual(128);
+    expect("costCategory" in body).toBe(false);
+    expect("leaseTtlSeconds" in body).toBe(false);
+
+    const withMeta = salvageReserveBody(
+      {
+        tenantId: "acme",
+        model: "flagship",
+        maxOutputTokens: 2048,
+        costCategory: "COGS",
+        leaseTtlSeconds: 120,
+      },
+      new MeterHoldDeniedError("LOOP_DETECTED", 429, { suggestedRescueModel: "cheap" }),
+    );
+    expect(withMeta.costCategory).toBe("COGS");
+    expect(withMeta.leaseTtlSeconds).toBe(120);
   });
 
   it("issues one tool-free salvage and never a second", async () => {
@@ -49,12 +64,15 @@ describe("salvage-final-answer", () => {
       jsonResponse(200, { ...reserveOk, approvedModel: "cheap", downgraded: true, estMicroUsd: 3 }),
       jsonResponse(200, { receipt }),
     ]);
-    const result = await client.withCap(request, async (view) => {
-      expect(view.isSalvageTurn).toBe(true);
-      expect(view.disableTools).toBe(true);
-      expect(view.approvedModel).toBe("cheap");
-      return { output: "partial", outputTokens: 20 };
-    });
+    const result = await client.withCap(
+      { ...request, costCategory: "EVAL", leaseTtlSeconds: 180 },
+      async (view) => {
+        expect(view.isSalvageTurn).toBe(true);
+        expect(view.disableTools).toBe(true);
+        expect(view.approvedModel).toBe("cheap");
+        return { output: "partial", outputTokens: 20 };
+      },
+    );
     expect(result.output).toBe("partial");
     const reserves = calls.filter((call) => call.url.endsWith("/v1/reserve"));
     expect(reserves).toHaveLength(1 + 1);
@@ -62,6 +80,8 @@ describe("salvage-final-answer", () => {
     expect(reserves[1]?.body.stepFingerprint).toBeUndefined();
     expect(reserves[1]?.body.maxOutputTokens).toBe(512);
     expect(reserves[1]?.body.model).toBe("cheap");
+    expect(reserves[1]?.body.costCategory).toBe("EVAL");
+    expect(reserves[1]?.body.leaseTtlSeconds).toBe(180);
   });
 
   it("does not salvage again when the salvage reserve is itself denied", async () => {
