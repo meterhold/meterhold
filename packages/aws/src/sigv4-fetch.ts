@@ -10,6 +10,22 @@ export interface SigV4FetchOptions {
 
 type CredentialProvider = () => Promise<AwsCredentials>;
 
+const LAMBDA_URL_HOST_PATTERN = /\.lambda-url\.([a-z0-9-]+)\.on\.aws$/;
+const EXECUTE_API_HOST_PATTERN = /\.execute-api\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/;
+
+export function inferAwsEndpointTarget(url: URL): { service: "lambda" | "execute-api"; region?: string } {
+  const host = url.hostname.toLowerCase();
+  const lambdaMatch = LAMBDA_URL_HOST_PATTERN.exec(host);
+  if (lambdaMatch?.[1]) {
+    return { service: "lambda", region: lambdaMatch[1] };
+  }
+  const apiMatch = EXECUTE_API_HOST_PATTERN.exec(host);
+  if (apiMatch?.[1]) {
+    return { service: "execute-api", region: apiMatch[1] };
+  }
+  return { service: "execute-api" };
+}
+
 let sharedNodeProvider: CredentialProvider | undefined;
 
 /** One default credential chain for the process. Later calls refresh through that same provider. */
@@ -40,40 +56,28 @@ function bindCredentials(source: SigV4FetchOptions["credentials"]): CredentialPr
   return source;
 }
 
-function createSigner(region: string, service: string) {
-  return {
-    sign(input: {
-      method: string;
-      url: URL;
-      headers: Record<string, string>;
-      body: string;
-      credentials: AwsCredentials;
-      now: Date;
-    }): Record<string, string> {
-      return signAwsRequest({ ...input, region, service });
-    },
-  };
-}
-
 /**
- * Signs each request with SigV4. Use service `execute-api` for an IAM HTTP API and `lambda` for a Function URL.
+ * Signs each request with SigV4. Auto-infers service (`lambda` vs `execute-api`) and region from AWS hostnames
+ * whenever `options.service` or `options.region` is omitted, and signs `x-amz-content-sha256` on every payload.
  * The default fetch is Node's global fetch, which keeps the origin's connection alive across calls.
  */
 export function createSigV4Fetch(options: SigV4FetchOptions): typeof fetch {
   const inner = options.fetchImpl ?? fetch;
-  const region = options.region ?? process.env.AWS_REGION ?? "us-east-1";
-  const service = options.service ?? "execute-api";
-  const signer = createSigner(region, service);
   const credentials = bindCredentials(options.credentials);
   return async (input, init) => {
     const url = requestUrl(input);
+    const inferred = inferAwsEndpointTarget(url);
+    const region = options.region ?? inferred.region ?? process.env.AWS_REGION ?? "us-east-1";
+    const service = options.service ?? inferred.service;
     const body = typeof init?.body === "string" ? init.body : "";
     const headers = headerRecord(init?.headers);
-    const signed = signer.sign({
+    const signed = signAwsRequest({
       method: init?.method ?? "GET",
       url,
       headers,
       body,
+      region,
+      service,
       credentials: await credentials(),
       now: options.now?.() ?? new Date(),
     });

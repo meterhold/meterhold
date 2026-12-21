@@ -10,7 +10,12 @@ export { DynamoBudgetRepository, type DynamoBudgetOptions } from "./dynamo-budge
 export { EventBridgeBus } from "./eventbridge-bus.js";
 export { classifyCancellation, onlyIndexFailed, type CancellationKind, type CancellationReason } from "./cancellation-reasons.js";
 export { resolveSharedKey, type SecretReader } from "./shared-key.js";
-export { createSigV4Fetch, defaultAwsCredentials, type SigV4FetchOptions } from "./sigv4-fetch.js";
+export {
+  createSigV4Fetch,
+  defaultAwsCredentials,
+  inferAwsEndpointTarget,
+  type SigV4FetchOptions,
+} from "./sigv4-fetch.js";
 export { signAwsRequest, type AwsCredentials } from "./sigv4.js";
 export { inProcessTransport, type InProcessResult } from "./in-process-transport.js";
 export {

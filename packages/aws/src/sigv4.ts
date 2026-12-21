@@ -18,12 +18,14 @@ export function signAwsRequest(input: {
 }): Record<string, string> {
   const amzDate = amzTimestamp(input.now);
   const dateStamp = amzDate.slice(0, 8);
+  const bodyHash = sha256Hex(input.body);
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(input.headers)) {
     headers[name.toLowerCase()] = value.trim();
   }
   headers.host = input.url.host;
   headers["x-amz-date"] = amzDate;
+  headers["x-amz-content-sha256"] ??= bodyHash;
   if (input.credentials.sessionToken) headers["x-amz-security-token"] = input.credentials.sessionToken;
 
   const names = Object.keys(headers).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
@@ -35,11 +37,14 @@ export function signAwsRequest(input: {
     canonicalQuery(input.url),
     canonicalHeaders,
     signedHeaders,
-    sha256Hex(input.body),
+    headers["x-amz-content-sha256"],
   ].join("\n");
   const scope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
   const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonical)].join("\n");
-  const signature = hmac(signingKey(input.credentials.secretAccessKey, dateStamp, input.region, input.service), stringToSign).toString("hex");
+  const signature = hmac(
+    signingKey(input.credentials.secretAccessKey, dateStamp, input.region, input.service),
+    stringToSign,
+  ).toString("hex");
   return {
     ...headers,
     Authorization: `AWS4-HMAC-SHA256 Credential=${input.credentials.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
@@ -48,7 +53,20 @@ export function signAwsRequest(input: {
 
 function canonicalPath(pathname: string): string {
   const path = pathname.length === 0 ? "/" : pathname;
-  return path.split("/").map((segment) => encodeRfc3986(segment)).join("/") || "/";
+  return (
+    path
+      .split("/")
+      .map((segment) => encodeRfc3986(safeDecodeURIComponent(segment)))
+      .join("/") || "/"
+  );
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 function canonicalQuery(url: URL): string {

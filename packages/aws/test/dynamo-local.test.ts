@@ -149,6 +149,61 @@ describe.skipIf(!endpoint)("DynamoDB Local expression parsing", () => {
       }),
     );
     expect(run.Item?.headroomMicroUsd).toBe(60);
+
+    // v0.4.0: CANCELLED (0-actual) must not emit unused #costBucket / :zeroCost attributes
+    if (!first.ok || !second.ok) return;
+    const cancelledSecond = await repo.settle({
+      reservationId: second.reservationId,
+      outcome: "CANCELLED",
+    });
+    expect(cancelledSecond.ok).toBe(true);
+
+    // v0.4.0: Late settlement on EXPIRED first reservation with receiptSummary
+    const lateSettled = await repo.settle({
+      reservationId: first.reservationId,
+      actualMicroUsd: 12,
+      outcome: "COMPLETED",
+      receiptSummary: "late-summary",
+    });
+    expect(lateSettled.ok).toBe(true);
+    if (!lateSettled.ok) return;
+    expect(lateSettled.receipt.settledAfterExpiry).toBe(true);
+
+    const lateRetry = await repo.settle({
+      reservationId: first.reservationId,
+      actualMicroUsd: 99,
+    });
+    expect(lateRetry.ok).toBe(true);
+    if (!lateRetry.ok) return;
+    expect(lateRetry.idempotent).toBe(true);
+    expect(lateRetry.receipt.settledAfterExpiry).toBe(true);
+
+    // v0.4.0: costCategory + OPEN overage settlement (actual > est) + getStatus reconciliation
+    const cogsHold = await repo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 1,
+      estMicroUsd: 20,
+      costCategory: "COGS",
+      leaseTtlSeconds: 120,
+      idempotencyKey: "cogs-overage",
+    });
+    expect(cogsHold.ok).toBe(true);
+    if (!cogsHold.ok) return;
+    const overageSettled = await repo.settle({
+      reservationId: cogsHold.reservationId,
+      actualMicroUsd: 35,
+      outcome: "COMPLETED",
+      receiptSummary: "overage-ok",
+    });
+    expect(overageSettled.ok).toBe(true);
+    const acmeStatus = await repo.getStatus("acme", "2026-12");
+    expect(acmeStatus.ok).toBe(true);
+    if (!acmeStatus.ok) return;
+    expect(acmeStatus.body.reservedMicroUsd).toBe(0);
+    expect(acmeStatus.body.spentMicroUsd).toBe(45);
+    expect(acmeStatus.body.cogsSpentMicroUsd).toBe(35);
+    expect(acmeStatus.body.unclassifiedSpentMicroUsd).toBe(10);
   });
 
   async function numbers(tenantId: string): Promise<Record<string, unknown>> {

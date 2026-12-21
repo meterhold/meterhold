@@ -1,6 +1,10 @@
 import { GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { requestFingerprint } from "@meterhold/core";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { DEFAULT_RATE_CARD, epochSeconds, requestFingerprint } from "@meterhold/core";
+import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
+import { DynamoBudgetRepository } from "../src/dynamo-budget-repo.js";
 import { canceled, conditional, harness, pair } from "./support.js";
 
 const raw = {
@@ -219,5 +223,199 @@ describe("DynamoBudgetRepository reserve", () => {
     expect(unknown.ok).toBe(false);
     if (unknown.ok) return;
     expect(unknown.error).toBe("UNKNOWN_MODEL");
+  });
+
+  it("scales >200K total context (30K input + 180K cacheRead) and stores costCategory on RESERVATION", async () => {
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const sonnetMock = mockClient(doc);
+    sonnetMock.on(TransactWriteCommand).resolves({});
+    sonnetMock.on(UpdateCommand).rejects(conditional());
+    const sonnetRepo = new DynamoBudgetRepository({
+      doc,
+      tableName: "caps",
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: { newReservationId: () => "res_ctx" },
+      rateCard: DEFAULT_RATE_CARD,
+      defaultHardCapMicroUsd: 10_000_000,
+    });
+
+    const result = await sonnetRepo.reserve({
+      tenantId: "acme",
+      model: "claude-sonnet-4-5",
+      estimatedInputTokens: 30_000,
+      cacheReadTokens: 180_000,
+      maxOutputTokens: 10_000,
+      costCategory: "COGS",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.estMicroUsd).toBe(513_000);
+    expect(result.tenantStatus).toBe("ACTIVE");
+
+    const resPut = sonnetMock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[1]?.Put?.Item;
+    expect(resPut?.costCategory).toBe("COGS");
+  });
+
+  it("sets GSI1SK and expiresAtEpoch from leaseTtlSeconds: 120 without affecting dedupePut leaseTtlSeconds: 15", async () => {
+    const now = new Date("2026-12-17T00:00:00.000Z");
+    const nowEpoch = epochSeconds(now);
+    mock.on(GetCommand).resolves({});
+    mock.on(TransactWriteCommand).resolves({});
+
+    const result = await repo.reserve({
+      tenantId: "acme",
+      kind: "action",
+      actionName: "stripe.charge",
+      estMicroUsd: 25,
+      leaseTtlSeconds: 120,
+      rootRunId: "root-1",
+      maxRootRunMicroUsd: 100,
+      actionId: "act-1",
+      idempotency: { mode: "step", stepKey: "s1", leaseTtlSeconds: 15 },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.expiresAt).toBe(new Date((nowEpoch + 120) * 1000).toISOString());
+
+    const items = mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems ?? [];
+    const resPut = items[1]?.Put?.Item;
+    expect(resPut?.expiresAtEpoch).toBe(nowEpoch + 120);
+    expect(resPut?.GSI1SK).toBe(nowEpoch + 120);
+
+    const dedupeItem = items[items.length - 1]?.Put?.Item;
+    expect(dedupeItem?.leaseExpiresAtEpoch).toBe(nowEpoch + 15);
+    expect(dedupeItem?.ttl).toBe(nowEpoch + 15);
+  });
+
+  it("admits terminal cheap and kind: action on THROTTLED caps while returning tenantStatus: THROTTLED", async () => {
+    mock.on(GetCommand).resolves({
+      Item: {
+        status: "THROTTLED",
+        hardCapMicroUsd: 50,
+        spentMicroUsd: 0,
+        reservedMicroUsd: 0,
+        headroomMicroUsd: 50,
+      },
+    });
+    mock.on(TransactWriteCommand).resolves({});
+
+    const cheapResult = await repo.reserve({
+      tenantId: "acme",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+    });
+    expect(cheapResult.ok).toBe(true);
+    if (!cheapResult.ok) return;
+    expect(cheapResult.approvedModel).toBe("cheap");
+    expect(cheapResult.downgraded).toBe(false);
+    expect(cheapResult.tenantStatus).toBe("THROTTLED");
+    const cheapCapClause = mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[0]?.Update;
+    expect(cheapCapClause?.ConditionExpression).toContain("(#status = :active OR #status = :throttled)");
+
+    // Action hold with fallbackModel configured on both seed and CapRecord must still admit action directly
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const actionMock = mockClient(doc);
+    actionMock.on(UpdateCommand).rejects(conditional());
+    actionMock.on(GetCommand).resolves({
+      Item: {
+        status: "THROTTLED",
+        fallbackModel: "cheap",
+        hardCapMicroUsd: 50,
+        spentMicroUsd: 0,
+        reservedMicroUsd: 0,
+        headroomMicroUsd: 50,
+      },
+    });
+    actionMock.on(TransactWriteCommand).resolves({});
+    const actionRepo = new DynamoBudgetRepository({
+      doc,
+      tableName: "caps",
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: { newReservationId: () => "res_act" },
+      rateCard: pair,
+      tenantCaps: { acme: { hardCapMicroUsd: 50, fallbackModel: "cheap" } },
+      sleep: async () => undefined,
+    });
+
+    const actionResult = await actionRepo.reserve({
+      tenantId: "acme",
+      kind: "action",
+      actionName: "exa.search",
+      estMicroUsd: 15,
+    });
+    expect(actionResult.ok).toBe(true);
+    if (!actionResult.ok) return;
+    expect(actionResult.approvedModel).toBe("action:exa.search");
+    expect(actionResult.estMicroUsd).toBe(15);
+    expect(actionResult.downgraded).toBe(false);
+    expect(actionResult.tenantStatus).toBe("THROTTLED");
+
+    // Over-budget action hold must deny with BUDGET_EXCEEDED rather than downgrading to 0-token cheap LLM
+    actionMock.reset();
+    actionMock.on(UpdateCommand).rejects(conditional());
+    actionMock.on(QueryCommand).resolves({ Items: [] });
+    actionMock.on(GetCommand).resolves({
+      Item: {
+        status: "THROTTLED",
+        fallbackModel: "cheap",
+        hardCapMicroUsd: 50,
+        spentMicroUsd: 45,
+        reservedMicroUsd: 0,
+        headroomMicroUsd: 5,
+      },
+    });
+    actionMock.on(TransactWriteCommand).rejects(
+      canceled([{ Code: "ConditionalCheckFailed" }, { Code: "None" }]),
+    );
+    const overBudgetAction = await actionRepo.reserve({
+      tenantId: "acme",
+      kind: "action",
+      actionName: "exa.search",
+      estMicroUsd: 15,
+    });
+    expect(overBudgetAction.ok).toBe(false);
+    if (overBudgetAction.ok) return;
+    expect(overBudgetAction.error).toBe("BUDGET_EXCEEDED");
+  });
+
+  it("returns reconciling costCategory buckets, blockedBurstMicroUsd, and deniedRequestsCount from getStatus", async () => {
+    mock.on(GetCommand).resolves({
+      Item: {
+        hardCapMicroUsd: 1_000,
+        spentMicroUsd: 350,
+        reservedMicroUsd: 50,
+        status: "THROTTLED",
+        fallbackModel: "cheap",
+        preventedMicroUsd: 90,
+        blockedBurstMicroUsd: 400,
+        deniedRequestsCount: 3,
+        cogsSpentMicroUsd: 200,
+        rndSpentMicroUsd: 80,
+        evalSpentMicroUsd: 50,
+        unclassifiedSpentMicroUsd: 20,
+      },
+    });
+
+    const status = await repo.getStatus("acme", "2026-12");
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    expect(status.body).toEqual({
+      tenantId: "acme",
+      period: "2026-12",
+      hardCapMicroUsd: 1_000,
+      spentMicroUsd: 350,
+      reservedMicroUsd: 50,
+      remainingMicroUsd: 600,
+      status: "THROTTLED",
+      fallbackModel: "cheap",
+      preventedMicroUsd: 90,
+      blockedBurstMicroUsd: 400,
+      deniedRequestsCount: 3,
+      cogsSpentMicroUsd: 200,
+      rndSpentMicroUsd: 80,
+      evalSpentMicroUsd: 50,
+      unclassifiedSpentMicroUsd: 20,
+    });
   });
 });
