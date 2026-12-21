@@ -1,100 +1,96 @@
 # meterhold
 
-**A credit-card pre-authorization for AI calls.** Hold estimated cost against your own monthly budget, call the model directly, then capture what you actually used.
+**In-account B2B AI gross-margin, per-tenant credit holds, and agent cost circuit breakers on AWS DynamoDB.**
 
-Stop a runaway agent *before* OpenAI, Anthropic, Amazon Bedrock, or Gemini spends the money. The hold lives in your AWS account. Prompts, completions, and provider keys never pass through meterhold.
+Enforce pre-execution integer micro-USD holds (`TENANT#{id}`), automatic flagship-to-fast model tier-down, paid-tool action deduplication, and deterministic 3-turn loop salvage inside your own AWS account—before OpenAI, Anthropic, Amazon Bedrock, Gemini, or paid agent tools spend the budget. Prompts, completions, and provider API keys never pass through meterhold.
 
-> Built by [Composite Logic LLC](https://www.compositelogic.com) · MIT License
+> Built by [Composite Logic LLC](https://www.compositelogic.com/meterhold) · MIT License
 
-The hold is against an **internal integer budget counter**. It is not a charge, card authorization, or invoice at the model provider.
+The hold operates against an **internal integer budget or tenant credit counter** in DynamoDB (`1 USD = 1_000_000` micro-USD). It is not a payment-card authorization or an invoice at the model provider.
 
-## Limits
+## Scope and boundaries
 
-- The default rate card is a flat, hand-written list. It has no long-context price cliffs.
-- Prompts, completions, and provider keys are not stored.
-- The open-source build writes a receipt. It does not settle that receipt to Stripe.
-- Salvage runs once.
-- The default auth mode is IAM.
+- **Long-context cliff scaling included:** Rate-card entries support `longContextThresholdTokens` and `longContextInputMultiplierBps` (`scaleLongContext`), alongside prompt-cache (`cacheRead`, `cacheWrite`) and `reasoning` token dimensions. Override defaults with `RATE_CARD_JSON` or `meterhold.config.json`.
+- **Zero prompt or key custody:** Prompts, completions, raw tool arguments, and provider keys are never sent to or stored in meterhold.
+- **Stripe-ready settlement receipts:** Every completed settlement emits a structured receipt (`actualMicroUsd`, `preventedMicroUsd`, `fallbackSavingsMicroUsd`). The MIT runtime writes receipts to DynamoDB and does not call Stripe directly.
+- **Single-shot salvage:** When a per-run cap or 3-turn loop trips, salvage executes at most once on the fallback model with tools stripped and output capped.
+- **IAM-first auth:** Terraform defaults to `AWS_IAM` (`createSigV4Fetch` or in-process transport).
 
-| Card concept | meterhold |
+| Financial primitive | meterhold |
 | :--- | :--- |
-| Authorization hold | `POST /v1/reserve` locks estimated micro-USD |
-| Capture | `POST /v1/settle` records actual usage |
-| Void when the auth expires | An open hold releases itself after 15 minutes |
-| Statement line | Ledger row on `TENANT#{tenant}#LEDGER#{period}` |
+| Pre-authorization hold | `POST /v1/reserve` locks estimated micro-USD against `TENANT#{tenant}` |
+| Graceful tier-down | Automatically downgrades flagship requests to `fallbackModel` when budget is tight |
+| Capture | `POST /v1/settle` records actual token or action spend and refunds unused hold headroom |
+| Expiry void | Unsettled open holds expire after 15 minutes |
+| Ledger receipt | Immutable row on `TENANT#{tenant}#LEDGER#{period}` |
 
-Two caps, checked before the model call: a monthly tenant cap, and an optional per-run cap that also stops identical-retry and ping-pong loops.
+Three budget scopes can be enforced atomically in a single DynamoDB transaction: a **monthly tenant envelope**, an optional **per-run cap** (with identical-retry and ping-pong loop detection), and an optional **hierarchical `rootRunId` envelope** propagated across sub-agents via W3C `baggage`.
 
 ## 30-second model
 
-1. **Reserve.** Ask meterhold whether this call fits.
-2. **Call the provider yourself.** No proxy hop on the prompt or the stream.
-3. **Settle or cancel.** Capture real token usage, or release the hold if the call failed.
+1. **Reserve.** Check whether the tenant's credit/budget envelope admits the estimated LLM or paid-tool call (or downgrades it to your configured fast model).
+2. **Call the provider directly.** No inline proxy hop on the prompt or token stream.
+3. **Settle or cancel.** Capture actual token/tool usage, or void the hold to `0` if the upstream call failed.
 
 ```mermaid
 sequenceDiagram
   participant App
   participant Gate as meterhold
   participant DDB as DynamoDB
-  participant LLM as Model provider
+  participant LLM as Model / Tool API
   App->>Gate: POST /v1/reserve
-  Gate->>DDB: conditional hold
-  DDB-->>Gate: reservation
-  Gate-->>App: approvedModel
-  App->>LLM: direct request
-  LLM-->>App: usage
+  Gate->>DDB: TransactWriteItems conditional hold
+  DDB-->>Gate: reservation + approvedModel
+  Gate-->>App: reservationId + approvedModel
+  App->>LLM: direct request (no proxy)
+  LLM-->>App: stream / usage
   App->>Gate: POST /v1/settle
-  Gate->>DDB: capture or void
+  Gate->>DDB: capture actualMicroUsd or void
 ```
 
-Unknown models fail closed with `400 UNKNOWN_MODEL` unless you send `estMicroUsd` or add the model to your rate card. Azure OpenAI and open-weight endpoints are just extra entries in `meterhold.config.json`.
+Unknown models fail closed with `400 UNKNOWN_MODEL` unless the caller supplies `estMicroUsd` or adds the SKU to the rate card. Non-LLM paid agent actions (`exa.search`, `firecrawl`, OCR, sandboxes, or `x402`-quoted HTTP endpoints) reserve through the same ledger via `kind: "action"` / `quoteToolHold` and RFC 8785 JCS canonical `dedupeKey` action deduplication.
+
+## Why not AWS native budgets or an inline prompt proxy?
+
+| Dimension | AWS Native Budgets & Identity Gateways | Inline Prompt Proxies (Postgres + Redis) | meterhold (In-VPC Engine) |
+| :--- | :--- | :--- | :--- |
+| **Multi-tenant SaaS isolation** | Scoped to IAM roles, Okta/Entra users, or async billing tags; 1,000 SaaS tenants sharing one app role pool together | Virtual keys backed by polling Redis/Postgres caches that can overshoot under parallel fan-out | Synchronous atomic `TransactWriteItems` per end-customer (`TENANT#{id}`), `runId`, and `rootRunId` |
+| **Prompt & secret custody** | Bedrock-only; misses direct OpenAI, Anthropic, Gemini, and paid tool APIs | Terminates every prompt, completion stream, and provider API key inside a central proxy cluster | Zero prompt transit; your service streams directly from Bedrock, OpenAI, Anthropic, Gemini, and tools |
+| **Idle infrastructure cost** | Native alerts are async post-hoc | Always-on Postgres + Redis + proxy containers + NAT egress | `~$0/mo` idle (one on-demand DynamoDB table + 512 MB ARM64 Node.js 22 Lambda; zero `Scan`) |
+| **Behavior at budget ceiling** | Hard error cutoff or delayed CloudWatch alarm | Hard `429` error breaking active user workflows | Automatic flagship-to-fast model tier-down, 3-turn loop salvage, and modeled `preventedMicroUsd` receipts |
 
 ## Where it runs
 
-| Models | What you configure |
+| Layer | Configuration |
 | :--- | :--- |
-| OpenAI, Anthropic, Amazon Bedrock, Gemini | Default December 2026 flagship and fast pairs, overridable with `RATE_CARD_JSON` |
-| Prompt cache and reasoning | `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` on reserve and settle |
-
-| Cloud | What Terraform creates |
-| :--- | :--- |
-| Your AWS account | On-demand DynamoDB, ARM64 Node.js 22 Lambda, EventBridge, 14-day logs |
-| Ingress | HTTP API by default, or a Lambda Function URL (`ingress_type`) |
-
-| Frameworks | How you call it |
-| :--- | :--- |
-| TypeScript | `@meterhold/sdk` with `await using` |
-| Vercel AI SDK | `@meterhold/sdk/ai` — `wrapLanguageModel(meterholdMiddleware(client))` |
-| Anything else | The HTTP contract below. No SDK required |
+| Models & paid tools | Default December 2026 flagship/fast pairs + long-context multipliers (`RATE_CARD_JSON`), plus paid tool rate cards & `x402` quotes |
+| Prompt cache & reasoning | `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` on both reserve and settle |
+| Your AWS account | Single on-demand DynamoDB table, 512 MB ARM64 Node.js 22 Lambda, EventBridge bus, 14-day CloudWatch logs |
+| Ingress | API Gateway HTTP API (`http_api`) by default, or IAM-signed Lambda Function URL (`function_url`) |
+| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
 
 ## Who it is for
 
-MeterHold is for platform and FinOps owners at roughly 10–150 person AWS B2B teams spending about $2,000–$50,000 a month on model APIs, who want a hard stop inside their own account and do not want to operate Postgres and Redis just to enforce a budget.
-
-It is not a hosted prompt proxy, a chat UI, or an IDE config scanner. Prepaid wallets and Stripe meter forwarding are a later Pro feature. The settlement receipt is already shaped for that, and v0.2 does not call Stripe.
+MeterHold is built for platform, product, and FinOps owners at 10–150 person AWS B2B SaaS teams spending $2,000–$100,000+/month across LLMs and paid agent APIs who need **per-tenant gross-margin protection and enforceable usage-credit ceilings** inside their own AWS account—without operating a dedicated Postgres + Redis proxy cluster or routing customer prompts through a third-party gateway.
 
 ## Events
 
 | Signal | When |
 | :--- | :--- |
-| `BudgetBreached` | Monthly cap deny only, and at most once per 300 seconds |
-| `BudgetThresholdReached` | The first time monthly utilization crosses 80% |
-| `429 LOOP_DETECTED` | Synchronous. The SDK can salvage one cheap final answer. No monthly alert |
-| `429 RUN_BUDGET_EXCEEDED` | Synchronous per-run cap. No monthly alert |
-
-Loop and run denies stay on the request. They do not page the tenant channel.
+| `BudgetBreached` | Monthly `CAP#{YYYY-MM}` deny only, cooldown-gated (at most once per 300 seconds) |
+| `BudgetThresholdReached` | First crossing of monthly soft-warn utilization (`soft_warn_pct`, default `80%`) |
+| `429 LOOP_DETECTED` | Synchronous 3-turn identical-retry or ping-pong circuit breaker; SDK can salvage one cheap final answer |
+| `429 RUN_BUDGET_EXCEEDED` | Synchronous `runId` or hierarchical `rootRunId` envelope limit; stays on request without paging monthly FinOps channels |
 
 ## Trust boundary
 
-meterhold stores tenant ids, model ids, token counts, and integer micro-USD. It does not store prompts, completions, tool arguments, or provider API keys. Step fingerprints are a pure SHA-256 of canonical JSON, so `hashStep` runs in Node and in edge isolates.
+meterhold stores tenant IDs, model/action IDs, token counts, canonical step hashes, and integer micro-USD. It never receives or stores prompts, completions, raw tool payloads, or provider API keys. Step fingerprints and action dedupe keys use deterministic SHA-256 over RFC 8785 JCS canonical JSON, so `hashStep` runs identically in Node.js and edge isolates.
 
-There is no DynamoDB `Scan` in the runtime or in the Lambda policy. There is no Postgres, no Redis, and no customer-managed KMS key. Amounts are integers: `1 USD = 1,000,000` micro-USD.
-
-That boundary is the practical control for [OWASP LLM10 Unbounded Consumption](https://genai.owasp.org/) and [MITRE ATLAS AML.T0034](https://atlas.mitre.org/) (cost harvesting): the model call does not start unless the hold fits. Velocity buckets and compliance report generators are out of scope for v0.2.
+There is zero `dynamodb:Scan` in runtime code or IAM policy, zero Postgres, zero Redis, and zero customer-managed KMS key requirement. Pre-flight reservation bounding provides a practical in-account control for [OWASP LLM10 Unbounded Consumption](https://genai.owasp.org/) and [MITRE ATLAS AML.T0034](https://atlas.mitre.org/) (cost harvesting) across configured rate-card calls.
 
 ## Quick start
 
-Node.js 22 or newer, Terraform 1.7 or newer, and pnpm 9 (`npm i -g pnpm` if you do not have it).
+Requires Node.js 22+, Terraform 1.7+, and pnpm 9 (`npm i -g pnpm`).
 
 ```bash
 pnpm install
@@ -103,7 +99,7 @@ pnpm -r build
 node packages/lambda-api/src/build.mjs
 ```
 
-Try the loop locally with no AWS credentials:
+Run the deterministic loop-salvage simulation locally with no AWS credentials:
 
 ```bash
 pnpm -r --filter meterhold build
@@ -111,7 +107,7 @@ node packages/cli/dist/index.js demo
 node packages/cli/dist/index.js dev --port 8787
 ```
 
-`meterhold dev` serves the HTTP API on an in-memory budget. `meterhold demo` needs no AWS account. Its printed lines are:
+`meterhold dev` serves the HTTP contract over an in-memory repository. `meterhold demo` compares an unguarded 25-turn retry loop against meterhold's 3-turn circuit breaker and single-shot salvage:
 
 ```text
 Unguarded Agent          meterhold Protected
@@ -121,7 +117,7 @@ Unguarded total: $65.2500
 Protected total: $0.0302
 ```
 
-Deploy:
+Deploy to your AWS account:
 
 ```bash
 cd infra/terraform
@@ -129,10 +125,10 @@ terraform init
 terraform apply -var="environment=prod" -var="default_hard_cap_usd=500"
 ```
 
-Use `-var="api_auth_mode=NONE"` for a public Function URL, or `-var="shared_key_secret_arn=arn:aws:secretsmanager:..."` when the key lives in Secrets Manager. The module never puts that key in a Lambda environment variable or in Terraform state. `-var="ingress_type=function_url"` skips API Gateway.
+Use `-var="ingress_type=function_url"` to skip API Gateway per-request fees on IAM-signed internal traffic. If you set `-var="api_auth_mode=NONE"`, Terraform enforces providing `-var="shared_key_secret_arn=arn:aws:secretsmanager:..."` so the key is read at cold start and never stored in Lambda environment variables or Terraform state.
 
 ```ts
-import { MeterHoldClient, hashStep } from "@meterhold/sdk";
+import { MeterHoldClient, formatMeterHoldBaggage, hashStep } from "@meterhold/sdk";
 import { meterholdMiddleware } from "@meterhold/sdk/ai";
 import { wrapLanguageModel } from "ai";
 
@@ -151,6 +147,8 @@ const reserved = await gate.reserve({
   reasoningTokens: 0,
   runId: "ticket-42",
   runHardCapMicroUsd: 1_500_000,
+  rootRunId: "workflow-9",
+  maxRootRunMicroUsd: 5_000_000,
   stepFingerprint: hashStep({
     toolName: "crm.upsert",
     canonicalArgs: { id: "1" },
@@ -187,6 +185,12 @@ await gate.withCap(
   },
 );
 
+const baggageHeader = formatMeterHoldBaggage({
+  tenantId: "acme-corp",
+  rootRunId: "workflow-9",
+  maxRootRunMicroUsd: 5_000_000,
+});
+
 const model = wrapLanguageModel({
   model: yourLanguageModel,
   middleware: meterholdMiddleware(gate, {
@@ -197,9 +201,9 @@ const model = wrapLanguageModel({
 });
 ```
 
-`onLoopOrRunCap: "salvage-final-answer"` spends one more monthly hold on the fallback model, with tools removed and output capped at 512 tokens. It does not bypass a frozen tenant or an exhausted monthly cap. If you already hold an `await using` lease and leave the block without `settle`, disposal cancels the hold.
+`onLoopOrRunCap: "salvage-final-answer"` reserves one final hold on the fallback model with tools stripped and output capped at 512 tokens. It never overrides a `FROZEN` tenant or an exhausted monthly cap. Leaving an `await using` block without calling `settle` automatically cancels the hold.
 
-The default Terraform auth mode is `AWS_IAM`. Plain `fetch` gets `403`. Sign with `createSigV4Fetch` from `@meterhold/aws`, or skip HTTP when the caller is already in the account:
+Because Terraform defaults to `AWS_IAM`, sign Function URL / HTTP API requests with `createSigV4Fetch` from `@meterhold/aws`, or bypass HTTP entirely when running inside the same AWS account:
 
 ```ts
 import { createSigV4Fetch, defaultAwsCredentials, inProcessTransport, createMeterHold } from "@meterhold/aws";
@@ -214,13 +218,11 @@ const { repo } = createMeterHold({ tableName: "meterhold", eventBusName: "meterh
 const local = new MeterHoldClient({ transport: inProcessTransport(repo) });
 ```
 
-`@meterhold/sdk` does not depend on `@meterhold/aws`. The transport object is structural, so browser and edge builds stay free of the AWS SDK.
-
-Pass `providerOptions.meterhold` (`tenantId`, `model`, `runId`, `runHardCapMicroUsd`, `stepFingerprint`, `onLoopOrRunCap`) when you want per-call overrides on the middleware.
+`@meterhold/sdk` has zero runtime dependencies (`"dependencies": {}`), keeping browser and edge bundles free of `@aws-sdk/*`.
 
 ## HTTP contract
 
-Amounts are integer micro-USD. `1 USD = 1_000_000`.
+All monetary fields are integer micro-USD (`1 USD = 1_000_000`).
 
 `POST /v1/reserve`
 
@@ -236,11 +238,13 @@ Amounts are integer micro-USD. `1 USD = 1_000_000`.
   "idempotencyKey": "order-1",
   "runId": "ticket-42",
   "runHardCapMicroUsd": 1500000,
+  "rootRunId": "workflow-9",
+  "maxRootRunMicroUsd": 5000000,
   "stepFingerprint": "0123456789abcdef"
 }
 ```
 
-`200` returns `reservationId`, `approvedModel`, `estMicroUsd`, `downgraded`, `expiresAt`, and `idempotent`. A retry of the same idempotency key and the same raw request returns `200`, including when the first call was downgraded.
+`200` returns `reservationId`, `approvedModel`, `estMicroUsd`, `downgraded`, `expiresAt`, and `idempotent`. Retrying the same `idempotencyKey` and payload returns the original reservation idempotently.
 
 `POST /v1/settle`
 
@@ -256,71 +260,61 @@ Amounts are integer micro-USD. `1 USD = 1_000_000`.
 }
 ```
 
-`outcome: "CANCELLED"` forces the capture to 0. The receipt is `{ reservationId, tenantId, period, requestedModel, approvedModel, actualMicroUsd, settledAt }`.
+`outcome: "CANCELLED"` releases the hold at `0` actual spend.
 
 | Status | `error` |
 | ---: | :--- |
 | 400 | `UNKNOWN_MODEL`, `VALIDATION_ERROR` |
 | 401 | `UNAUTHORIZED` |
 | 404 | `TENANT_CAP_NOT_FOUND`, `RESERVATION_NOT_FOUND` |
-| 409 | `IDEMPOTENCY_CONFLICT` |
+| 409 | `IDEMPOTENCY_CONFLICT`, `IN_FLIGHT_CONFLICT` |
 | 413 | `PAYLOAD_TOO_LARGE` |
 | 429 | `BUDGET_EXCEEDED`, `RUN_BUDGET_EXCEEDED`, `LOOP_DETECTED`, `TENANT_FROZEN` |
 | 500 | `INTERNAL` |
 
-## Latency
+## Observed latency and concurrency benchmarks
 
-A reserve is one conditional write in your region, not a proxy in front of the token stream. The local harness measures the part we can reproduce without AWS: a reserve body of **164 bytes** versus **2268 bytes** for a small proxied prompt (**2104 bytes** of payload you do not have to ship through the gate), and ceiling math around **0.0003 ms** p50 in-process.
+A reservation is a single conditional DynamoDB write in your region rather than an inline proxy buffering the token stream. The local benchmark measures payload and arithmetic overhead without AWS (`164 bytes` reserve payload vs. `2268 bytes` for a small proxied prompt, and `~0.0003 ms` p50 integer ceiling math):
 
 ```bash
 node benchmarks/compare-overhead.mjs
 ```
 
-The HTTP sidecar is the Lambda plus DynamoDB round trip, not the proxy in front of the token stream. `pnpm smoke:live` applies an isolated on-demand stack, measures it, and destroys it. It does not run unless `CONFIRM_LIVE_AWS=1`.
+`CONFIRM_LIVE_AWS=1 pnpm smoke:live` provisions an isolated on-demand AWS stack, benchmarks steady-state and parallel burst behavior, and tears every resource down.
 
-On 2026-12-18 the smoke used a 512 MB ARM64 Node.js 22 Lambda in us-east-1 and IAM SigV4. Percentiles are nearest-rank over 20 steady reserves after one cold call and two warmups, on a tenant capped at $100 with $0.01 holds so the warn probe stays cached. `Server-Timing` is the Lambda handler duration in us-east-1, including DynamoDB. Client time is this workstation's round trip to us-east-1, so it includes WAN. That run admitted **10**, denied **10**, and overshot by **0 micro-USD**.
+In the observed **2026-12-18** run on a **512 MB ARM64 Node.js 22 Lambda** in `us-east-1` using IAM SigV4 (nearest-rank percentiles across 20 steady reserves following 1 cold invoke and 2 warmups, on a `$100` tenant cap with `$0.01` holds):
 
-| Check | In-region handler | Client round trip |
+| Check | In-region handler (`us-east-1`) | Workstation client round trip (WAN) |
 | :--- | :--- | :--- |
 | Signed HTTP API reserve | p50 **21.2 ms**, p95 **26.8 ms**, cold **352.4 ms** | p50 **121.3 ms**, p95 **141.3 ms**, cold **1850.9 ms** |
-| Signed Function URL reserve | p50 **19.0 ms**, p95 **25.4 ms**, cold **17.9 ms** | p50 **109.5 ms**, p95 **125.4 ms**, cold **276.3 ms** |
+| Signed Function URL reserve | p50 **19.0 ms**, p95 **25.4 ms**, first-ingress **17.9 ms** | p50 **109.5 ms**, p95 **125.4 ms**, cold TLS **276.3 ms** |
 | In-process reserve | — | p50 **82.4 ms**, p95 **90.2 ms**, cold **1048.3 ms** |
-| 20 parallel reserves on a $1 cap | 10 admitted, 10 `429 BUDGET_EXCEEDED`, 0 micro-USD overshoot | |
-| Root-run fan-out | 2 admitted, 3 `429 RUN_BUDGET_EXCEEDED` (`scope: root_run`) | |
-| 80% warning | 1 `BudgetThresholdReached` on the EventBridge rule's SQS target | |
-| Monthly breach | 1 `BudgetBreached` on the EventBridge rule's SQS target | |
-| Fallback | `claude-sonnet-4-5` downgraded to `claude-haiku-4-5`; settle recorded `preventedMicroUsd` **10** | |
-| Idempotent retry | same reservation, `idempotent: true` | |
-| Salvage | three identical steps, one salvage, `estimatedLoopSavingsMicroUsd` **1121** | |
-| Tool hold | `holdAction` for `exa.search` settled | |
+| 20 parallel reserves on a $1.00 cap | **10 admitted**, **10 `429 BUDGET_EXCEEDED`**, **0 micro-USD overshoot** (observed run) | |
+| Hierarchical `rootRunId` fan-out | **2 admitted**, **3 `429 RUN_BUDGET_EXCEEDED`** (`scope: root_run`) | |
+| 80% threshold & monthly breach | `1` `BudgetThresholdReached` + `1` `BudgetBreached` delivered to EventBridge SQS target | |
+| Automatic model tier-down | `claude-sonnet-4-5` downgraded to `claude-haiku-4-5`; settle recorded `preventedMicroUsd` **10** | |
+| 3-turn loop salvage | Three identical steps -> single salvage turn; `estimatedLoopSavingsMicroUsd` **1121** | |
+| Non-LLM paid tool hold | `holdAction` for `exa.search` reserved and settled | |
 
-**Cold start.** The signed HTTP API and the Function URL call the same Lambda. `smoke:live` probes the HTTP API first, so **352.4 ms** is the 512 MB ARM64 Node.js and AWS SDK container cold init. The Function URL's **17.9 ms** is the first invoke through that ingress after the container is already up. The **276.3 ms** client cold time is this workstation opening a new TLS session to `*.lambda-url.us-east-1.on.aws`.
+**Benchmark notes:**
+- **Cold init vs. ingress:** HTTP API and Function URL invoke the same Lambda container. `smoke:live` hits HTTP API first, so **352.4 ms** reflects the full 512 MB ARM64 Node.js + AWS SDK container initialization; **17.9 ms** is the first invoke through Function URL on that warm container.
+- **Co-located vs. WAN:** **19.0 ms** p50 is measured inside `us-east-1` (`Server-Timing` including DynamoDB). Client round-trip columns include ~2,000 miles of residential WAN RTT to `us-east-1`; workloads co-located in `us-east-1` over a DynamoDB VPC Gateway Endpoint avoid external WAN hops.
+- **Counterfactual savings (`preventedMicroUsd`):** Modeled estimate derived from configured rate-card inputs, fallback pricing deltas, and loop-window assumptions; actual provider billing can differ due to upstream tokenizer variance, streaming disconnects, or vendor rate changes.
 
-**In-process versus in-region.** **19.0 ms** ran inside us-east-1. **82.4 ms** ran from this workstation to DynamoDB in us-east-1, across about 2,000 miles of residential WAN. The **1048.3 ms** in-process cold sample includes local AWS credential-chain resolution and the first TLS handshake to `dynamodb.us-east-1.amazonaws.com`. A co-located us-east-1 workload using a VPC gateway endpoint does not pay that WAN hop.
+## Open-source core & commercial in-VPC rollouts
 
-## OSS and Pro
-
-| | OSS (MIT) | Pro ($199–$399/mo) |
+| Capability | Open-Source Core (`MIT`) | Commercial In-VPC Architecture ([Composite Logic](https://www.compositelogic.com/meterhold)) |
 | :--- | :--- | :--- |
-| Terraform module in your account | Included | Included |
-| Atomic reserve, settle, 15-minute void | Included | Included |
-| Loop rescue and run caps | Included | Included |
-| Rate card | Your JSON | Daily sync across the major catalogs |
-| Budgets | Static config | Dashboard |
-| Kill-switch routing and CSV chargeback | Your EventBridge rule | Turnkey |
-| Prepaid wallets and Stripe meters | Receipt is ready | After the Day-21 pilot check |
+| Deployment boundary | 100% in your AWS account (`infra/terraform` / [`terraform-aws-meterhold`](https://github.com/meterhold/terraform-aws-meterhold)) | 100% in your AWS account (PR-delivered IaC; zero vendor prompt or prod IAM write custody) |
+| Atomic tenant, `runId`, and `rootRunId` holds | Included | Included |
+| Model tier-down, 3-turn loop salvage, `x402` tool holds & RFC 8785 action dedupe | Included | Included |
+| Operator CLI & stdio MCP (`--allow-write` off by default) | Included (`status`, `set-cap`, `freeze`, `unfreeze`, `audit`, `mcp`) | Multi-account AWS Organizations FinOps rollups & RBAC workflows |
+| Multi-account EventBridge forwarding (`control_plane_event_bus_arn`) | Optional secondary bus ARN inside your AWS Org (`null` by default) | Pre-wired cross-account FinOps aggregation & anomaly routing |
+| B2B prepaid usage-credit wallets & Stripe Billing Meters / Credit Grants settlement | Structured DynamoDB receipt ready | Fixed-scope 48-Hour AI Margin Diagnostics & 10-Day In-VPC Production Rollouts |
 
-The Pro control-plane hook is `control_plane_event_bus_arn`. Leave it null and nothing extra is granted.
+Learn more or book an **AI Margin & Blast-Radius Diagnostic** at [compositelogic.com/meterhold](https://www.compositelogic.com/meterhold).
 
-[Join the early-access list](https://www.compositelogic.com/#contact).
-
-## Compared with the usual options
-
-AWS Budgets and most cost dashboards tell you after the loop has already run. meterhold refuses the next call while the hold would break the cap.
-
-A self-hosted gateway that stores budget in Postgres and Redis can do the same job, and it adds a database cluster, a cache, and a proxy on the hot path. meterhold is a Lambda and one DynamoDB table.
-
-## Commands
+## CLI and operator commands
 
 ```bash
 pnpm install
@@ -330,14 +324,24 @@ pnpm -r test
 pnpm -r build
 node packages/lambda-api/src/build.mjs
 CONFIRM_LIVE_AWS=1 pnpm smoke:live
-node packages/cli/dist/index.js init
-node packages/cli/dist/index.js audit --region us-east-1
+
+# Local setup, status, governance & AWS FinOps checks
+npx meterhold init --cursor --claude
+npx meterhold status --tenant acme-corp --table meterhold-prod
+npx meterhold set-cap --tenant acme-corp --usd 250 --table meterhold-prod
+npx meterhold freeze --tenant acme-corp --table meterhold-prod
+npx meterhold unfreeze --tenant acme-corp --table meterhold-prod
+npx meterhold mcp --table meterhold-prod
+npx meterhold audit --region us-east-1
 ```
 
-`meterhold audit` is a read-only AWS cost check: redundant WAFv2 WebACLs, NAT gateways, NAT without S3 or DynamoDB gateway endpoints, and CloudWatch log groups with no retention.
+- `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
+- `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
 
 ## License and trademarks
 
-The source code in this repository is released under the [MIT License](./LICENSE).
+The source code in this repository is released under the [MIT License](./LICENSE) and is provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**.
 
-© 2026 Composite Logic LLC. MeterHold™ and Composite Logic™ are trademarks of Composite Logic LLC. The MIT License covers the software source code only and does not grant rights to use the MeterHold name, package namespaces, or Composite Logic trademarks for forks or commercial hosted offerings. See [TRADEMARK.md](./TRADEMARK.md).
+© 2026 Composite Logic LLC. MeterHold™ and Composite Logic™ are trademarks of Composite Logic LLC. The MIT License covers software source code only and does not grant rights to use the MeterHold name, `@meterhold/*` package namespaces, or Composite Logic trademarks for forks or commercial hosted offerings. See [TRADEMARK.md](./TRADEMARK.md) and [SECURITY.md](./SECURITY.md).
+
+Composite Logic LLC is an independent software and systems architecture studio and is not affiliated with, endorsed by, or sponsored by Amazon Web Services, Inc., Anthropic, PBC, OpenAI, Google LLC, Stripe, Inc., or Cloudflare, Inc. All third-party product and company names are trademarks of their respective holders and are used solely for nominative compatibility identification.

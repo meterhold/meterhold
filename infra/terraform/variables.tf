@@ -68,7 +68,7 @@ variable "shared_key_secret_arn" {
 }
 
 variable "control_plane_event_bus_arn" {
-  description = "Optional Pro control-plane bus. Null leaves the extra PutEvents grant off."
+  description = "Optional secondary EventBridge bus ARN (for example, an in-organization FinOps hub bus). Null leaves the extra PutEvents grant off."
   type        = string
   default     = null
   nullable    = true
