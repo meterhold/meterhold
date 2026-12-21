@@ -23,13 +23,24 @@ function event(partial: HttpEvent): HttpEvent {
   };
 }
 
-function gate(options?: { sharedKey?: string; hard?: number; now?: Date }) {
+function gate(options?: {
+  sharedKey?: string;
+  hard?: number;
+  now?: Date;
+  trustBaggageHeaders?: boolean;
+}) {
   const clock = { current: options?.now ?? new Date("2026-12-17T00:00:00.000Z") };
+  let seq = 0;
   const repo = new InMemoryBudgetRepository({
     defaultHardCapMicroUsd: options?.hard ?? 1_000_000,
     rateCard,
     clock: { now: () => clock.current },
-    ids: { newReservationId: () => "res_handler" },
+    ids: {
+      newReservationId: () => {
+        seq += 1;
+        return seq === 1 ? "res_handler" : `res_handler_${seq}`;
+      },
+    },
   });
   const published: string[] = [];
   const handler = createHandler({
@@ -40,6 +51,9 @@ function gate(options?: { sharedKey?: string; hard?: number; now?: Date }) {
       },
     },
     ...(options?.sharedKey ? { sharedKey: options.sharedKey } : {}),
+    ...(options?.trustBaggageHeaders === undefined
+      ? {}
+      : { trustBaggageHeaders: options.trustBaggageHeaders }),
     now: () => clock.current,
   });
   return { handler, repo, clock, published };
@@ -56,7 +70,7 @@ describe("lambda handler", () => {
       }),
     );
     expect(health.statusCode).toBe(200);
-    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.3.1" });
+    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.4.0" });
     expect(health.headers["server-timing"]).toMatch(/^meterhold;dur=\d+\.\d$/);
   });
 
@@ -250,6 +264,167 @@ describe("lambda handler", () => {
       }),
     );
     expect(fat.statusCode).toBe(413);
+  });
+
+  it("enforces authentication strictly before W3C baggage parsing on POST /v1/reserve", async () => {
+    const { handler } = gate({ sharedKey: "top-secret", trustBaggageHeaders: true });
+    const missingKey = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { baggage: "meterhold-root-cap=not-an-integer,meterhold-broken" },
+        body: JSON.stringify({ tenantId: "acme", model: "flagship", maxOutputTokens: 1, estMicroUsd: 10 }),
+      }),
+    );
+    expect(missingKey.statusCode).toBe(401);
+    expect(JSON.parse(missingKey.body)).toEqual({ error: "UNAUTHORIZED" });
+
+    const wrongKey = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: {
+          "x-meterhold-key": "wrong-secret",
+          Baggage: "meterhold-tenant=other,meterhold-root-cap=bad",
+        },
+        body: JSON.stringify({ tenantId: "acme", model: "flagship", maxOutputTokens: 1, estMicroUsd: 10 }),
+      }),
+    );
+    expect(wrongKey.statusCode).toBe(401);
+    expect(JSON.parse(wrongKey.body)).toEqual({ error: "UNAUTHORIZED" });
+  });
+
+  it("rejects conflicting or malformed baggage by default without hydrating root run fields", async () => {
+    const { handler } = gate();
+    const conflict = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { baggage: "meterhold-tenant=other" },
+        body: JSON.stringify({ tenantId: "acme", model: "flagship", maxOutputTokens: 1, estMicroUsd: 10 }),
+      }),
+    );
+    expect(conflict.statusCode).toBe(400);
+    expect(JSON.parse(conflict.body)).toEqual({
+      error: "VALIDATION_ERROR",
+      message: "baggage meterhold-tenant conflicts with body.tenantId",
+    });
+
+    const malformed = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { Baggage: "meterhold-root-cap=NaN" },
+        body: JSON.stringify({ tenantId: "acme", model: "flagship", maxOutputTokens: 1, estMicroUsd: 10 }),
+      }),
+    );
+    expect(malformed.statusCode).toBe(400);
+    expect(JSON.parse(malformed.body)).toMatchObject({ error: "VALIDATION_ERROR" });
+
+    const first = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { baggage: "meterhold-root-run=r1,meterhold-root-cap=50000" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 30_000,
+        }),
+      }),
+    );
+    expect(first.statusCode).toBe(200);
+    expect(JSON.parse(first.body)).toMatchObject({ tenantId: "acme", tenantStatus: "ACTIVE" });
+
+    const second = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { baggage: "meterhold-root-run=r1,meterhold-root-cap=50000" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 30_000,
+        }),
+      }),
+    );
+    expect(second.statusCode).toBe(200);
+  });
+
+  it("hydrates omitted root run fields when trustBaggageHeaders is true and returns tenantStatus on 200", async () => {
+    const { handler, repo } = gate({ trustBaggageHeaders: true });
+
+    const childOne = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { Baggage: "meterhold-root-run=r1,meterhold-root-cap=50000" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 30_000,
+          runId: "child-1",
+          runHardCapMicroUsd: 100_000,
+        }),
+      }),
+    );
+    expect(childOne.statusCode).toBe(200);
+    expect(JSON.parse(childOne.body)).toMatchObject({
+      tenantId: "acme",
+      estMicroUsd: 30_000,
+      tenantStatus: "ACTIVE",
+    });
+
+    const childTwo = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { baggage: "meterhold-root-run=r1,meterhold-root-cap=50000" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 30_000,
+          runId: "child-2",
+          runHardCapMicroUsd: 100_000,
+        }),
+      }),
+    );
+    expect(childTwo.statusCode).toBe(429);
+    expect(JSON.parse(childTwo.body)).toMatchObject({
+      error: "RUN_BUDGET_EXCEEDED",
+      scope: "root_run",
+      rootRunId: "r1",
+      hardCapMicroUsd: 50_000,
+    });
+
+    const existingCap = repo.debugState().caps.get(capMapKey("acme", "2026-12"));
+    if (!existingCap) throw new Error("expected acme cap record");
+    repo.debugState().caps.set(capMapKey("acme", "2026-12"), {
+      ...existingCap,
+      status: "THROTTLED",
+    });
+
+    const throttled = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 1_000,
+        }),
+      }),
+    );
+    expect(throttled.statusCode).toBe(200);
+    expect(JSON.parse(throttled.body)).toMatchObject({
+      tenantId: "acme",
+      tenantStatus: "THROTTLED",
+    });
   });
 });
 

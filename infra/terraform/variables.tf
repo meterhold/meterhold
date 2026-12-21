@@ -115,3 +115,15 @@ variable "function_url_principal" {
   default     = null
   nullable    = true
 }
+
+variable "enable_ledger_stream" {
+  description = "Enable DynamoDB Streams (NEW_AND_OLD_IMAGES) on the MeterHold table for downstream ledger consumers."
+  type        = bool
+  default     = false
+}
+
+variable "trust_baggage_headers" {
+  description = "Allow opt-in W3C baggage headers (meterhold-root-run and meterhold-root-cap) to hydrate omitted root-run caps on POST /v1/reserve."
+  type        = bool
+  default     = false
+}

@@ -4,7 +4,7 @@ import { createHandler, type HandlerDeps } from "./handler.js";
 import type { HttpEvent, HttpResponse } from "./types.js";
 
 export const PACKAGE_NAME = "@meterhold/lambda-api";
-export { createHandler, sharedKeysMatch, SERVICE_VERSION } from "./handler.js";
+export { createHandler, sharedKeysMatch, SERVICE_VERSION, type HandlerDeps, type HandlerResponse } from "./handler.js";
 export { route, MAX_BODY_BYTES, MAX_ENCODED_BODY_CHARS } from "./router.js";
 
 let runtime: Promise<ReturnType<typeof createHandler>> | undefined;
@@ -48,6 +48,7 @@ async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
     repo,
     bus,
     ...(sharedKey ? { sharedKey } : {}),
+    trustBaggageHeaders: process.env.TRUST_BAGGAGE_HEADERS === "true",
   };
   return createHandler(deps);
 }

@@ -1,8 +1,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { BudgetRepositoryPort, DomainEvent, EventBusPort, ReserveSuccess } from "@meterhold/core";
+import {
+  resolveReserveBaggage,
+  type BudgetRepositoryPort,
+  type DomainEvent,
+  type EventBusPort,
+  type ReserveSuccess,
+} from "@meterhold/core";
 import { header, route, type HttpEvent } from "./router.js";
 
-export const SERVICE_VERSION = "0.3.1";
+export const SERVICE_VERSION = "0.4.0";
 
 export interface HandlerResponse {
   statusCode: number;
@@ -14,6 +20,7 @@ export interface HandlerDeps {
   repo: BudgetRepositoryPort;
   bus?: EventBusPort;
   sharedKey?: string;
+  trustBaggageHeaders?: boolean;
   now?: () => Date;
 }
 
@@ -60,7 +67,13 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
     return json(status.httpStatus, status.body);
   }
   if (routed.kind === "reserve") {
-    const result = await deps.repo.reserve(routed.body);
+    const baggageResolved = resolveReserveBaggage(routed.body, header(event, "baggage"), {
+      trustBaggageHeaders: deps.trustBaggageHeaders === true,
+    });
+    if (!baggageResolved.ok) {
+      return json(400, { error: "VALIDATION_ERROR", message: baggageResolved.issue });
+    }
+    const result = await deps.repo.reserve(baggageResolved.body);
     await publish(deps.bus, result.events);
     if (!result.ok) return json(result.httpStatus, result.body);
     return json(200, reservePayload(result));
@@ -79,6 +92,7 @@ function reservePayload(result: ReserveSuccess): Record<string, unknown> {
     approvedModel: result.approvedModel,
     estMicroUsd: result.estMicroUsd,
     downgraded: result.downgraded,
+    ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
     expiresAt: result.expiresAt,
     idempotent: result.idempotent,
     ...(result.decision === undefined ? {} : { decision: result.decision }),

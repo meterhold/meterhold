@@ -22,3 +22,8 @@ output "function_url" {
   description = "Function URL when ingress_type is function_url."
   value       = var.ingress_type == "function_url" ? aws_lambda_function_url.api[0].function_url : null
 }
+
+output "table_stream_arn" {
+  description = "DynamoDB Streams ARN (NEW_AND_OLD_IMAGES) when enable_ledger_stream is true."
+  value       = var.enable_ledger_stream ? aws_dynamodb_table.cap_table.stream_arn : null
+}

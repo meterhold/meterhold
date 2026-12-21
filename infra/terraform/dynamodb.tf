@@ -1,8 +1,10 @@
 resource "aws_dynamodb_table" "cap_table" {
-  name         = "${var.name_prefix}-${var.environment}"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "PK"
-  range_key    = "SK"
+  name             = "${var.name_prefix}-${var.environment}"
+  billing_mode     = "PAY_PER_REQUEST"
+  hash_key         = "PK"
+  range_key        = "SK"
+  stream_enabled   = var.enable_ledger_stream
+  stream_view_type = var.enable_ledger_stream ? "NEW_AND_OLD_IMAGES" : null
 
   attribute {
     name = "PK"

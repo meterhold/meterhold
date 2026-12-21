@@ -34,6 +34,7 @@ resource "aws_lambda_function" "api" {
       METERHOLD_SHARED_KEY_SECRET_ARN = var.shared_key_secret_arn == null ? "" : var.shared_key_secret_arn
       RATE_CARD_JSON                  = var.rate_card_json == null ? "" : var.rate_card_json
       TENANT_CAPS_JSON                = var.tenant_caps_json == null ? "" : var.tenant_caps_json
+      TRUST_BAGGAGE_HEADERS           = var.trust_baggage_headers ? "true" : "false"
     }
   }
 

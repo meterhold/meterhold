@@ -1,0 +1,602 @@
+openapi: "3.1.0"
+jsonSchemaDialect: "https://spec.openapis.org/oas/3.1/dialect/base"
+info:
+  title: "MeterHold Budget Enforcement API"
+  version: "0.4.0"
+  summary: "In-VPC B2B margin and budget enforcement engine for LLM and tool actions."
+  description: |
+    MeterHold enforces atomic two-phase budget reservations and settlements over a single DynamoDB table.
+    Supports AWS IAM SigV4 (API Gateway HTTP API or Lambda Function URL), constant-time x-meterhold-key
+    shared-secret verification, reconciling cost-category buckets, configurable reservation lease TTLs,
+    late-settlement expiry auditing, and opt-in W3C baggage root-run propagation.
+  license:
+    name: "MIT"
+    identifier: "MIT"
+
+servers:
+  - url: "https://{endpoint}"
+    description: "MeterHold API Gateway HTTP API or Lambda Function URL endpoint"
+    variables:
+      endpoint:
+        default: "api.meterhold.internal"
+
+security:
+  - SigV4Auth: []
+  - SharedKeyAuth: []
+  - SigV4Auth: []
+    SharedKeyAuth: []
+
+paths:
+  /health:
+    get:
+      operationId: "getHealth"
+      summary: "Unauthenticated liveness and version check"
+      security: []
+      responses:
+        "200":
+          description: "Service health and deployed version"
+          headers:
+            server-timing:
+              $ref: "#/components/headers/ServerTiming"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /v1/tenants/{tenantId}/status:
+    get:
+      operationId: "getTenantStatus"
+      summary: "Inspect monthly cap, spend, holds, reconciling cost buckets, and denial counters for a tenant"
+      parameters:
+        - name: "tenantId"
+          in: "path"
+          required: true
+          description: "Tenant identifier (1-128 ASCII letters, digits, _, ., :, or -)"
+          schema:
+            $ref: "#/components/schemas/Identifier"
+        - name: "period"
+          in: "query"
+          required: false
+          description: "UTC billing month in YYYY-MM format (defaults to current UTC month)"
+          schema:
+            $ref: "#/components/schemas/BillingPeriod"
+      responses:
+        "200":
+          description: "Current tenant budget state for the requested billing period"
+          headers:
+            server-timing:
+              $ref: "#/components/headers/ServerTiming"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantStatusResponse"
+        "400":
+          description: "Invalid tenantId or period parameter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: "Missing or invalid authentication credentials"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: "No cap record found for the tenant and billing period"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: "Unexpected repository error"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/reserve:
+    post:
+      operationId: "reserveBudget"
+      summary: "Atomically place a pre-execution budget hold for an LLM call or tool action"
+      parameters:
+        - $ref: "#/components/parameters/BaggageHeader"
+      requestBody:
+        required: true
+        description: "JSON reserve payload (maximum 16,384 decoded UTF-8 bytes)"
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReserveRequest"
+      responses:
+        "200":
+          description: "Budget hold placed (or idempotent/deduped replay returned)"
+          headers:
+            server-timing:
+              $ref: "#/components/headers/ServerTiming"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReserveResponse"
+        "400":
+          description: "Validation failure, unknown model, or malformed/conflicting W3C baggage header"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: "Missing or invalid authentication credentials (checked strictly before baggage parsing)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: "Tenant cap not found and default hard cap is zero"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: "Idempotency key payload mismatch or action dedupe lease currently in flight"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: "Request body exceeds 16,384 UTF-8 bytes (or 21,848 base64 characters)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: "Monthly cap, run/root-run cap, loop detector, or frozen tenant policy denied the request"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: "Unexpected repository error"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/settle:
+    post:
+      operationId: "settleReservation"
+      summary: "Reconcile an open or expired reservation with actual usage or cancellation"
+      requestBody:
+        required: true
+        description: "JSON settle payload (maximum 16,384 decoded UTF-8 bytes)"
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SettleRequest"
+      responses:
+        "200":
+          description: "Reservation settled or cancelled and immutable ledger entry recorded"
+          headers:
+            server-timing:
+              $ref: "#/components/headers/ServerTiming"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SettleResponse"
+        "400":
+          description: "Validation failure or unknown model during token-based settlement"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: "Missing or invalid authentication credentials"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: "Reservation ID does not exist"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: "Request body exceeds 16,384 UTF-8 bytes (or 21,848 base64 characters)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: "Unexpected ledger or state transition failure"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  securitySchemes:
+    SigV4Auth:
+      type: "apiKey"
+      name: "Authorization"
+      in: "header"
+      description: "AWS IAM SigV4 authorization for API Gateway HTTP API (execute-api) or Lambda Function URL (lambda)."
+      x-amazon-apigateway-authtype: "awsSigv4"
+    SharedKeyAuth:
+      type: "apiKey"
+      name: "x-meterhold-key"
+      in: "header"
+      description: "Shared key compared in constant time via SHA-256 when METERHOLD_SHARED_KEY_SECRET_ARN is configured."
+
+  headers:
+    ServerTiming:
+      description: "Handler execution duration metric (for example, meterhold;dur=1.4)"
+      schema:
+        type: "string"
+
+  parameters:
+    BaggageHeader:
+      name: "baggage"
+      in: "header"
+      required: false
+      description: |
+        W3C Baggage header inspecting meterhold-tenant, meterhold-root-run, and meterhold-root-cap.
+        Evaluated strictly after authentication. Malformed meterhold-* members or conflicts with
+        JSON body fields always return 400 VALIDATION_ERROR. Omitted rootRunId and maxRootRunMicroUsd
+        fields are hydrated from baggage only when TRUST_BAGGAGE_HEADERS=true.
+      schema:
+        type: "string"
+
+  schemas:
+    Identifier:
+      type: "string"
+      pattern: "^[a-zA-Z0-9_.:-]{1,128}$"
+      minLength: 1
+      maxLength: 128
+
+    BillingPeriod:
+      type: "string"
+      pattern: "^\\d{4}-\\d{2}$"
+
+    TokenCount:
+      type: "integer"
+      minimum: 0
+      maximum: 100000000
+
+    MicroUsd:
+      type: "integer"
+      minimum: 0
+
+    CostCategory:
+      type: "string"
+      enum: ["COGS", "R_AND_D", "EVAL"]
+      description: "Financial cost bucket credited upon COMPLETED settlement; omitted category reconciles to unclassifiedSpentMicroUsd."
+
+    TenantStatus:
+      type: "string"
+      enum: ["ACTIVE", "THROTTLED", "FROZEN"]
+
+    ActiveTenantStatus:
+      type: "string"
+      enum: ["ACTIVE", "THROTTLED"]
+
+    MeterHoldErrorCode:
+      type: "string"
+      enum:
+        - "UNKNOWN_MODEL"
+        - "VALIDATION_ERROR"
+        - "UNAUTHORIZED"
+        - "TENANT_CAP_NOT_FOUND"
+        - "RESERVATION_NOT_FOUND"
+        - "IDEMPOTENCY_CONFLICT"
+        - "PAYLOAD_TOO_LARGE"
+        - "BUDGET_EXCEEDED"
+        - "RUN_BUDGET_EXCEEDED"
+        - "LOOP_DETECTED"
+        - "TENANT_FROZEN"
+        - "IN_FLIGHT_CONFLICT"
+        - "INTERNAL"
+
+    HealthResponse:
+      type: "object"
+      additionalProperties: false
+      required: ["ok", "service", "version"]
+      properties:
+        ok:
+          type: "boolean"
+          const: true
+        service:
+          type: "string"
+          const: "meterhold"
+        version:
+          type: "string"
+          example: "0.4.0"
+
+    ActionIdempotencyOptions:
+      type: "object"
+      additionalProperties: false
+      properties:
+        mode:
+          type: "string"
+          enum: ["off", "step", "run"]
+        stepKey:
+          $ref: "#/components/schemas/Identifier"
+        leaseTtlSeconds:
+          type: "integer"
+          minimum: 1
+          maximum: 3600
+        receiptTtlSeconds:
+          type: "integer"
+          minimum: 60
+          maximum: 604800
+
+    ReserveRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["tenantId"]
+      properties:
+        tenantId:
+          $ref: "#/components/schemas/Identifier"
+        kind:
+          type: "string"
+          enum: ["llm", "action"]
+          default: "llm"
+        actionName:
+          $ref: "#/components/schemas/Identifier"
+        model:
+          $ref: "#/components/schemas/Identifier"
+        maxOutputTokens:
+          $ref: "#/components/schemas/TokenCount"
+        maxTokens:
+          $ref: "#/components/schemas/TokenCount"
+        estimatedInputTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        cacheReadTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        cacheWriteTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        reasoningTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        estMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        idempotencyKey:
+          $ref: "#/components/schemas/Identifier"
+        runId:
+          $ref: "#/components/schemas/Identifier"
+        runHardCapMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        stepFingerprint:
+          type: "string"
+          pattern: "^[a-fA-F0-9]{16,64}$"
+        maxIdenticalStepRepeats:
+          type: "integer"
+          minimum: 2
+          maximum: 10
+          default: 3
+        rootRunId:
+          $ref: "#/components/schemas/Identifier"
+        maxRootRunMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        actionId:
+          $ref: "#/components/schemas/Identifier"
+        toolVendor:
+          $ref: "#/components/schemas/Identifier"
+        args:
+          description: "Canonicalizable JSON tool arguments used for deterministic action deduplication."
+        costCategory:
+          $ref: "#/components/schemas/CostCategory"
+        leaseTtlSeconds:
+          type: "integer"
+          minimum: 60
+          maximum: 900
+          default: 900
+          description: "Open reservation lease TTL in seconds (60-900, default 900) before automatic reclamation."
+        idempotency:
+          $ref: "#/components/schemas/ActionIdempotencyOptions"
+
+    ReserveResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "reservationId"
+        - "tenantId"
+        - "period"
+        - "requestedModel"
+        - "approvedModel"
+        - "estMicroUsd"
+        - "downgraded"
+        - "expiresAt"
+        - "idempotent"
+      properties:
+        reservationId:
+          $ref: "#/components/schemas/Identifier"
+        tenantId:
+          $ref: "#/components/schemas/Identifier"
+        period:
+          $ref: "#/components/schemas/BillingPeriod"
+        requestedModel:
+          $ref: "#/components/schemas/Identifier"
+        approvedModel:
+          $ref: "#/components/schemas/Identifier"
+        estMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        downgraded:
+          type: "boolean"
+        tenantStatus:
+          $ref: "#/components/schemas/ActiveTenantStatus"
+        expiresAt:
+          type: "string"
+          format: "date-time"
+        idempotent:
+          type: "boolean"
+        decision:
+          type: "string"
+          enum: ["DEDUPED_REPLAY"]
+        chargedMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        preventedMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        cachedReceipt:
+          type: "object"
+          additionalProperties: true
+
+    SettleRequest:
+      type: "object"
+      additionalProperties: false
+      required: ["reservationId"]
+      properties:
+        reservationId:
+          $ref: "#/components/schemas/Identifier"
+        inputTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        outputTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        cacheReadTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        cacheWriteTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        reasoningTokens:
+          $ref: "#/components/schemas/TokenCount"
+          default: 0
+        actualMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        outcome:
+          type: "string"
+          enum: ["COMPLETED", "CANCELLED", "FAILED_RETRYABLE"]
+          default: "COMPLETED"
+        receiptSummary:
+          type: "string"
+          maxLength: 65536
+          description: "Optional settlement summary persisted (UTF-8 bounded to 1,024 bytes) on reservation, ledger, and dedupe records."
+        isSalvageTurn:
+          type: "boolean"
+        maxExpectedLoopSteps:
+          type: "integer"
+          minimum: 1
+          maximum: 100
+        salvageTriggerStep:
+          type: "integer"
+          minimum: 1
+          maximum: 100
+        preSalvageStepEstMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+
+    SettlementReceipt:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "reservationId"
+        - "tenantId"
+        - "period"
+        - "requestedModel"
+        - "approvedModel"
+        - "actualMicroUsd"
+        - "settledAt"
+      properties:
+        reservationId:
+          $ref: "#/components/schemas/Identifier"
+        tenantId:
+          $ref: "#/components/schemas/Identifier"
+        period:
+          $ref: "#/components/schemas/BillingPeriod"
+        requestedModel:
+          $ref: "#/components/schemas/Identifier"
+        approvedModel:
+          $ref: "#/components/schemas/Identifier"
+        actualMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        settledAt:
+          type: "string"
+          format: "date-time"
+        costCategory:
+          $ref: "#/components/schemas/CostCategory"
+        settledAfterExpiry:
+          type: "boolean"
+          description: "True when settlement arrived after the reservation lease expired and was reclaimed."
+        schema:
+          type: "string"
+          const: "compositelogic.meterhold.receipt.v1"
+        fallbackSavingsMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        estimatedLoopSavingsMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        preventedMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+
+    SettleResponse:
+      type: "object"
+      additionalProperties: false
+      required: ["status", "idempotent", "receipt"]
+      properties:
+        status:
+          type: "string"
+          enum: ["SETTLED", "CANCELLED"]
+        idempotent:
+          type: "boolean"
+        receipt:
+          $ref: "#/components/schemas/SettlementReceipt"
+
+    TenantStatusResponse:
+      type: "object"
+      additionalProperties: false
+      required:
+        - "tenantId"
+        - "period"
+        - "hardCapMicroUsd"
+        - "spentMicroUsd"
+        - "reservedMicroUsd"
+        - "remainingMicroUsd"
+        - "status"
+      properties:
+        tenantId:
+          $ref: "#/components/schemas/Identifier"
+        period:
+          $ref: "#/components/schemas/BillingPeriod"
+        hardCapMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        spentMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        reservedMicroUsd:
+          type: "integer"
+        remainingMicroUsd:
+          type: "integer"
+        status:
+          $ref: "#/components/schemas/TenantStatus"
+        fallbackModel:
+          $ref: "#/components/schemas/Identifier"
+        preventedMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        blockedBurstMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        deniedRequestsCount:
+          type: "integer"
+          minimum: 0
+        cogsSpentMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        rndSpentMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        evalSpentMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        unclassifiedSpentMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+
+    ErrorResponse:
+      type: "object"
+      additionalProperties: true
+      required: ["error"]
+      properties:
+        error:
+          $ref: "#/components/schemas/MeterHoldErrorCode"
+        message:
+          type: "string"
+        issues:
+          type: "array"
+          items:
+            type: "string"
