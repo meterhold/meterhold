@@ -31,3 +31,26 @@ export {
   type SdkRateCard,
   type SdkRateCardEntry,
 } from "./default-rate-card.generated.js";
+export {
+  RunTranche,
+  serializeTrancheSummary,
+  type TrancheConfig,
+  type TrancheHoldActionInput,
+  type TrancheHoldActionResult,
+  type TrancheStepRequest,
+  type TrancheSummaryV1,
+} from "./tranche.js";
+export {
+  DEFAULT_MAX_REFILLS,
+  DEFAULT_TRANCHE_LEASE_TTL_SECONDS,
+  DEFAULT_TRANCHE_MAX_MICRO_USD,
+  TRANCHE_SUMMARY_MAX_BYTES,
+  ceilSdkMicroUsd,
+  estimateSdkMicroUsd,
+  lookupSdkRate,
+  mergeSdkRateCards,
+  quoteSdkModelTokens,
+  scaleSdkLongContext,
+  totalSdkContextInputTokens,
+  type SdkTokenCounts,
+} from "./tranche-pricing.js";

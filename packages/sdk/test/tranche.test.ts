@@ -1,0 +1,1125 @@
+import { describe, expect, it } from "vitest";
+import {
+  InMemoryBudgetRepository,
+  capMapKey,
+  ceilMicroUsd,
+  periodOf,
+  runMapKey,
+} from "@meterhold/core";
+import { meterholdMiddleware } from "../src/ai/index.js";
+import {
+  DEFAULT_RATE_CARD,
+  MeterHoldClient,
+  MeterHoldDeniedError,
+  MeterHoldUnavailableError,
+  hashStep,
+  type MeterHoldTransport,
+  type ReserveBody,
+  type ReserveResponse,
+  type SettlementReceipt,
+  type TrancheSummaryV1,
+} from "../src/index.js";
+
+interface TransportHistory {
+  reserves: ReserveBody[];
+  settles: Record<string, unknown>[];
+}
+
+function createRepoHarness(options?: {
+  now?: () => Date;
+  defaultHardCapMicroUsd?: number;
+  tenantCaps?: Record<string, { hardCapMicroUsd: number; fallbackModel?: string }>;
+  failSettleAttempt?: number;
+}) {
+  const nowFn = options?.now ?? (() => new Date("2026-12-22T00:00:00.000Z"));
+  const repo = new InMemoryBudgetRepository({
+    clock: { now: nowFn },
+    defaultHardCapMicroUsd: options?.defaultHardCapMicroUsd ?? 5_000_000,
+    ...(options?.tenantCaps === undefined ? {} : { tenantCaps: options.tenantCaps }),
+  });
+  const history: TransportHistory = { reserves: [], settles: [] };
+  let settleAttempt = 0;
+
+  const transport: MeterHoldTransport = {
+    async reserve(body) {
+      history.reserves.push(structuredClone(body));
+      const result = await repo.reserve(body);
+      if (!result.ok) {
+        return {
+          ok: false,
+          code: result.error,
+          status: result.httpStatus,
+          body: result.body,
+        };
+      }
+      const value: ReserveResponse = {
+        reservationId: result.reservationId,
+        tenantId: result.tenantId,
+        period: result.period,
+        requestedModel: result.requestedModel,
+        approvedModel: result.approvedModel,
+        estMicroUsd: result.estMicroUsd,
+        downgraded: result.downgraded,
+        ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
+        expiresAt: result.expiresAt,
+        idempotent: result.idempotent,
+      };
+      return { ok: true, value };
+    },
+    async settle(body) {
+      settleAttempt += 1;
+      history.settles.push(structuredClone(body));
+      if (options?.failSettleAttempt !== undefined && settleAttempt === options.failSettleAttempt) {
+        return {
+          ok: false,
+          code: "UNAVAILABLE",
+          status: 503,
+          body: { error: "UNAVAILABLE", transient: true },
+        };
+      }
+      const result = await repo.settle(body);
+      if (!result.ok) {
+        return {
+          ok: false,
+          code: result.error,
+          status: result.httpStatus,
+          body: result.body,
+        };
+      }
+      return { ok: true, value: result.receipt };
+    },
+  };
+
+  const client = new MeterHoldClient({ transport });
+  return { repo, client, transport, history };
+}
+
+describe("RunTranche", () => {
+  describe("Group 1: heterogeneous LLM + holdAction + >200K cached turn in 1 reserve + 1 settle", () => {
+    it("collapses 5 heterogeneous steps into 1 block reserve and 1 settle with meterhold.tranche.v1 receiptSummary", async () => {
+      const { repo, client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-5step",
+        runHardCapMicroUsd: 600_000,
+        rootRunId: "root-5step",
+        maxRootRunMicroUsd: 1_000_000,
+        costCategory: "COGS",
+      });
+
+      // Step 1: gpt-5.2
+      const s1 = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estimatedInputTokens: 2_000,
+          maxOutputTokens: 400,
+        },
+        async (view) => {
+          expect(view.approvedModel).toBe("gpt-5.2");
+          expect(view.downgraded).toBe(false);
+          return { output: "plan", inputTokens: 1_500, outputTokens: 300 };
+        },
+      );
+      expect(s1.output).toBe("plan");
+
+      // Step 2: regional Bedrock prefix stripping (us.anthropic.claude-sonnet-4-5)
+      const s2 = await tranche.withStep(
+        {
+          model: "us.anthropic.claude-sonnet-4-5",
+          estimatedInputTokens: 1_500,
+          maxOutputTokens: 300,
+        },
+        async (view) => {
+          expect(view.approvedModel).toBe("us.anthropic.claude-sonnet-4-5");
+          return { output: "draft", inputTokens: 1_000, outputTokens: 200 };
+        },
+      );
+      expect(s2.output).toBe("draft");
+
+      // Step 3: deterministic tool action hold (verify failed action releases hold with 0 charge first)
+      await expect(
+        tranche.holdAction(
+          { action: "exa.search", estMicroUsd: 50_000, retryableOnThrow: true },
+          async () => {
+            throw new Error("transient tool failure");
+          },
+        ),
+      ).rejects.toThrow("transient tool failure");
+
+      const s3 = await tranche.holdAction(
+        {
+          action: "exa.search",
+          estMicroUsd: 8_000,
+          actualMicroUsd: 5_000,
+        },
+        async () => ({ hits: 3 }),
+      );
+      expect(s3.decision).toBe("HELD");
+      expect(s3.value).toEqual({ hits: 3 });
+      expect(s3.chargedMicroUsd).toBe(5_000);
+
+      // Step 4: >200K cached long-context turn on gemini-3-pro
+      // Context input = 5_000 + 200_000 + 4_000 = 209_000 > 200_000 => 2.0x input/cache, 1.5x output/reasoning
+      const s4 = await tranche.withStep(
+        {
+          model: "gemini-3-pro",
+          estimatedInputTokens: 6_000,
+          cacheReadTokens: 200_000,
+          cacheWriteTokens: 4_000,
+          maxOutputTokens: 600,
+          reasoningTokens: 200,
+        },
+        async () => ({
+          output: "long-synthesis",
+          inputTokens: 5_000,
+          cacheReadTokens: 200_000,
+          cacheWriteTokens: 4_000,
+          outputTokens: 500,
+          reasoningTokens: 100,
+        }),
+      );
+      expect(s4.output).toBe("long-synthesis");
+
+      // Step 5: gemini-3-flash
+      const s5 = await tranche.withStep(
+        {
+          model: "gemini-3-flash",
+          estimatedInputTokens: 5_000,
+          maxOutputTokens: 1_000,
+        },
+        async () => ({ output: "verify", inputTokens: 4_000, outputTokens: 500 }),
+      );
+      expect(s5.output).toBe("verify");
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(history.reserves).toHaveLength(1);
+      expect(history.settles).toHaveLength(1);
+
+      expect(history.reserves[0]).toMatchObject({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "meterhold.tranche",
+        estMicroUsd: 250_000,
+        maxOutputTokens: 0,
+        runId: "run-5step",
+        runHardCapMicroUsd: 600_000,
+        rootRunId: "root-5step",
+        maxRootRunMicroUsd: 1_000_000,
+        costCategory: "COGS",
+        leaseTtlSeconds: 300,
+      });
+
+      const gpt52 = DEFAULT_RATE_CARD["gpt-5.2"]!;
+      const sonnet = DEFAULT_RATE_CARD["claude-sonnet-4-5"]!;
+      const geminiPro = DEFAULT_RATE_CARD["gemini-3-pro"]!;
+      const flash = DEFAULT_RATE_CARD["gemini-3-flash"]!;
+
+      const expectedS1 =
+        ceilMicroUsd(1_500, gpt52.inputMicroUsdPer1M) +
+        ceilMicroUsd(300, gpt52.outputMicroUsdPer1M);
+      const expectedS2 =
+        ceilMicroUsd(1_000, sonnet.inputMicroUsdPer1M) +
+        ceilMicroUsd(200, sonnet.outputMicroUsdPer1M);
+      const expectedS3 = 5_000;
+      const expectedS4 =
+        ceilMicroUsd(5_000, geminiPro.inputMicroUsdPer1M * 2) +
+        ceilMicroUsd(200_000, geminiPro.cacheReadMicroUsdPer1M * 2) +
+        ceilMicroUsd(4_000, geminiPro.cacheWriteMicroUsdPer1M * 2) +
+        ceilMicroUsd(500, Math.ceil(geminiPro.outputMicroUsdPer1M * 1.5)) +
+        ceilMicroUsd(100, Math.ceil(geminiPro.reasoningMicroUsdPer1M * 1.5));
+      const expectedS5 =
+        ceilMicroUsd(4_000, flash.inputMicroUsdPer1M) +
+        ceilMicroUsd(500, flash.outputMicroUsdPer1M);
+      const expectedTotal = expectedS1 + expectedS2 + expectedS3 + expectedS4 + expectedS5;
+
+      expect(receipts[0]?.actualMicroUsd).toBe(expectedTotal);
+
+      const rawSummary = history.settles[0]?.receiptSummary;
+      expect(typeof rawSummary).toBe("string");
+      expect(new TextEncoder().encode(String(rawSummary)).byteLength).toBeLessThanOrEqual(4_096);
+
+      const summary = JSON.parse(String(rawSummary)) as TrancheSummaryV1;
+      expect(summary).toEqual({
+        kind: "meterhold.tranche.v1",
+        stepsCompleted: 5,
+        downgradedSteps: 0,
+        salvaged: false,
+        models: {
+          "gpt-5.2": { calls: 1, inputTokens: 1_500, outputTokens: 300, microUsd: expectedS1 },
+          "us.anthropic.claude-sonnet-4-5": {
+            calls: 1,
+            inputTokens: 1_000,
+            outputTokens: 200,
+            microUsd: expectedS2,
+          },
+          "action:exa.search": { calls: 1, inputTokens: 0, outputTokens: 0, microUsd: expectedS3 },
+          "gemini-3-pro": {
+            calls: 1,
+            inputTokens: 5_000,
+            outputTokens: 500,
+            microUsd: expectedS4,
+          },
+          "gemini-3-flash": { calls: 1, inputTokens: 4_000, outputTokens: 500, microUsd: expectedS5 },
+        },
+      });
+
+      const db = repo.debugState();
+      const cap = db.caps.get(capMapKey("acme", "2026-12"));
+      expect(cap?.reservedMicroUsd).toBe(0);
+      expect(cap?.spentMicroUsd).toBe(expectedTotal);
+      expect(cap?.cogsSpentMicroUsd).toBe(expectedTotal);
+      expect(db.runs.get(runMapKey("acme", "run-5step"))?.reservedMicroUsd).toBe(0);
+      expect(db.runs.get(runMapKey("acme", "run-5step"))?.spentMicroUsd).toBe(expectedTotal);
+      expect(db.runs.get(runMapKey("acme", "root-5step"))?.reservedMicroUsd).toBe(0);
+      expect(db.runs.get(runMapKey("acme", "root-5step"))?.spentMicroUsd).toBe(expectedTotal);
+    });
+
+    it("fails closed with 400 UNKNOWN_MODEL without hitting the backend and merges client/tranche rateCards safely", async () => {
+      const { transport } = createRepoHarness();
+      let backendCalls = 0;
+      const client = new MeterHoldClient({
+        rateCard: {
+          "custom-client-model": {
+            inputMicroUsdPer1M: 1_000_000,
+            outputMicroUsdPer1M: 2_000_000,
+            cacheReadMicroUsdPer1M: 0,
+            cacheWriteMicroUsdPer1M: 0,
+            reasoningMicroUsdPer1M: 0,
+          },
+        },
+        transport: {
+          async reserve(body) {
+            backendCalls += 1;
+            return transport.reserve(body);
+          },
+          async settle(body) {
+            backendCalls += 1;
+            return transport.settle(body);
+          },
+        },
+      });
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-unknown",
+        runHardCapMicroUsd: 100_000,
+        rateCard: {
+          "custom-client-model": {
+            inputMicroUsdPer1M: 500_000,
+            outputMicroUsdPer1M: 1_000_000,
+            cacheReadMicroUsdPer1M: 0,
+            cacheWriteMicroUsdPer1M: 0,
+            reasoningMicroUsdPer1M: 0,
+          },
+        },
+      });
+
+      let unknownError: unknown;
+      try {
+        await tranche.withStep({ model: "missing-model-v9", maxOutputTokens: 100 }, async () => ({
+          output: "never",
+        }));
+      } catch (err) {
+        unknownError = err;
+      }
+      expect(unknownError).toBeInstanceOf(MeterHoldDeniedError);
+      expect(unknownError).toMatchObject({
+        name: "MeterHoldDeniedError",
+        code: "UNKNOWN_MODEL",
+        status: 400,
+        body: { error: "UNKNOWN_MODEL", model: "missing-model-v9" },
+      });
+
+      await expect(
+        tranche.withStep({ model: "toString", maxOutputTokens: 100 }, async () => ({
+          output: "never",
+        })),
+      ).rejects.toMatchObject({
+        code: "UNKNOWN_MODEL",
+        status: 400,
+      });
+
+      expect(backendCalls).toBe(0);
+
+      // Tranche rateCard overrides client rateCard
+      await tranche.withStep(
+        { model: "custom-client-model", estimatedInputTokens: 1_000, maxOutputTokens: 1_000 },
+        async () => ({ output: "ok", inputTokens: 1_000, outputTokens: 1_000 }),
+      );
+      const receipts = await tranche.close();
+      expect(receipts[0]?.actualMicroUsd).toBe(1_500);
+    });
+
+    it("bounds final-block receiptSummary JSON within 4,096 UTF-8 bytes even with 150 distinct dynamic models", async () => {
+      const { client, history } = createRepoHarness();
+      const dynamicCard: Record<
+        string,
+        {
+          inputMicroUsdPer1M: number;
+          outputMicroUsdPer1M: number;
+          cacheReadMicroUsdPer1M: number;
+          cacheWriteMicroUsdPer1M: number;
+          reasoningMicroUsdPer1M: number;
+        }
+      > = {};
+      for (let i = 0; i < 150; i += 1) {
+        dynamicCard[`custom.tenant.department.workflow.specialist-model-variant-${i}`] = {
+          inputMicroUsdPer1M: 100_000,
+          outputMicroUsdPer1M: 100_000,
+          cacheReadMicroUsdPer1M: 0,
+          cacheWriteMicroUsdPer1M: 0,
+          reasoningMicroUsdPer1M: 0,
+        };
+      }
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-4kb-bound",
+        runHardCapMicroUsd: 500_000,
+        trancheMicroUsd: 500_000,
+        maxUnflushedMicroUsd: 500_000,
+        rateCard: dynamicCard,
+      });
+
+      for (let i = 0; i < 150; i += 1) {
+        await tranche.withStep(
+          {
+            model: `custom.tenant.department.workflow.specialist-model-variant-${i}`,
+            estimatedInputTokens: 100,
+            maxOutputTokens: 100,
+          },
+          async () => ({ output: i, inputTokens: 100, outputTokens: 100 }),
+        );
+      }
+
+      await tranche.close();
+      expect(history.settles).toHaveLength(1);
+      const rawSummary = String(history.settles[0]?.receiptSummary);
+      expect(new TextEncoder().encode(rawSummary).byteLength).toBeLessThanOrEqual(4_096);
+      const parsed = JSON.parse(rawSummary) as TrancheSummaryV1;
+      expect(parsed.kind).toBe("meterhold.tranche.v1");
+      expect(parsed.stepsCompleted).toBe(150);
+      const totalCallsInSummary = Object.values(parsed.models).reduce((s, m) => s + m.calls, 0);
+      expect(totalCallsInSummary).toBe(150);
+    });
+  });
+
+  describe("Group 2: Promise.all single-flight refill serialization + 429 BUDGET_EXCEEDED block-shrink", () => {
+    it("serializes refills across concurrent Promise.all steps without deadlocking parallel user callbacks", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-concurrent",
+        runHardCapMicroUsd: 300_000,
+        trancheMicroUsd: 100_000,
+        maxUnflushedMicroUsd: 500_000,
+      });
+
+      // All 4 callbacks must overlap concurrently before any resolves, proving fn(view) runs outside the mutex.
+      let entered = 0;
+      let releaseAll!: () => void;
+      const allEntered = new Promise<void>((resolve) => {
+        releaseAll = resolve;
+      });
+
+      // Each step estimates 40_000 microUsd:
+      // Steps 1 & 2 fit in Block #1 (100_000); Steps 3 & 4 share single-flight refill Block #2 (100_000).
+      const results = await Promise.all(
+        [1, 2, 3, 4].map((idx) =>
+          tranche.withStep(
+            {
+              model: "gpt-5.2",
+              estMicroUsd: 40_000,
+              maxOutputTokens: 1_000,
+            },
+            async () => {
+              entered += 1;
+              if (entered === 4) releaseAll();
+              await allEntered;
+              return { output: `step-${idx}`, actualMicroUsd: 25_000 };
+            },
+          ),
+        ),
+      );
+
+      expect(results.map((r) => r.output)).toEqual(["step-1", "step-2", "step-3", "step-4"]);
+      // Exactly 2 block reservations (not 4!), proving single-flight refill deduplication
+      expect(history.reserves).toHaveLength(2);
+
+      const receipts = await tranche.close();
+      expect(receipts.reduce((sum, r) => sum + r.actualMicroUsd, 0)).toBe(100_000);
+    });
+
+    it("shrinks block reservation once on 429 BUDGET_EXCEEDED when remaining tenant headroom fits the step", async () => {
+      const { client, history } = createRepoHarness({
+        tenantCaps: {
+          acme: { hardCapMicroUsd: 80_000 },
+        },
+      });
+
+      // Default trancheMicroUsd is min(250_000, 500_000) = 250_000, but tenant only has 80_000 monthly cap!
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-shrink",
+        runHardCapMicroUsd: 500_000,
+      });
+
+      // Step needs 30_000 <= 80_000 => initial 250_000 reserve gets 429, shrinks once to 80_000 and succeeds!
+      const ok = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estMicroUsd: 30_000,
+          maxOutputTokens: 1_000,
+        },
+        async () => ({ output: "shrunk-ok", actualMicroUsd: 25_000 }),
+      );
+      expect(ok.output).toBe("shrunk-ok");
+      expect(history.reserves).toHaveLength(2);
+      expect(history.reserves[0]?.estMicroUsd).toBe(250_000);
+      expect(history.reserves[1]?.estMicroUsd).toBe(80_000);
+
+      // If another step asks for 70_000 (needs 15_000 delta beyond remaining 55_000 in open block, while tenant remaining is 0), rethrows 429 without retry!
+      const reservesBeforeFail = history.reserves.length;
+      await expect(
+        tranche.withStep(
+          {
+            model: "gpt-5.2",
+            estMicroUsd: 70_000,
+            maxOutputTokens: 1_000,
+          },
+          async () => ({ output: "nope" }),
+        ),
+      ).rejects.toMatchObject({
+        name: "MeterHoldDeniedError",
+        code: "BUDGET_EXCEEDED",
+        status: 429,
+      });
+      expect(history.reserves).toHaveLength(reservesBeforeFail + 1);
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(25_000);
+    });
+  });
+
+  describe("Group 3: THROTTLED local downgrade, age-checkpoint maxRefills exemption, and 6-step loop + salvage across checkpoints", () => {
+    it("downgrades LLM steps locally under THROTTLED and tight run headroom while letting terminal models and holdAction proceed", async () => {
+      const now = new Date("2026-12-22T00:00:00.000Z");
+      const { repo, client, history } = createRepoHarness({
+        now: () => now,
+        defaultHardCapMicroUsd: 5_000_000,
+      });
+
+      // Pre-seed tenant cap in THROTTLED state
+      const period = periodOf(now);
+      repo.debugState().caps.set(capMapKey("acme", period), {
+        tenantId: "acme",
+        period,
+        hardCapMicroUsd: 5_000_000,
+        spentMicroUsd: 0,
+        reservedMicroUsd: 0,
+        headroomMicroUsd: 5_000_000,
+        status: "THROTTLED",
+        softWarnPct: 80,
+        updatedAt: now.toISOString(),
+      });
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-throttled",
+        runHardCapMicroUsd: 200_000,
+        trancheMicroUsd: 200_000,
+      });
+
+      // Flagship gpt-5.2 => downgraded locally to gpt-5.2-mini on very first step!
+      await tranche.withStep(
+        { model: "gpt-5.2", estimatedInputTokens: 2_000, maxOutputTokens: 1_000 },
+        async (view) => {
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          expect(view.downgraded).toBe(true);
+          return { output: "downgraded-1", inputTokens: 1_000, outputTokens: 500 };
+        },
+      );
+
+      // Terminal fast model gpt-5.2-mini => proceeds normally without downgrade
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estimatedInputTokens: 1_000, maxOutputTokens: 500 },
+        async (view) => {
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          expect(view.downgraded).toBe(false);
+          return { output: "terminal-ok", inputTokens: 1_000, outputTokens: 500 };
+        },
+      );
+
+      // holdAction => proceeds normally under THROTTLED
+      const actionRes = await tranche.holdAction(
+        { action: "crm.lookup", estMicroUsd: 4_000 },
+        async () => "found",
+      );
+      expect(actionRes.value).toBe("found");
+
+      await tranche.close();
+      expect(history.reserves).toHaveLength(1);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.stepsCompleted).toBe(3);
+      expect(summary.downgradedSteps).toBe(1);
+
+      // Now test tight-headroom local downgrade on an ACTIVE tenant
+      const activeHarness = createRepoHarness();
+      const tightTranche = await activeHarness.client.openTranche({
+        tenantId: "acme",
+        runId: "run-tight",
+        runHardCapMicroUsd: 10_000,
+        trancheMicroUsd: 10_000,
+      });
+
+      // Primary gpt-5.2 needs (2_000 * 2.5 + 2_000 * 10) = 25_000 > 10_000,
+      // while fallback gpt-5.2-mini needs (2_000 * 0.15 + 2_000 * 0.6) = 1_500 <= 10_000!
+      await tightTranche.withStep(
+        { model: "gpt-5.2", estimatedInputTokens: 2_000, maxOutputTokens: 2_000 },
+        async (view) => {
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          expect(view.downgraded).toBe(true);
+          return { output: "tight-downgraded", actualMicroUsd: 9_800 };
+        },
+      );
+
+      // Now remaining run headroom is 200: even gpt-5.2-mini (1_500) cannot fit => fails locally with 0 extra reserves!
+      const reservesBefore = activeHarness.history.reserves.length;
+      await expect(
+        tightTranche.withStep(
+          { model: "gpt-5.2", estimatedInputTokens: 2_000, maxOutputTokens: 2_000 },
+          async () => ({ output: "unreachable" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+      expect(activeHarness.history.reserves).toHaveLength(reservesBefore);
+      await tightTranche.close();
+    });
+
+    it("exempts age-triggered checkpoint replacements from maxRefills while enforcing MAX_REFILLS_EXCEEDED on net-new spend refills", async () => {
+      let nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+      const { client, history } = createRepoHarness({
+        now: () => new Date(nowMs),
+      });
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-age-refills",
+        runHardCapMicroUsd: 500_000,
+        trancheMicroUsd: 50_000,
+        maxUnflushedMicroUsd: 45_000,
+        maxRefills: 1,
+        leaseTtlSeconds: 300,
+        clock: () => nowMs,
+      });
+
+      // Block #1 opened at t=0
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 5_000, maxOutputTokens: 100 },
+        async () => ({ output: "t0", actualMicroUsd: 5_000 }),
+      );
+      expect(history.reserves).toHaveLength(1);
+      expect(history.settles).toHaveLength(0);
+
+      // Advance past 60% of 300s (180_000ms) => Block #1 settles early (refunding 45_000) and grants 1 age credit
+      nowMs += 185_000;
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 5_000, maxOutputTokens: 100 },
+        async () => ({ output: "t1", actualMicroUsd: 5_000 }),
+      );
+      expect(history.settles).toHaveLength(1);
+      expect(history.reserves).toHaveLength(2); // Replacement Block #2 used age credit (refillsUsed still 0)
+
+      // Advance past another 185_000ms => Block #2 settles early and grants 1 age credit
+      nowMs += 185_000;
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 5_000, maxOutputTokens: 100 },
+        async () => ({ output: "t2", actualMicroUsd: 5_000 }),
+      );
+      expect(history.settles).toHaveLength(2);
+      expect(history.reserves).toHaveLength(3); // Replacement Block #3 used age credit (refillsUsed still 0)
+
+      // Now WITHOUT advancing clock (no age credit), spend enough to need net-new spend refill #1 (allowed, maxRefills=1)
+      await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 60_000, maxOutputTokens: 100 },
+        async () => ({ output: "spend-1", actualMicroUsd: 60_000 }),
+      );
+      expect(history.reserves).toHaveLength(4); // refillsUsed = 1
+
+      // Next net-new spend refill exceeds maxRefills=1 => 429 RUN_BUDGET_EXCEEDED (MAX_REFILLS_EXCEEDED)
+      await expect(
+        tranche.withStep(
+          { model: "gpt-5.2", estMicroUsd: 60_000, maxOutputTokens: 100 },
+          async () => ({ output: "spend-2", actualMicroUsd: 60_000 }),
+        ),
+      ).rejects.toMatchObject({
+        name: "MeterHoldDeniedError",
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+        body: { error: "RUN_BUDGET_EXCEEDED", reason: "MAX_REFILLS_EXCEEDED" },
+      });
+
+      await tranche.close();
+    });
+
+    it("preserves the 6-step loop window across checkpoints and executes single-shot salvage-final-answer once", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-loop-salvage",
+        runHardCapMicroUsd: 500_000,
+        trancheMicroUsd: 100_000,
+        maxUnflushedMicroUsd: 40_000,
+      });
+
+      const fpA = hashStep({ toolName: "search", canonicalArgs: { q: "alpha" } });
+      const fpB = hashStep({ toolName: "search", canonicalArgs: { q: "beta" } });
+
+      // Steps 1 & 2: A, B -> triggers burn checkpoint (25_000 + 25_000 = 50_000 >= 40_000)
+      await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 25_000, maxOutputTokens: 1_000, stepFingerprint: fpA },
+        async () => ({ output: "a1", actualMicroUsd: 25_000 }),
+      );
+      await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 25_000, maxOutputTokens: 1_000, stepFingerprint: fpB },
+        async () => ({ output: "b1", actualMicroUsd: 25_000 }),
+      );
+      expect(history.settles).toHaveLength(1); // Mid-run burn checkpoint fired!
+
+      // Steps 3 & 4: A, B across checkpoint + explicit checkpoint()
+      await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 15_000, maxOutputTokens: 1_000, stepFingerprint: fpA },
+        async () => ({ output: "a2", actualMicroUsd: 15_000 }),
+      );
+      await tranche.checkpoint();
+      expect(history.settles).toHaveLength(2);
+
+      await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 15_000, maxOutputTokens: 1_000, stepFingerprint: fpB },
+        async () => ({ output: "b2", actualMicroUsd: 15_000 }),
+      );
+
+      // Step 5: A => A,B,A,B,A PING_PONG detected across 2 checkpoints! Triggers single-shot salvage!
+      const salvaged = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estimatedInputTokens: 1_000,
+          maxOutputTokens: 4_000,
+          stepFingerprint: fpA,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(true);
+          expect(view.disableTools).toBe(true);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          expect(view.downgraded).toBe(true);
+          return { output: "salvaged-answer", inputTokens: 1_000, outputTokens: 120 };
+        },
+      );
+      expect(salvaged.output).toBe("salvaged-answer");
+
+      // Attempting another looping step on the same tranche must NOT salvage a second time
+      await expect(
+        tranche.withStep(
+          {
+            model: "gpt-5.2",
+            estimatedInputTokens: 1_000,
+            maxOutputTokens: 1_000,
+            stepFingerprint: fpA,
+            onLoopOrRunCap: "salvage-final-answer",
+          },
+          async () => ({ output: "never-second-salvage" }),
+        ),
+      ).rejects.toMatchObject({
+        name: "MeterHoldDeniedError",
+        code: "LOOP_DETECTED",
+        status: 429,
+        body: { pattern: "PING_PONG" },
+      });
+
+      // Also verify IDENTICAL_RETRY on a second tranche
+      const identTranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-identical",
+        runHardCapMicroUsd: 200_000,
+      });
+      for (let i = 0; i < 2; i += 1) {
+        await identTranche.withStep(
+          { model: "gpt-5.2-mini", estimatedInputTokens: 100, maxOutputTokens: 100, stepFingerprint: fpA },
+          async () => ({ output: `ok-${i}`, inputTokens: 100, outputTokens: 50 }),
+        );
+      }
+      await expect(
+        identTranche.withStep(
+          { model: "gpt-5.2-mini", estimatedInputTokens: 100, maxOutputTokens: 100, stepFingerprint: fpA },
+          async () => ({ output: "fail-3rd" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "LOOP_DETECTED",
+        status: 429,
+        body: { pattern: "IDENTICAL_RETRY" },
+      });
+      await identTranche.close();
+
+      await tranche.close();
+      const finalSettle = history.settles[history.settles.length - 1];
+      const summary = JSON.parse(String(finalSettle?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.stepsCompleted).toBe(5);
+      expect(summary.downgradedSteps).toBe(1);
+      expect(summary.models["gpt-5.2-mini"]?.calls).toBe(1);
+    });
+
+    it("triggers single-shot salvage-final-answer on RUN_BUDGET_EXCEEDED without a wasted reserve trip", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-cap-salvage",
+        runHardCapMicroUsd: 5_300,
+        trancheMicroUsd: 10_000,
+      });
+
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 4_500, maxOutputTokens: 100 },
+        async () => ({ output: "first", actualMicroUsd: 4_500 }),
+      );
+      expect(history.reserves).toHaveLength(1);
+
+      // Remaining run headroom = 800:
+      // Primary gpt-5.2 (4096 out) = 43_460 > 800; fallback gpt-5.2-mini (4096 out) = 2_608 > 800;
+      // Salvage gpt-5.2-mini (512 out, 1000 in) = 150 + 308 = 458 <= 800!
+      const salvaged = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estimatedInputTokens: 1_000,
+          maxOutputTokens: 4_096,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(true);
+          expect(view.disableTools).toBe(true);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          return { output: "run-cap-salvaged", inputTokens: 1_000, outputTokens: 200 };
+        },
+      );
+      expect(salvaged.output).toBe("run-cap-salvaged");
+      // Still only 1 backend reserve call!
+      expect(history.reserves).toHaveLength(1);
+
+      // Second RUN_BUDGET_EXCEEDED on same tranche throws without salvaging twice
+      await expect(
+        tranche.withStep(
+          {
+            model: "gpt-5.2",
+            estimatedInputTokens: 1_000,
+            maxOutputTokens: 4_096,
+            onLoopOrRunCap: "salvage-final-answer",
+          },
+          async () => ({ output: "nope" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.downgradedSteps).toBe(1);
+    });
+  });
+
+  describe("Group 4: resilient close() retry, final-block overage, and asTransport() AI middleware", () => {
+    it("retries only unsettled blocks after a transient close() failure and allocates step overage onto the final block", async () => {
+      // Fail the 2nd /v1/settle attempt (which is Block #2 during the first close() call)
+      const { repo, client, history } = createRepoHarness({
+        failSettleAttempt: 2,
+      });
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-retry-overage",
+        runHardCapMicroUsd: 300_000,
+        trancheMicroUsd: 100_000,
+        maxUnflushedMicroUsd: 500_000, // Keep both blocks open until close()
+      });
+
+      // Open 2 concurrent blocks (each 100_000 reserved => total reserved = 200_000)
+      // Actuals = 110_000 + 125_000 = 235_000 => 35_000 overage beyond total reserved 200_000!
+      let barrierRelease!: () => void;
+      let count = 0;
+      const barrier = new Promise<void>((resolve) => {
+        barrierRelease = resolve;
+      });
+
+      await Promise.all([
+        tranche.withStep(
+          { model: "gpt-5.2", estMicroUsd: 70_000, maxOutputTokens: 1_000 },
+          async () => {
+            count += 1;
+            if (count === 2) barrierRelease();
+            await barrier;
+            return { output: "b1", actualMicroUsd: 110_000 };
+          },
+        ),
+        tranche.withStep(
+          { model: "gpt-5.2", estMicroUsd: 70_000, maxOutputTokens: 1_000 },
+          async () => {
+            count += 1;
+            if (count === 2) barrierRelease();
+            await barrier;
+            return { output: "b2", actualMicroUsd: 125_000 };
+          },
+        ),
+      ]);
+
+      expect(history.reserves).toHaveLength(2);
+      const block1Id = repo.debugState().reservations.keys().next().value;
+
+      // First close() settles Block #1 (100_000) then hits transient 503 on Block #2
+      await expect(tranche.close()).rejects.toBeInstanceOf(MeterHoldUnavailableError);
+      expect(history.settles).toHaveLength(2);
+      expect(history.settles[0]?.reservationId).toBe(block1Id);
+      expect(history.settles[0]?.actualMicroUsd).toBe(100_000);
+
+      // Retry close() => settles ONLY Block #2 with 100_000 + 35_000 overage = 135_000 + receiptSummary!
+      const receipts: SettlementReceipt[] = await tranche.close();
+      expect(history.settles).toHaveLength(3);
+      expect(history.settles[2]?.reservationId).not.toBe(block1Id);
+      expect(history.settles[2]?.actualMicroUsd).toBe(135_000);
+      expect(typeof history.settles[2]?.receiptSummary).toBe("string");
+
+      expect(receipts).toHaveLength(2);
+      expect(receipts.reduce((sum, r) => sum + r.actualMicroUsd, 0)).toBe(235_000);
+
+      const cap = repo.debugState().caps.get(capMapKey("acme", "2026-12"));
+      expect(cap?.reservedMicroUsd).toBe(0);
+      expect(cap?.spentMicroUsd).toBe(235_000);
+    });
+
+    it("powers meterholdMiddleware(new MeterHoldClient({ transport: tranche.asTransport() })) for wrapGenerate and wrapStream", async () => {
+      const { repo, client, history } = createRepoHarness();
+
+      let totalActual = 0;
+      {
+        await using tranche = await client.openTranche({
+          tenantId: "acme",
+          runId: "run-ai-middleware",
+          runHardCapMicroUsd: 250_000,
+        });
+
+        const trancheClient = new MeterHoldClient({ transport: tranche.asTransport() });
+        const middleware = meterholdMiddleware(trancheClient, {
+          model: "gpt-5.2",
+          maxOutputTokens: 1_000,
+        });
+
+        const genResult = await middleware.wrapGenerate?.({
+          doGenerate: async () => ({
+            text: "generated-ok",
+            usage: { inputTokens: 800, outputTokens: 200 },
+          }),
+          params: {
+            providerOptions: {
+              meterhold: {
+                tenantId: "acme",
+                model: "gpt-5.2",
+                estimatedInputTokens: 1_000,
+                maxOutputTokens: 1_000,
+              },
+            },
+          },
+        });
+        expect(genResult).toEqual({
+          text: "generated-ok",
+          usage: { inputTokens: 800, outputTokens: 200 },
+        });
+
+        const streamResult = await middleware.wrapStream?.({
+          doStream: async () => ({
+            stream: new ReadableStream({
+              start(controller) {
+                controller.enqueue({ type: "text-delta", delta: "hello " });
+                controller.enqueue({ type: "text-delta", delta: "world" });
+                controller.enqueue({
+                  type: "finish",
+                  usage: { inputTokens: 600, outputTokens: 150 },
+                });
+                controller.close();
+              },
+            }),
+          }),
+          params: {
+            providerOptions: {
+              meterhold: {
+                tenantId: "acme",
+                model: "gpt-5.2-mini",
+                estimatedInputTokens: 700,
+                maxOutputTokens: 500,
+              },
+            },
+          },
+        });
+
+        const reader = (streamResult as { stream: ReadableStream<unknown> }).stream.getReader();
+        const chunks: unknown[] = [];
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          chunks.push(next.value);
+        }
+        expect(chunks).toHaveLength(3);
+
+        const gpt52 = DEFAULT_RATE_CARD["gpt-5.2"]!;
+        const mini = DEFAULT_RATE_CARD["gpt-5.2-mini"]!;
+        totalActual =
+          ceilMicroUsd(800, gpt52.inputMicroUsdPer1M) +
+          ceilMicroUsd(200, gpt52.outputMicroUsdPer1M) +
+          ceilMicroUsd(600, mini.inputMicroUsdPer1M) +
+          ceilMicroUsd(150, mini.outputMicroUsdPer1M);
+      }
+
+      // AsyncDisposable closed the tranche: 1 backend reserve + 1 backend settle!
+      expect(history.reserves).toHaveLength(1);
+      expect(history.settles).toHaveLength(1);
+      expect(history.settles[0]?.actualMicroUsd).toBe(totalActual);
+
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary).toMatchObject({
+        kind: "meterhold.tranche.v1",
+        stepsCompleted: 2,
+        downgradedSteps: 0,
+        salvaged: false,
+      });
+      expect(summary.models["gpt-5.2"]?.calls).toBe(1);
+      expect(summary.models["gpt-5.2-mini"]?.calls).toBe(1);
+      expect(repo.debugState().caps.get(capMapKey("acme", "2026-12"))?.spentMicroUsd).toBe(
+        totalActual,
+      );
+    });
+
+    it("redirects single-shot salvage turns through meterholdMiddleware over tranche.asTransport()", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-ai-salvage",
+        runHardCapMicroUsd: 200_000,
+      });
+
+      const seenSalvageParams: Array<{ tools: unknown; maxOutputTokens: number | undefined }> = [];
+      const middleware = meterholdMiddleware(
+        new MeterHoldClient({ transport: tranche.asTransport() }),
+        {
+          model: "gpt-5.2",
+          maxOutputTokens: 2_048,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        {
+          models: {
+            "gpt-5.2-mini": {
+              async doGenerate({ params }) {
+                seenSalvageParams.push({
+                  tools: params.tools,
+                  maxOutputTokens: params.maxOutputTokens,
+                });
+                return {
+                  text: "salvaged-via-middleware",
+                  usage: { inputTokens: 400, outputTokens: 80 },
+                };
+              },
+              async doStream() {
+                throw new Error("unexpected stream");
+              },
+            },
+          },
+        },
+      );
+
+      const fpRepeat = hashStep({ toolName: "sql.query", canonicalArgs: { sql: "SELECT 1" } });
+      for (let i = 0; i < 2; i += 1) {
+        await middleware.wrapGenerate?.({
+          doGenerate: async () => ({
+            text: `attempt-${i}`,
+            usage: { inputTokens: 300, outputTokens: 100 },
+          }),
+          params: {
+            tools: [{ name: "sql.query" }],
+            maxOutputTokens: 2_048,
+            providerOptions: {
+              meterhold: {
+                tenantId: "acme",
+                model: "gpt-5.2",
+                estimatedInputTokens: 300,
+                maxOutputTokens: 2_048,
+                stepFingerprint: fpRepeat,
+              },
+            },
+          },
+        });
+      }
+
+      // 3rd identical fingerprint triggers LOOP_DETECTED -> single-shot salvage redirected to gpt-5.2-mini without tools!
+      const rescued = await middleware.wrapGenerate?.({
+        doGenerate: async () => {
+          throw new Error("flagship model should not execute on salvage turn");
+        },
+        params: {
+          tools: [{ name: "sql.query" }],
+          maxOutputTokens: 2_048,
+          providerOptions: {
+            meterhold: {
+              tenantId: "acme",
+              model: "gpt-5.2",
+              estimatedInputTokens: 400,
+              maxOutputTokens: 2_048,
+              stepFingerprint: fpRepeat,
+              onLoopOrRunCap: "salvage-final-answer",
+            },
+          },
+        },
+      });
+      expect(rescued).toEqual({
+        text: "salvaged-via-middleware",
+        usage: { inputTokens: 400, outputTokens: 80 },
+      });
+      expect(seenSalvageParams).toEqual([{ tools: undefined, maxOutputTokens: 512 }]);
+
+      // 4th identical fingerprint must NOT salvage a second time
+      await expect(
+        middleware.wrapGenerate?.({
+          doGenerate: async () => ({ text: "unreachable" }),
+          params: {
+            tools: [{ name: "sql.query" }],
+            maxOutputTokens: 2_048,
+            providerOptions: {
+              meterhold: {
+                tenantId: "acme",
+                model: "gpt-5.2",
+                estimatedInputTokens: 400,
+                maxOutputTokens: 2_048,
+                stepFingerprint: fpRepeat,
+                onLoopOrRunCap: "salvage-final-answer",
+              },
+            },
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "LOOP_DETECTED",
+        status: 429,
+      });
+
+      await tranche.close();
+      expect(history.reserves).toHaveLength(1);
+      expect(history.settles).toHaveLength(1);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.stepsCompleted).toBe(3);
+      expect(summary.downgradedSteps).toBe(1);
+    });
+  });
+});
