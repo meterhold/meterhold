@@ -383,6 +383,86 @@ describe("wrapStream", () => {
     ]);
   });
 
+  it("ignores NaN, Infinity, and negative values in estimateChunkOutputChars and estimatedInputTokens", async () => {
+    interface WeirdChunk {
+      chars: number;
+    }
+
+    // 1. Normal completion with NaN/Infinity/-5 chunk char estimates produces 0 delta instead of NaN
+    const completedSpy = spyFinalizer();
+    async function* weirdChunks(): AsyncGenerator<WeirdChunk> {
+      yield { chars: Number.NaN };
+      yield { chars: Number.POSITIVE_INFINITY };
+      yield { chars: Number.NEGATIVE_INFINITY };
+      yield { chars: -12 };
+      yield { chars: 8 };
+    }
+    for await (const _ of wrapAsyncIterable(completedSpy.finalizer, weirdChunks(), {
+      usage: { inputTokens: 40 },
+      estimateChunkOutputChars: (c) => c.chars,
+    })) {
+      // drain
+    }
+    expect(completedSpy.actions).toEqual([
+      {
+        outcome: "COMPLETED",
+        usage: {
+          inputTokens: 40,
+          outputTokens: 2,
+        },
+      },
+    ]);
+
+    // 2. Partial abort with NaN estimatedInputTokens and NaN estimateChunkOutputChars omits inputTokens and falls back to 1 outputToken
+    const nanAbortSpy = spyFinalizer();
+    async function* nanStream(): AsyncGenerator<WeirdChunk> {
+      yield { chars: Number.NaN };
+      yield { chars: 100 };
+    }
+    for await (const _ of wrapAsyncIterable(nanAbortSpy.finalizer, nanStream(), {
+      settlePartialOnAbort: true,
+      estimatedInputTokens: Number.NaN,
+      estimateChunkOutputChars: (c) => c.chars,
+    })) {
+      break;
+    }
+    expect(nanAbortSpy.actions).toEqual([
+      {
+        outcome: "COMPLETED",
+        usage: {
+          outputTokens: 1,
+        },
+      },
+    ]);
+
+    // 3. ReadableStream partial cancel with negative/Infinity estimatedInputTokens omits invalid inputTokens
+    for (const badEstInput of [-25, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const rsSpy = spyFinalizer();
+      const rs = new ReadableStream<WeirdChunk>({
+        start(controller) {
+          controller.enqueue({ chars: Number.POSITIVE_INFINITY });
+          controller.enqueue({ chars: 20 });
+        },
+      });
+      const wrapped = wrapStream(rsSpy.finalizer, rs, {
+        settlePartialOnAbort: true,
+        estimatedInputTokens: badEstInput,
+        estimateChunkOutputChars: (c) => c.chars,
+      });
+      const reader = wrapped.getReader();
+      await reader.read();
+      await reader.cancel();
+      expect(rsSpy.actions).toEqual([
+        {
+          outcome: "COMPLETED",
+          usage: {
+            outputTokens: 1,
+          },
+        },
+      ]);
+    }
+  });
+
   it("re-exports standalone DEFAULT_RATE_CARD and RATE_CARD_AS_OF matching spec/default-rate-card.json", () => {
     const spec = JSON.parse(
       readFileSync(new URL("../../../spec/default-rate-card.json", import.meta.url), "utf8"),

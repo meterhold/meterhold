@@ -135,6 +135,8 @@ export class RunTranche implements AsyncDisposable {
   readonly #config: TrancheConfig;
   readonly #rateCard: SdkRateCard;
   readonly #clock: () => number;
+  readonly #runHardCapMicroUsd: number;
+  readonly #maxRootRunMicroUsd: number | undefined;
   readonly #trancheMicroUsd: number;
   readonly #maxRefills: number;
   readonly #leaseTtlSeconds: number;
@@ -178,12 +180,19 @@ export class RunTranche implements AsyncDisposable {
     this.#config = config;
     this.#rateCard = mergeSdkRateCards(clientRateCard, config.rateCard);
     this.#clock = config.clock ?? Date.now;
+    this.#runHardCapMicroUsd = Math.ceil(config.runHardCapMicroUsd);
+    this.#maxRootRunMicroUsd =
+      config.maxRootRunMicroUsd === undefined ? undefined : Math.ceil(config.maxRootRunMicroUsd);
     this.#trancheMicroUsd =
-      config.trancheMicroUsd ?? Math.min(DEFAULT_TRANCHE_MAX_MICRO_USD, config.runHardCapMicroUsd);
+      config.trancheMicroUsd !== undefined
+        ? Math.ceil(config.trancheMicroUsd)
+        : Math.min(DEFAULT_TRANCHE_MAX_MICRO_USD, this.#runHardCapMicroUsd);
     this.#maxRefills = config.maxRefills ?? DEFAULT_MAX_REFILLS;
     this.#leaseTtlSeconds = config.leaseTtlSeconds ?? DEFAULT_TRANCHE_LEASE_TTL_SECONDS;
     this.#maxUnflushedMicroUsd =
-      config.maxUnflushedMicroUsd ?? Math.ceil(0.5 * this.#trancheMicroUsd);
+      config.maxUnflushedMicroUsd !== undefined
+        ? Math.ceil(config.maxUnflushedMicroUsd)
+        : Math.ceil(0.5 * this.#trancheMicroUsd);
     this.#ageFlushThresholdMs = AGE_FLUSH_RATIO * this.#leaseTtlSeconds * 1_000;
     this.#latestPeriod = periodFromMs(this.#clock());
   }
@@ -477,7 +486,13 @@ export class RunTranche implements AsyncDisposable {
 
     // Flush any aged open blocks before allocating new steps onto expiring leases.
     if (this.#hasAgedOpenBlock()) {
-      await this.#flushEligibleOpenBlocks();
+      try {
+        await this.#flushEligibleOpenBlocks();
+      } catch (error) {
+        if (!(error instanceof MeterHoldUnavailableError)) {
+          throw error;
+        }
+      }
     }
 
     const kind = request.kind ?? "llm";
@@ -1082,7 +1097,13 @@ export class RunTranche implements AsyncDisposable {
     this.#completedSubReceipts.set(subReservationId, subReceipt);
 
     if (this.#shouldTriggerCheckpoint()) {
-      await this.#flushEligibleOpenBlocks();
+      try {
+        await this.#flushEligibleOpenBlocks();
+      } catch (error) {
+        if (!(error instanceof MeterHoldUnavailableError)) {
+          throw error;
+        }
+      }
     }
 
     return subReceipt;
@@ -1124,7 +1145,7 @@ export class RunTranche implements AsyncDisposable {
         throw this.#runBudgetExceededError(neededDelta);
       }
       blockMicroUsd = Math.min(blockMicroUsd, backendRunHeadroom);
-      if (this.#config.rootRunId !== undefined && this.#config.maxRootRunMicroUsd !== undefined) {
+      if (this.#config.rootRunId !== undefined && this.#maxRootRunMicroUsd !== undefined) {
         const backendRootHeadroom = this.#backendRootRunHeadroom();
         if (backendRootHeadroom < neededDelta) {
           throw this.#rootRunBudgetExceededError(neededDelta);
@@ -1142,12 +1163,11 @@ export class RunTranche implements AsyncDisposable {
       ...(includeRunScope
         ? {
             runId: this.#config.runId,
-            runHardCapMicroUsd: this.#config.runHardCapMicroUsd,
-            ...(this.#config.rootRunId !== undefined &&
-            this.#config.maxRootRunMicroUsd !== undefined
+            runHardCapMicroUsd: this.#runHardCapMicroUsd,
+            ...(this.#config.rootRunId !== undefined && this.#maxRootRunMicroUsd !== undefined
               ? {
                   rootRunId: this.#config.rootRunId,
-                  maxRootRunMicroUsd: this.#config.maxRootRunMicroUsd,
+                  maxRootRunMicroUsd: this.#maxRootRunMicroUsd,
                 }
               : {}),
           }
@@ -1379,12 +1399,12 @@ export class RunTranche implements AsyncDisposable {
 
   #remainingLocalRunHeadroom(): number {
     const runRemaining =
-      this.#config.runHardCapMicroUsd -
+      this.#runHardCapMicroUsd -
       this.#totalScopedActualMicroUsd -
       this.#inFlightScopedReservedMicroUsd;
-    if (this.#config.maxRootRunMicroUsd !== undefined) {
+    if (this.#maxRootRunMicroUsd !== undefined) {
       const rootRemaining =
-        this.#config.maxRootRunMicroUsd -
+        this.#maxRootRunMicroUsd -
         this.#totalScopedActualMicroUsd -
         this.#inFlightScopedReservedMicroUsd;
       return Math.max(0, Math.min(runRemaining, rootRemaining));
@@ -1398,17 +1418,17 @@ export class RunTranche implements AsyncDisposable {
       if (!block.includesRunScope) continue;
       committedOrReserved += block.settled ? block.allocatedActualMicroUsd : block.reservedMicroUsd;
     }
-    return Math.max(0, this.#config.runHardCapMicroUsd - committedOrReserved);
+    return Math.max(0, this.#runHardCapMicroUsd - committedOrReserved);
   }
 
   #backendRootRunHeadroom(): number {
-    if (this.#config.maxRootRunMicroUsd === undefined) return Number.POSITIVE_INFINITY;
+    if (this.#maxRootRunMicroUsd === undefined) return Number.POSITIVE_INFINITY;
     let committedOrReserved = 0;
     for (const block of this.#blocks) {
       if (!block.includesRunScope) continue;
       committedOrReserved += block.settled ? block.allocatedActualMicroUsd : block.reservedMicroUsd;
     }
-    return Math.max(0, this.#config.maxRootRunMicroUsd - committedOrReserved);
+    return Math.max(0, this.#maxRootRunMicroUsd - committedOrReserved);
   }
 
   #runBudgetExceededError(
@@ -1419,7 +1439,7 @@ export class RunTranche implements AsyncDisposable {
       error: "RUN_BUDGET_EXCEEDED",
       tenantId: this.#config.tenantId,
       runId: this.#config.runId,
-      hardCapMicroUsd: this.#config.runHardCapMicroUsd,
+      hardCapMicroUsd: this.#runHardCapMicroUsd,
       spentMicroUsd: this.#totalScopedActualMicroUsd,
       reservedMicroUsd: this.#inFlightScopedReservedMicroUsd,
       requestedMicroUsd,
@@ -1437,7 +1457,7 @@ export class RunTranche implements AsyncDisposable {
       runId: this.#config.runId,
       rootRunId: this.#config.rootRunId ?? null,
       scope: "root_run",
-      hardCapMicroUsd: this.#config.maxRootRunMicroUsd ?? 0,
+      hardCapMicroUsd: this.#maxRootRunMicroUsd ?? 0,
       spentMicroUsd: this.#totalScopedActualMicroUsd,
       reservedMicroUsd: this.#inFlightScopedReservedMicroUsd,
       requestedMicroUsd,
@@ -1570,6 +1590,19 @@ function validateTrancheConfig(config: TrancheConfig): void {
     throw new MeterHoldDeniedError("VALIDATION_ERROR", 400, {
       error: "VALIDATION_ERROR",
       message: "rootRunId and maxRootRunMicroUsd must both be set or both omitted",
+    });
+  }
+  if (
+    hasRoot &&
+    (typeof config.rootRunId !== "string" ||
+      config.rootRunId.length === 0 ||
+      typeof config.maxRootRunMicroUsd !== "number" ||
+      !Number.isFinite(config.maxRootRunMicroUsd) ||
+      config.maxRootRunMicroUsd <= 0)
+  ) {
+    throw new MeterHoldDeniedError("VALIDATION_ERROR", 400, {
+      error: "VALIDATION_ERROR",
+      message: "rootRunId must be non-empty and maxRootRunMicroUsd must be positive",
     });
   }
 }

@@ -872,7 +872,10 @@ class _TrancheCore:
             )
 
         if self._has_aged_open_block():
-            yield from self._flush_eligible_open_blocks()
+            try:
+                yield from self._flush_eligible_open_blocks()
+            except MeterHoldUnavailableError:
+                pass
 
         kind = request.get("kind", "llm")
         if kind == "action":
@@ -1460,7 +1463,10 @@ class _TrancheCore:
         self._completed_sub_receipts[sub_reservation_id] = sub_receipt
 
         if self._should_trigger_checkpoint():
-            yield from self._flush_eligible_open_blocks()
+            try:
+                yield from self._flush_eligible_open_blocks()
+            except MeterHoldUnavailableError:
+                pass
 
         return sub_receipt
 

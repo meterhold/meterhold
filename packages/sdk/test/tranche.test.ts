@@ -1709,5 +1709,136 @@ describe("RunTranche", () => {
       const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
       expect(summary.stepsCompleted).toBe(1);
     });
+
+    it("preserves completed step outputs when opportunistic mid-run checkpoints hit transient MeterHoldUnavailableError while keeping explicit checkpoint() and close() strict", async () => {
+      let nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+      // Fail settle attempts 1 (opportunistic >=50% burn flush), 2 (opportunistic >=60% age flush), and 3 (explicit checkpoint())
+      const { repo } = createRepoHarness({ now: () => new Date(nowMs) });
+      const history: TransportHistory = { reserves: [], settles: [] };
+      let settleAttempt = 0;
+      const failAttempts = new Set([1, 2, 3]);
+
+      const transport: MeterHoldTransport = {
+        async reserve(body) {
+          history.reserves.push(structuredClone(body));
+          const result = await repo.reserve(body);
+          if (!result.ok) {
+            return { ok: false, code: result.error, status: result.httpStatus, body: result.body };
+          }
+          return {
+            ok: true,
+            value: {
+              reservationId: result.reservationId,
+              tenantId: result.tenantId,
+              period: result.period,
+              requestedModel: result.requestedModel,
+              approvedModel: result.approvedModel,
+              estMicroUsd: result.estMicroUsd,
+              downgraded: result.downgraded,
+              ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
+              expiresAt: result.expiresAt,
+              idempotent: result.idempotent,
+            },
+          };
+        },
+        async settle(body) {
+          settleAttempt += 1;
+          history.settles.push(structuredClone(body));
+          if (failAttempts.has(settleAttempt)) {
+            return {
+              ok: false,
+              code: "UNAVAILABLE",
+              status: 503,
+              body: { error: "UNAVAILABLE", transient: true },
+            };
+          }
+          const result = await repo.settle(body);
+          if (!result.ok) {
+            return { ok: false, code: result.error, status: result.httpStatus, body: result.body };
+          }
+          return { ok: true, value: result.receipt };
+        },
+      };
+
+      const client = new MeterHoldClient({ transport });
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-opportunistic-503",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 40_000,
+        maxUnflushedMicroUsd: 20_000,
+        leaseTtlSeconds: 100,
+        clock: () => nowMs,
+      });
+
+      // Step 1 burns 25_000 >= 20_000 maxUnflushedMicroUsd -> triggers opportunistic flush (settleAttempt 1 -> 503).
+      // Must NOT discard completed LLM output!
+      const s1 = await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 25_000, maxOutputTokens: 100 },
+        async () => ({ output: "step-1-preserved", actualMicroUsd: 25_000 }),
+      );
+      expect(s1.output).toBe("step-1-preserved");
+      expect(settleAttempt).toBe(1);
+
+      // Advance clock past 60% of 100s TTL (61s) so Step 2 pre-step age check triggers opportunistic flush (settleAttempt 2 -> 503)
+      // AND Step 2 post-step settle triggers explicit check if still failing? Note: settleAttempt 3 is reserved for explicit checkpoint(),
+      // so add attempt 3 to fail post-step of Step 2 and attempt 4 to fail explicit checkpoint()!
+      failAttempts.add(4);
+      nowMs += 61_000;
+      const s2 = await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 5_000, maxOutputTokens: 100 },
+        async () => ({ output: "step-2-preserved", actualMicroUsd: 5_000 }),
+      );
+      expect(s2.output).toBe("step-2-preserved");
+      expect(settleAttempt).toBe(3);
+
+      // Explicit checkpoint() MUST remain strict and propagate MeterHoldUnavailableError (settleAttempt 4 -> 503)
+      await expect(tranche.checkpoint()).rejects.toBeInstanceOf(MeterHoldUnavailableError);
+      expect(settleAttempt).toBe(4);
+
+      // Retry explicit close() when service recovers (settleAttempt 5 -> 200 OK) reconciles full 30_000 spend!
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(30_000);
+    });
+
+    it("validates rootRunId and maxRootRunMicroUsd invariants and Math.ceils fractional micro-USD config caps", async () => {
+      const { client, history } = createRepoHarness();
+
+      for (const badConfig of [
+        { tenantId: "acme", runId: "r1", runHardCapMicroUsd: 50_000, rootRunId: "", maxRootRunMicroUsd: 100_000 },
+        { tenantId: "acme", runId: "r1", runHardCapMicroUsd: 50_000, rootRunId: "root-1", maxRootRunMicroUsd: 0 },
+        { tenantId: "acme", runId: "r1", runHardCapMicroUsd: 50_000, rootRunId: "root-1", maxRootRunMicroUsd: -10 },
+        { tenantId: "acme", runId: "r1", runHardCapMicroUsd: 50_000, rootRunId: "root-1", maxRootRunMicroUsd: Number.NaN },
+        {
+          tenantId: "acme",
+          runId: "r1",
+          runHardCapMicroUsd: 50_000,
+          rootRunId: "root-1",
+          maxRootRunMicroUsd: Number.POSITIVE_INFINITY,
+        },
+      ]) {
+        await expect(client.openTranche(badConfig)).rejects.toMatchObject({
+          code: "VALIDATION_ERROR",
+          status: 400,
+        });
+      }
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "r-fractional",
+        runHardCapMicroUsd: 10_000.2,
+        trancheMicroUsd: 5_000.1,
+        maxUnflushedMicroUsd: 2_500.4,
+        rootRunId: "root-fractional",
+        maxRootRunMicroUsd: 15_000.6,
+      });
+      await tranche.holdAction({ action: "exa.search", estMicroUsd: 1_000 }, async () => "ok");
+      expect(history.reserves).toHaveLength(1);
+      expect(history.reserves[0]?.estMicroUsd).toBe(5_001);
+      expect(history.reserves[0]?.runHardCapMicroUsd).toBe(10_001);
+      expect(history.reserves[0]?.maxRootRunMicroUsd).toBe(15_001);
+      await tranche.close();
+    });
   });
 });

@@ -26,4 +26,4 @@ with MeterHoldClient("https://abc123.lambda-url.us-west-2.on.aws", sigv4=True) a
 
 The source code in this package is released under the [MIT License](./LICENSE).
 
-© 2026 Composite Logic LLC. MeterHold™ is a trademark of Composite Logic LLC. The MIT License covers the software source code only. See [TRADEMARK.md](../../TRADEMARK.md).
+© 2026 Composite Logic LLC. MeterHold™ is a trademark of Composite Logic LLC. The MIT License covers the software source code only. See [TRADEMARK.md](https://github.com/meterhold/meterhold/blob/main/TRADEMARK.md).

@@ -1108,6 +1108,106 @@ class TestAsyncRunTranche(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(backend.tenant_spent["acme"], expected_total)
 
+    async def test_opportunistic_checkpoints_ignore_transient_unavailable_while_explicit_barriers_stay_strict(
+        self,
+    ) -> None:
+        # 1. Synchronous RunTranche
+        now_s = [1_766_361_600.0]
+        fail_settles: set[int] = {1, 2, 3, 4}
+        base_backend = FakeLedgerBackend()
+        settle_attempt = 0
+
+        class TransientSettleTransport:
+            def reserve(self, body: dict[str, Any]) -> dict[str, Any]:
+                return base_backend.reserve(body)
+
+            def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                nonlocal settle_attempt
+                settle_attempt += 1
+                if settle_attempt in fail_settles:
+                    return {
+                        "ok": False,
+                        "code": "UNAVAILABLE",
+                        "status": 503,
+                        "body": {"error": "UNAVAILABLE", "transient": True},
+                    }
+                return base_backend.settle(body)
+
+            def async_transport(self) -> Any:
+                parent = self
+
+                class _Async:
+                    async def reserve(self, body: dict[str, Any]) -> dict[str, Any]:
+                        await asyncio.sleep(0)
+                        return parent.reserve(body)
+
+                    async def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                        await asyncio.sleep(0)
+                        return parent.settle(body)
+
+                return _Async()
+
+        transport = TransientSettleTransport()
+        sync_client = MeterHoldClient(transport=transport)
+        tranche = sync_client.open_tranche(
+            tenant_id="acme",
+            run_id="r-sync-opp-503",
+            run_hard_cap_micro_usd=100_000,
+            tranche_micro_usd=40_000,
+            max_unflushed_micro_usd=20_000,
+            lease_ttl_seconds=100,
+            clock=lambda: now_s[0],
+        )
+
+        # Step 1 burns 25_000 >= 20_000 -> opportunistic flush fails (attempt 1), output preserved!
+        r1 = tranche.with_step(
+            {"model": "gpt-5.2-mini", "est_micro_usd": 25_000, "max_output_tokens": 100},
+            lambda _v: {"output": "sync-step-1", "actual_micro_usd": 25_000},
+        )
+        self.assertEqual(r1.output, "sync-step-1")
+        self.assertEqual(settle_attempt, 1)
+
+        # Advance past 60% of 100s TTL -> pre-step age flush fails (attempt 2) & post-step flush fails (attempt 3), output preserved!
+        now_s[0] += 61.0
+        r2 = tranche.with_step(
+            {"model": "gpt-5.2-mini", "est_micro_usd": 5_000, "max_output_tokens": 100},
+            lambda _v: {"output": "sync-step-2", "actual_micro_usd": 5_000},
+        )
+        self.assertEqual(r2.output, "sync-step-2")
+        self.assertEqual(settle_attempt, 3)
+
+        # Explicit checkpoint() MUST propagate MeterHoldUnavailableError (attempt 4)
+        with self.assertRaises(MeterHoldUnavailableError):
+            tranche.checkpoint()
+        self.assertEqual(settle_attempt, 4)
+
+        # Explicit close() succeeds once backend recovers (attempt 5)
+        receipts = tranche.close()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].actual_micro_usd, 30_000)
+
+        # 2. Asynchronous AsyncRunTranche
+        settle_attempt = 0
+        fail_settles = {1, 2}
+        async_client = AsyncMeterHoldClient(async_transport=transport.async_transport())
+        atranche = await async_client.aopen_tranche(
+            tenant_id="acme",
+            run_id="r-async-opp-503",
+            run_hard_cap_micro_usd=100_000,
+            tranche_micro_usd=40_000,
+            max_unflushed_micro_usd=20_000,
+        )
+        ar1 = await atranche.with_step(
+            {"model": "gpt-5.2-mini", "est_micro_usd": 25_000, "max_output_tokens": 100},
+            lambda _v: {"output": "async-step-1", "actual_micro_usd": 25_000},
+        )
+        self.assertEqual(ar1.output, "async-step-1")
+        with self.assertRaises(MeterHoldUnavailableError):
+            await atranche.acheckpoint()
+        areceipts = await atranche.aclose()
+        self.assertEqual(len(areceipts), 1)
+        self.assertEqual(areceipts[0].actual_micro_usd, 25_000)
+
 
 if __name__ == "__main__":
     unittest.main()

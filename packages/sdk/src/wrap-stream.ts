@@ -60,7 +60,10 @@ function createStreamTracker<T>(lease: StreamFinalizer, options: WrapStreamOptio
       applyUsagePatch(mergedUsage, options.usageExtractor(chunk));
     }
     if (options.estimateChunkOutputChars) {
-      chars += Math.max(0, options.estimateChunkOutputChars(chunk));
+      const estimatedChars = options.estimateChunkOutputChars(chunk);
+      if (typeof estimatedChars === "number" && Number.isFinite(estimatedChars) && estimatedChars > 0) {
+        chars += estimatedChars;
+      }
     } else if (typeof chunk === "string") {
       chars += chunk.length;
     }
@@ -88,13 +91,18 @@ function createStreamTracker<T>(lease: StreamFinalizer, options: WrapStreamOptio
     const partialUsage: Usage = {};
     applyUsagePatch(partialUsage, options.usage);
     applyUsagePatch(partialUsage, mergedUsage);
-    const inputTokens =
-      mergedUsage.inputTokens ?? options.usage?.inputTokens ?? options.estimatedInputTokens;
+    const validEstimatedInput =
+      typeof options.estimatedInputTokens === "number" &&
+      Number.isFinite(options.estimatedInputTokens) &&
+      options.estimatedInputTokens >= 0
+        ? options.estimatedInputTokens
+        : undefined;
+    const inputTokens = partialUsage.inputTokens ?? validEstimatedInput;
     if (inputTokens !== undefined) {
       partialUsage.inputTokens = inputTokens;
     }
     partialUsage.outputTokens =
-      mergedUsage.outputTokens ?? options.usage?.outputTokens ?? Math.max(1, Math.ceil(chars / 4));
+      partialUsage.outputTokens ?? Math.max(1, Math.ceil(chars / 4));
     await finalizeOnce({ outcome: "COMPLETED", usage: partialUsage });
   };
 

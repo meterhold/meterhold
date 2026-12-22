@@ -88,6 +88,13 @@ class TestPackagingAndRateCard(unittest.TestCase):
         self.assertTrue((PY_PACKAGE_ROOT / "LICENSE").is_file())
         self.assertTrue((PY_PACKAGE_ROOT / "README.md").is_file())
         self.assertEqual(meterhold.__version__, "0.5.0")
+        urls = project["urls"]
+        self.assertEqual(urls["Homepage"], "https://github.com/meterhold/meterhold")
+        self.assertEqual(urls["Repository"], "https://github.com/meterhold/meterhold")
+        self.assertTrue(urls["Issues"].startswith("https://github.com/meterhold/meterhold"))
+        py_readme = (PY_PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("../../TRADEMARK.md", py_readme)
+        self.assertIn("https://github.com/meterhold/meterhold/blob/main/TRADEMARK.md", py_readme)
 
     def test_generated_default_rate_card_matches_spec(self) -> None:
         spec = json.loads((REPO_ROOT / "spec" / "default-rate-card.json").read_text(encoding="utf-8"))
@@ -873,6 +880,72 @@ class TestAsyncMeterHoldClient(unittest.IsolatedAsyncioTestCase):
             await empty_client.reserve(tenant_id="acme", model="gpt-5.2", max_output_tokens=32)
         with self.assertRaises(MeterHoldConfigError):
             await empty_client.settle(reservation_id="res_01", output_tokens=10)
+
+    async def test_wrap_iterator_and_wrap_async_iterator_ignore_nan_inf_bool_and_negative_estimates(self) -> None:
+        sync_actions: list[dict[str, Any]] = []
+
+        def make_sync_lease() -> ReservationLease:
+            return ReservationLease(
+                "res_nan_sync",
+                "gpt-5.2",
+                False,
+                lambda body: (sync_actions.append(body), _receipt_payload())[1],
+            )
+
+        # Sync normal completion with NaN / inf / -5 / True char estimates
+        weird_chunks = [float("nan"), float("inf"), float("-inf"), -5, True, 8]
+        list(
+            wrap_iterator(
+                make_sync_lease(),
+                weird_chunks,
+                usage={"input_tokens": 25},
+                estimate_chunk_output_chars=lambda c: c,  # type: ignore[arg-type,return-value]
+            )
+        )
+        self.assertEqual(sync_actions[-1]["outcome"], "COMPLETED")
+        self.assertEqual(sync_actions[-1]["inputTokens"], 25)
+        self.assertEqual(sync_actions[-1]["outputTokens"], 2)
+
+        # Sync partial abort with NaN estimated_input_tokens and NaN char estimate
+        sync_actions.clear()
+        it = wrap_iterator(
+            make_sync_lease(),
+            iter([float("nan"), 100]),
+            settle_partial_on_abort=True,
+            estimated_input_tokens=float("nan"),  # type: ignore[arg-type]
+            estimate_chunk_output_chars=lambda c: c,  # type: ignore[arg-type,return-value]
+        )
+        next(it)
+        it.close()  # type: ignore[attr-defined]
+        self.assertEqual(sync_actions[-1], {"reservationId": "res_nan_sync", "outcome": "COMPLETED", "outputTokens": 1})
+
+        # Async partial abort with negative / inf / bool estimated_input_tokens and inf char estimate
+        for bad_est_in in (-10, float("inf"), True):
+            async_actions: list[dict[str, Any]] = []
+
+            async def post_async_settle(body: dict[str, Any]) -> dict[str, Any]:
+                async_actions.append(body)
+                return _receipt_payload()
+
+            alease = AsyncReservationLease("res_nan_async", "gpt-5.2", False, post_async_settle)
+
+            async def _asrc() -> AsyncIterator[Any]:
+                yield float("inf")
+                yield 20
+
+            agen = wrap_async_iterator(
+                alease,
+                _asrc(),
+                settle_partial_on_abort=True,
+                estimated_input_tokens=bad_est_in,  # type: ignore[arg-type]
+                estimate_chunk_output_chars=lambda c: c,  # type: ignore[arg-type,return-value]
+            )
+            await anext(agen)
+            await agen.aclose()  # type: ignore[attr-defined]
+            self.assertEqual(
+                async_actions[-1],
+                {"reservationId": "res_nan_async", "outcome": "COMPLETED", "outputTokens": 1},
+            )
 
 
 if __name__ == "__main__":

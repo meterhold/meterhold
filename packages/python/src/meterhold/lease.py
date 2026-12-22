@@ -297,13 +297,20 @@ class _StreamUsageTracker:
     ) -> None:
         self.finalized = False
         self.yielded_chunks = 0
-        self.chars = 0
+        self.chars: float = 0
         self.base_usage = normalize_usage_dict(base_usage)
         self.has_base = len(self.base_usage) > 0
         self.merged_usage: dict[str, int] = {}
         self.has_merged = False
         self.settle_partial_on_abort = settle_partial_on_abort
-        self.estimated_input_tokens = estimated_input_tokens
+        self.estimated_input_tokens: int | None = (
+            int(estimated_input_tokens)
+            if isinstance(estimated_input_tokens, (int, float))
+            and not isinstance(estimated_input_tokens, bool)
+            and math.isfinite(estimated_input_tokens)
+            and estimated_input_tokens >= 0
+            else None
+        )
         self.usage_extractor = usage_extractor
         self.estimate_chunk_output_chars = estimate_chunk_output_chars
 
@@ -315,7 +322,14 @@ class _StreamUsageTracker:
                 self.has_merged = True
 
         if self.estimate_chunk_output_chars is not None:
-            self.chars += max(0, int(self.estimate_chunk_output_chars(chunk)))
+            raw_chars = self.estimate_chunk_output_chars(chunk)
+            if (
+                isinstance(raw_chars, (int, float))
+                and not isinstance(raw_chars, bool)
+                and math.isfinite(raw_chars)
+                and raw_chars > 0
+            ):
+                self.chars += raw_chars
         elif isinstance(chunk, str):
             self.chars += len(chunk)
         elif isinstance(chunk, (bytes, bytearray)):

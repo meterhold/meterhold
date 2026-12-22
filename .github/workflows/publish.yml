@@ -79,6 +79,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify Git tag matches pyproject.toml version
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("packages/python/pyproject.toml").read_text(encoding="utf-8"))
+          expected = f"v{pyproject['project']['version']}"
+          actual = os.environ.get("GITHUB_REF_NAME", "")
+          assert actual == expected, f"GITHUB_REF_NAME {actual!r} != {expected!r}"
+          print(f"verified tag {actual} matches pyproject.toml version")
+          PY
+
+      - name: Run Python SDK test suite
+        run: PYTHONPATH=packages/python/src python -W error::ResourceWarning -m unittest discover -s packages/python/tests -v
+
       - name: Build Python sdist and wheel
         run: python -m pip install --upgrade build setuptools && python -m build packages/python
 
