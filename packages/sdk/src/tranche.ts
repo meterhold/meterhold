@@ -107,6 +107,7 @@ interface InFlightSubLease {
 }
 
 interface PendingTransportSalvageTicket {
+  salvageIdempotencyKey: string;
   allow: boolean;
   triggerError: MeterHoldDeniedError;
   originalRequestedModel: string;
@@ -171,6 +172,7 @@ export class RunTranche implements AsyncDisposable {
   #downgradedSteps = 0;
   #salvaged = false;
   #salvageAttempted = false;
+  #salvageNonce = 0;
   readonly #pendingTransportSalvages: PendingTransportSalvageTicket[] = [];
   #closing = false;
 
@@ -202,11 +204,9 @@ export class RunTranche implements AsyncDisposable {
     fn: (view: LeaseView) => Promise<CapFnResult<T>>,
   ): Promise<CapSuccess<T>> {
     const view = await this.#mutex.run(() => this.#acquireSubLease(request, true));
+    let value: CapFnResult<T>;
     try {
-      const value = await fn(view);
-      const usage = usageFrom(value);
-      const receipt = await view.lease.settle(usage);
-      return { output: value.output, receipt };
+      value = await fn(view);
     } catch (error) {
       try {
         await view.lease.cancel();
@@ -215,6 +215,9 @@ export class RunTranche implements AsyncDisposable {
       }
       throw error;
     }
+    const usage = usageFrom(value);
+    const receipt = await view.lease.settle(usage);
+    return { output: value.output, receipt };
   }
 
   async holdAction<T>(
@@ -259,23 +262,9 @@ export class RunTranche implements AsyncDisposable {
       ),
     );
 
+    let value: T;
     try {
-      const value = await fn();
-      const chargedMicroUsd =
-        input.actualMicroUsd === undefined ? estMicroUsd : Math.ceil(input.actualMicroUsd);
-      const receipt = await this.#mutex.run(() =>
-        this.#settleSubLease(view.reservationId, {
-          reservationId: view.reservationId,
-          outcome: "COMPLETED",
-          actualMicroUsd: chargedMicroUsd,
-        }),
-      );
-      return {
-        decision: "HELD",
-        value,
-        receipt,
-        chargedMicroUsd,
-      };
+      value = await fn();
     } catch (error) {
       const outcome = input.retryableOnThrow ? "FAILED_RETRYABLE" : "CANCELLED";
       await this.#mutex
@@ -289,6 +278,21 @@ export class RunTranche implements AsyncDisposable {
         .catch(() => undefined);
       throw error;
     }
+    const chargedMicroUsd =
+      input.actualMicroUsd === undefined ? estMicroUsd : Math.ceil(input.actualMicroUsd);
+    const receipt = await this.#mutex.run(() =>
+      this.#settleSubLease(view.reservationId, {
+        reservationId: view.reservationId,
+        outcome: "COMPLETED",
+        actualMicroUsd: chargedMicroUsd,
+      }),
+    );
+    return {
+      decision: "HELD",
+      value,
+      receipt,
+      chargedMicroUsd,
+    };
   }
 
   asTransport(): MeterHoldTransport {
@@ -371,6 +375,14 @@ export class RunTranche implements AsyncDisposable {
 
   close(): Promise<SettlementReceipt[]> {
     return this.#mutex.run(async () => {
+      if (this.#inFlightSteps > 0) {
+        throw new MeterHoldDeniedError("TRANCHE_BUSY", 409, {
+          error: "TRANCHE_BUSY",
+          tenantId: this.#config.tenantId,
+          runId: this.#config.runId,
+          inFlightSteps: this.#inFlightSteps,
+        });
+      }
       this.#closing = true;
       const unsettled = this.#blocks.filter((block) => !block.settled);
       if (unsettled.length > 0) {
@@ -423,43 +435,42 @@ export class RunTranche implements AsyncDisposable {
       });
     }
 
-    if (!allowInlineSalvage && this.#pendingTransportSalvages.length > 0) {
-      const isSalvageRetryShape =
-        request.onLoopOrRunCap === undefined &&
-        request.stepFingerprint === undefined &&
-        request.runId === undefined &&
-        (request.maxOutputTokens ?? 513) <= 512;
-      if (isSalvageRetryShape) {
-        const requestedSalvageModel = request.model ?? "";
-        const idx = this.#pendingTransportSalvages.findIndex(
-          (ticket) =>
-            ticket.expectedSalvageModel === requestedSalvageModel ||
-            ticket.originalRequestedModel === requestedSalvageModel,
-        );
-        if (idx >= 0) {
-          const [ticket] = this.#pendingTransportSalvages.splice(idx, 1);
-          if (ticket && !ticket.allow) {
-            throw ticket.triggerError;
-          }
-          if (ticket) {
-            const salvageModel = ticket.expectedSalvageModel;
-            const tokens: SdkTokenCounts = {
-              input: request.estimatedInputTokens ?? 0,
-              output: request.maxOutputTokens ?? request.maxTokens ?? 512,
-              cacheRead: request.cacheReadTokens ?? 0,
-              cacheWrite: request.cacheWriteTokens ?? 0,
-              reasoning: request.reasoningTokens ?? 0,
-            };
-            const entry = lookupSdkRate(this.#rateCard, salvageModel);
-            return this.#acquireSalvageSubLease(
-              request,
-              ticket.originalRequestedModel,
-              entry,
-              entry === undefined ? undefined : { model: salvageModel, entry },
-              tokens,
-              ticket.triggerError,
-            );
-          }
+    if (
+      !allowInlineSalvage &&
+      this.#pendingTransportSalvages.length > 0 &&
+      typeof request.idempotencyKey === "string" &&
+      request.idempotencyKey.length > 0
+    ) {
+      const requestedSalvageModel = request.model ?? "";
+      const idx = this.#pendingTransportSalvages.findIndex(
+        (ticket) =>
+          ticket.salvageIdempotencyKey === request.idempotencyKey &&
+          (ticket.expectedSalvageModel === requestedSalvageModel ||
+            ticket.originalRequestedModel === requestedSalvageModel),
+      );
+      if (idx >= 0) {
+        const [ticket] = this.#pendingTransportSalvages.splice(idx, 1);
+        if (ticket && !ticket.allow) {
+          throw ticket.triggerError;
+        }
+        if (ticket) {
+          const salvageModel = ticket.expectedSalvageModel;
+          const tokens: SdkTokenCounts = {
+            input: request.estimatedInputTokens ?? 0,
+            output: request.maxOutputTokens ?? request.maxTokens ?? 512,
+            cacheRead: request.cacheReadTokens ?? 0,
+            cacheWrite: request.cacheWriteTokens ?? 0,
+            reasoning: request.reasoningTokens ?? 0,
+          };
+          const entry = lookupSdkRate(this.#rateCard, salvageModel);
+          return this.#acquireSalvageSubLease(
+            request,
+            ticket.originalRequestedModel,
+            entry,
+            entry === undefined ? undefined : { model: salvageModel, entry },
+            tokens,
+            ticket.triggerError,
+          );
         }
       }
     }
@@ -784,7 +795,10 @@ export class RunTranche implements AsyncDisposable {
         if (allow) {
           this.#salvageAttempted = true;
         }
+        const salvageIdempotencyKey =
+          `mh_salvage_${++this.#salvageNonce}_${this.#config.runId}`.slice(0, 128);
         this.#pendingTransportSalvages.push({
+          salvageIdempotencyKey,
           allow,
           triggerError: denialError,
           originalRequestedModel: requestedModel,
@@ -794,6 +808,10 @@ export class RunTranche implements AsyncDisposable {
             this.#config.fallbackModel ??
             primaryEntry?.fallbackModel ??
             requestedModel,
+        });
+        throw new MeterHoldDeniedError(denialError.code, denialError.status, {
+          ...denialError.body,
+          salvageIdempotencyKey,
         });
       }
     }
@@ -973,6 +991,15 @@ export class RunTranche implements AsyncDisposable {
       return cached;
     }
 
+    if (this.#closing) {
+      throw new MeterHoldDeniedError("TRANCHE_CLOSED", 409, {
+        error: "TRANCHE_CLOSED",
+        tenantId: this.#config.tenantId,
+        runId: this.#config.runId,
+        reservationId: subReservationId,
+      });
+    }
+
     const subLease = this.#inFlightSubLeases.get(subReservationId);
     if (subLease === undefined) {
       throw new MeterHoldDeniedError("RESERVATION_NOT_FOUND", 404, {
@@ -980,24 +1007,6 @@ export class RunTranche implements AsyncDisposable {
         reservationId: subReservationId,
       });
     }
-
-    // Release in-flight hold state immediately before settlement calculation so errors cannot leak holds.
-    this.#inFlightSubLeases.delete(subReservationId);
-    this.#inFlightSteps = Math.max(0, this.#inFlightSteps - 1);
-    if (!subLease.usesUnscopedCapacity || subLease.scopedHoldMicroUsd > 0) {
-      this.#inFlightScopedSteps = Math.max(0, this.#inFlightScopedSteps - 1);
-    }
-    if (subLease.usesUnscopedCapacity) {
-      this.#inFlightUnscopedSteps = Math.max(0, this.#inFlightUnscopedSteps - 1);
-    }
-    this.#inFlightScopedReservedMicroUsd = Math.max(
-      0,
-      this.#inFlightScopedReservedMicroUsd - subLease.scopedHoldMicroUsd,
-    );
-    this.#inFlightUnscopedReservedMicroUsd = Math.max(
-      0,
-      this.#inFlightUnscopedReservedMicroUsd - subLease.unscopedHoldMicroUsd,
-    );
 
     const rawOutcome = body.outcome;
     const outcome =
@@ -1015,6 +1024,15 @@ export class RunTranche implements AsyncDisposable {
       if (explicitActual !== undefined) {
         actualMicroUsd = explicitActual;
       } else if (subLease.kind === "action") {
+        actualMicroUsd = subLease.estMicroUsd;
+      } else if (
+        body.actualMicroUsd === undefined &&
+        body.inputTokens === undefined &&
+        body.outputTokens === undefined &&
+        body.cacheReadTokens === undefined &&
+        body.cacheWriteTokens === undefined &&
+        body.reasoningTokens === undefined
+      ) {
         actualMicroUsd = subLease.estMicroUsd;
       } else {
         const entry = lookupSdkRate(this.#rateCard, subLease.approvedModel);
@@ -1036,6 +1054,24 @@ export class RunTranche implements AsyncDisposable {
         );
       }
     }
+
+    // Release in-flight hold state only after pricing succeeds so UNKNOWN_MODEL leaves the sub-lease open and retryable.
+    this.#inFlightSubLeases.delete(subReservationId);
+    this.#inFlightSteps = Math.max(0, this.#inFlightSteps - 1);
+    if (!subLease.usesUnscopedCapacity || subLease.scopedHoldMicroUsd > 0) {
+      this.#inFlightScopedSteps = Math.max(0, this.#inFlightScopedSteps - 1);
+    }
+    if (subLease.usesUnscopedCapacity) {
+      this.#inFlightUnscopedSteps = Math.max(0, this.#inFlightUnscopedSteps - 1);
+    }
+    this.#inFlightScopedReservedMicroUsd = Math.max(
+      0,
+      this.#inFlightScopedReservedMicroUsd - subLease.scopedHoldMicroUsd,
+    );
+    this.#inFlightUnscopedReservedMicroUsd = Math.max(
+      0,
+      this.#inFlightUnscopedReservedMicroUsd - subLease.unscopedHoldMicroUsd,
+    );
 
     if (outcome === "COMPLETED") {
       this.#stepsCompleted += 1;

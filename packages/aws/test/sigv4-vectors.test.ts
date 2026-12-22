@@ -30,10 +30,10 @@ function loadVectors(): SigV4VectorFile {
 }
 
 describe("shared cross-language SigV4 conformance vectors (spec/sigv4-vectors.json)", () => {
-  it("contains at least 4 deterministic vectors covering Lambda URL, API Gateway RFC 3986 query/path, custom domain, and UTF-8 body", () => {
+  it("contains at least 5 deterministic vectors covering Lambda URL, API Gateway RFC 3986 query/path, custom domain, UTF-8 body, and header whitespace collapsing", () => {
     const doc = loadVectors();
     expect(doc.version).toBe(1);
-    expect(doc.vectors.length).toBeGreaterThanOrEqual(4);
+    expect(doc.vectors.length).toBeGreaterThanOrEqual(5);
 
     expect(
       doc.vectors.some(
@@ -76,6 +76,14 @@ describe("shared cross-language SigV4 conformance vectors (spec/sigv4-vectors.js
           v.body === '{"tenantId":"acme","note":"café — €100"}' &&
           v.expectedHeaders["x-amz-content-sha256"] ===
             createHash("sha256").update('{"tenantId":"acme","note":"café — €100"}', "utf8").digest("hex"),
+      ),
+    ).toBe(true);
+
+    expect(
+      doc.vectors.some(
+        (v) =>
+          v.headers["X-Custom-Note"] === "  alpha   beta\t\tgamma  " &&
+          v.expectedHeaders["x-custom-note"] === "alpha beta gamma",
       ),
     ).toBe(true);
   });

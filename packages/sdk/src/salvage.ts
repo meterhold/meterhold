@@ -13,10 +13,13 @@ export function salvageReserveBody(
   const suggested = error.body.suggestedRescueModel;
   const model =
     typeof suggested === "string" && suggested.length > 0 ? suggested : (fallbackModel ?? request.model);
+  const salvageIdempotencyKey = error.body.salvageIdempotencyKey;
   const idempotencyKey =
-    request.idempotencyKey === undefined
-      ? undefined
-      : `${truncate(request.idempotencyKey, IDEMPOTENCY_LIMIT - SALVAGE_SUFFIX.length)}${SALVAGE_SUFFIX}`;
+    typeof salvageIdempotencyKey === "string" && salvageIdempotencyKey.length > 0
+      ? salvageIdempotencyKey
+      : request.idempotencyKey === undefined
+        ? undefined
+        : `${truncate(request.idempotencyKey, IDEMPOTENCY_LIMIT - SALVAGE_SUFFIX.length)}${SALVAGE_SUFFIX}`;
   return {
     tenantId: request.tenantId,
     model,

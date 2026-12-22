@@ -1674,40 +1674,354 @@ describe("RunTranche", () => {
       await capTranche.close();
     });
 
-    it("releases in-flight hold state when settlement calculation throws UNKNOWN_MODEL", async () => {
-      const { client, history } = createRepoHarness();
+    it("keeps sub-lease open and retryable when settlement throws UNKNOWN_MODEL", async () => {
+      const { repo, client, history } = createRepoHarness();
       const tranche = await client.openTranche({
         tenantId: "acme",
-        runId: "run-settle-throw-leak",
+        runId: "run-settle-unknown-retryable",
         runHardCapMicroUsd: 10_000,
         trancheMicroUsd: 10_000,
         maxUnflushedMicroUsd: 10_000,
       });
 
-      // Custom unlisted model passes explicit estMicroUsd=8_000 at reserve, then omits actualMicroUsd at settle => throws 400 UNKNOWN_MODEL
+      const transportClient = new MeterHoldClient({ transport: tranche.asTransport() });
+      const reserved = await transportClient.reserve({
+        tenantId: "acme",
+        model: "unlisted-custom-v1",
+        estMicroUsd: 8_000,
+        maxOutputTokens: 100,
+      });
+
+      // Token-only settle on an unlisted model throws 400 UNKNOWN_MODEL without releasing the sub-lease.
       await expect(
-        tranche.withStep(
-          { model: "unlisted-custom-v1", estMicroUsd: 8_000, maxOutputTokens: 100 },
-          async () => ({ output: "bad-settle", inputTokens: 100, outputTokens: 50 }),
-        ),
+        transportClient.settle({
+          reservationId: reserved.reservationId,
+          outcome: "COMPLETED",
+          inputTokens: 100,
+          outputTokens: 50,
+        }),
       ).rejects.toMatchObject({
         code: "UNKNOWN_MODEL",
         status: 400,
       });
 
-      // If the 8_000 hold leaked, this next 8_000 step would fail with RUN_BUDGET_EXCEEDED (8_000 + 8_000 > 10_000)!
-      const next = await tranche.withStep(
-        { model: "gpt-5.2-mini", estMicroUsd: 8_000, maxOutputTokens: 100 },
-        async () => ({ output: "recovered", actualMicroUsd: 6_000 }),
-      );
-      expect(next.output).toBe("recovered");
-      expect(history.reserves).toHaveLength(1);
+      // Sub-lease stays open: close() rejects TRANCHE_BUSY without settling the block!
+      await expect(tranche.close()).rejects.toMatchObject({
+        code: "TRANCHE_BUSY",
+        status: 409,
+        body: { error: "TRANCHE_BUSY", inFlightSteps: 1 },
+      });
+      expect(history.settles).toHaveLength(0);
+
+      // Retrying settle with explicit actualMicroUsd succeeds and records spend on close().
+      const subReceipt = await transportClient.settle({
+        reservationId: reserved.reservationId,
+        outcome: "COMPLETED",
+        actualMicroUsd: 6_000,
+      });
+      expect(subReceipt.actualMicroUsd).toBe(6_000);
 
       const receipts = await tranche.close();
       expect(receipts).toHaveLength(1);
       expect(receipts[0]?.actualMicroUsd).toBe(6_000);
       const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
       expect(summary.stepsCompleted).toBe(1);
+      expect(repo.debugState().caps.get(capMapKey("acme", "2026-12"))?.spentMicroUsd).toBe(6_000);
+    });
+
+    it("rejects close() with 409 TRANCHE_BUSY while a step is in-flight, then settles real spend once the step finishes", async () => {
+      const { repo, client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-busy-close",
+        runHardCapMicroUsd: 50_000,
+        trancheMicroUsd: 50_000,
+        maxUnflushedMicroUsd: 50_000,
+      });
+
+      let stepEntered!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        stepEntered = resolve;
+      });
+      let releaseStep!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseStep = resolve;
+      });
+
+      const stepPromise = tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 10_000, maxOutputTokens: 200 },
+        async () => {
+          stepEntered();
+          await gate;
+          return { output: "real-work", actualMicroUsd: 7_500 };
+        },
+      );
+
+      await entered;
+
+      // Calling close() mid-flight MUST fail with 409 TRANCHE_BUSY without posting /v1/settle or marking closing.
+      await expect(tranche.close()).rejects.toMatchObject({
+        name: "MeterHoldDeniedError",
+        code: "TRANCHE_BUSY",
+        status: 409,
+        body: {
+          error: "TRANCHE_BUSY",
+          tenantId: "acme",
+          runId: "run-busy-close",
+          inFlightSteps: 1,
+        },
+      });
+      expect(history.settles).toHaveLength(0);
+
+      // Once the in-flight step completes and settles locally, close() settles the real spend onto the backend.
+      releaseStep();
+      const stepResult = await stepPromise;
+      expect(stepResult.output).toBe("real-work");
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(7_500);
+      expect(history.settles).toHaveLength(1);
+      expect(repo.debugState().caps.get(capMapKey("acme", "2026-12"))?.spentMicroUsd).toBe(7_500);
+
+      // Settling an unknown sub-reservation after close() rejects with 409 TRANCHE_CLOSED.
+      const transportClient = new MeterHoldClient({ transport: tranche.asTransport() });
+      await expect(
+        transportClient.settle({
+          reservationId: "tranche_sub_999",
+          outcome: "COMPLETED",
+          actualMicroUsd: 100,
+        }),
+      ).rejects.toMatchObject({
+        code: "TRANCHE_CLOSED",
+        status: 409,
+        body: { error: "TRANCHE_CLOSED", reservationId: "tranche_sub_999" },
+      });
+    });
+
+    it("correlates transport salvage tickets by unique nonce so unrelated <=512-token calls cannot steal a queued salvage ticket", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-salvage-nonce",
+        runHardCapMicroUsd: 200_000,
+        trancheMicroUsd: 100_000,
+      });
+
+      const transport = tranche.asTransport();
+      const transportClient = new MeterHoldClient({ transport });
+      const fpRepeat = hashStep({ toolName: "search", canonicalArgs: { q: "loop" } });
+
+      // Seed 2 identical fingerprints so the 3rd triggers LOOP_DETECTED.
+      for (let i = 0; i < 2; i += 1) {
+        await transportClient.withCap(
+          {
+            tenantId: "acme",
+            model: "gpt-5.2",
+            estimatedInputTokens: 200,
+            maxOutputTokens: 1_000,
+            stepFingerprint: fpRepeat,
+          },
+          async () => ({ output: `step-${i}`, inputTokens: 200, outputTokens: 50 }),
+        );
+      }
+
+      // Queue a pending transport salvage ticket directly via transport.reserve (simulating openGovernedLease step 1).
+      const denied = await transport.reserve({
+        tenantId: "acme",
+        model: "gpt-5.2",
+        estimatedInputTokens: 200,
+        maxOutputTokens: 1_000,
+        stepFingerprint: fpRepeat,
+        onLoopOrRunCap: "salvage-final-answer",
+      } as ReserveBody);
+      expect(denied.ok).toBe(false);
+      if (denied.ok) throw new Error("expected LOOP_DETECTED denial");
+      expect(denied.code).toBe("LOOP_DETECTED");
+      expect(typeof denied.body.salvageIdempotencyKey).toBe("string");
+      const salvageKey = String(denied.body.salvageIdempotencyKey);
+      expect(salvageKey.startsWith("mh_salvage_")).toBe(true);
+      expect(salvageKey.length).toBeLessThanOrEqual(128);
+
+      // An unrelated call matching the old heuristic shape ({ model: "gpt-5.2-mini", maxOutputTokens: 256 }, no matching idempotencyKey)
+      // MUST NOT steal the queued salvage ticket!
+      const unrelated = await transportClient.withCap(
+        {
+          tenantId: "acme",
+          model: "gpt-5.2-mini",
+          estimatedInputTokens: 100,
+          maxOutputTokens: 256,
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(false);
+          expect(view.downgraded).toBe(false);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          return { output: "unrelated-ok", inputTokens: 100, outputTokens: 40 };
+        },
+      );
+      expect(unrelated.output).toBe("unrelated-ok");
+
+      // Now the real salvage retry carrying the exact salvageIdempotencyKey consumes the ticket cleanly!
+      const salvageRes = await transport.reserve({
+        tenantId: "acme",
+        model: "gpt-5.2-mini",
+        estimatedInputTokens: 200,
+        maxOutputTokens: 512,
+        idempotencyKey: salvageKey,
+      });
+      expect(salvageRes.ok).toBe(true);
+      if (!salvageRes.ok) throw new Error("expected salvage reserve to succeed");
+      expect(salvageRes.value.approvedModel).toBe("gpt-5.2-mini");
+      expect(salvageRes.value.downgraded).toBe(true);
+
+      const salvageSettle = await transport.settle({
+        reservationId: salvageRes.value.reservationId,
+        outcome: "COMPLETED",
+        inputTokens: 200,
+        outputTokens: 60,
+      });
+      expect(salvageSettle.ok).toBe(true);
+
+      await tranche.close();
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.stepsCompleted).toBe(4);
+      expect(summary.downgradedSteps).toBe(1);
+    });
+
+    it("never cancels a completed callback when settle(COMPLETED) fails in withStep or holdAction", async () => {
+      // 1. withStep: fn() succeeds on unlisted model, settle(COMPLETED) throws UNKNOWN_MODEL => lease.cancel() MUST NOT run!
+      const { client } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-no-cancel-after-fn",
+        runHardCapMicroUsd: 50_000,
+        trancheMicroUsd: 50_000,
+      });
+
+      let cancelCalls = 0;
+      let capturedReservationId = "";
+      await expect(
+        tranche.withStep(
+          { model: "unlisted-no-cancel-v1", estMicroUsd: 5_000, maxOutputTokens: 100 },
+          async (view) => {
+            capturedReservationId = view.reservationId;
+            const origCancel = view.lease.cancel.bind(view.lease);
+            view.lease.cancel = () => {
+              cancelCalls += 1;
+              return origCancel();
+            };
+            return { output: "completed-llm", inputTokens: 100, outputTokens: 50 };
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: "UNKNOWN_MODEL",
+        status: 400,
+      });
+      expect(cancelCalls).toBe(0);
+
+      // Sub-lease is still open (was NOT cancelled to $0) so explicit retry with actualMicroUsd records real spend!
+      await expect(tranche.close()).rejects.toMatchObject({ code: "TRANCHE_BUSY", status: 409 });
+      const transportClient = new MeterHoldClient({ transport: tranche.asTransport() });
+      await transportClient.settle({
+        reservationId: capturedReservationId,
+        outcome: "COMPLETED",
+        actualMicroUsd: 4_200,
+      });
+      const receipts = await tranche.close();
+      expect(receipts[0]?.actualMicroUsd).toBe(4_200);
+
+      // 2. holdAction: fn() succeeds, opportunistic checkpoint settle fails with non-unavailable 400 => MUST NOT issue CANCELLED!
+      const { repo } = createRepoHarness();
+      const actionSettles: Record<string, unknown>[] = [];
+      let failFirstSettle = true;
+      const customClient = new MeterHoldClient({
+        transport: {
+          async reserve(body) {
+            const res = await repo.reserve(body);
+            if (!res.ok) return { ok: false, code: res.error, status: res.httpStatus, body: res.body };
+            return {
+              ok: true,
+              value: {
+                reservationId: res.reservationId,
+                tenantId: res.tenantId,
+                period: res.period,
+                requestedModel: res.requestedModel,
+                approvedModel: res.approvedModel,
+                estMicroUsd: res.estMicroUsd,
+                downgraded: res.downgraded,
+                ...(res.tenantStatus === undefined ? {} : { tenantStatus: res.tenantStatus }),
+                expiresAt: res.expiresAt,
+                idempotent: res.idempotent,
+              },
+            };
+          },
+          async settle(body) {
+            actionSettles.push(structuredClone(body));
+            if (failFirstSettle) {
+              failFirstSettle = false;
+              return { ok: false, code: "VALIDATION_ERROR", status: 400, body: { error: "VALIDATION_ERROR" } };
+            }
+            const res = await repo.settle(body);
+            if (!res.ok) return { ok: false, code: res.error, status: res.httpStatus, body: res.body };
+            return { ok: true, value: res.receipt };
+          },
+        },
+      });
+      const actionTranche = await customClient.openTranche({
+        tenantId: "acme",
+        runId: "run-action-no-cancel",
+        runHardCapMicroUsd: 50_000,
+        trancheMicroUsd: 20_000,
+        maxUnflushedMicroUsd: 5_000,
+      });
+      await expect(
+        actionTranche.holdAction({ action: "exa.search", estMicroUsd: 8_000, actualMicroUsd: 7_000 }, async () => "paid"),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR", status: 400 });
+      // Only the COMPLETED checkpoint settle was attempted — NEVER a CANCELLED settle!
+      expect(actionSettles).toHaveLength(1);
+      expect(actionSettles[0]?.outcome).toBe("COMPLETED");
+      const actionReceipts = await actionTranche.close();
+      expect(actionReceipts[0]?.actualMicroUsd).toBe(7_000);
+    });
+
+    it("charges reserved estMicroUsd when a completed LLM step omits all usage fields, while explicit zero tokens or actualMicroUsd bills 0", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-omitted-usage",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 100_000,
+      });
+
+      // Step 1: omitted usage => charges reserved estMicroUsd (5_000)
+      const omitted = await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 5_000, maxOutputTokens: 200 },
+        async () => ({ output: "ok" }),
+      );
+      expect(omitted.output).toBe("ok");
+      expect(omitted.receipt.actualMicroUsd).toBe(5_000);
+
+      // Step 2: explicit zero tokens => bills 0
+      const zeroTokens = await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 5_000, maxOutputTokens: 200 },
+        async () => ({ output: "ok", inputTokens: 0, outputTokens: 0 }),
+      );
+      expect(zeroTokens.receipt.actualMicroUsd).toBe(0);
+
+      // Step 3: explicit actualMicroUsd: 0 => bills 0
+      const zeroActual = await tranche.withStep(
+        { model: "gpt-5.2", estMicroUsd: 5_000, maxOutputTokens: 200 },
+        async () => ({ output: "ok", actualMicroUsd: 0 }),
+      );
+      expect(zeroActual.receipt.actualMicroUsd).toBe(0);
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(5_000);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.stepsCompleted).toBe(3);
+      expect(summary.models["gpt-5.2"]?.microUsd).toBe(5_000);
     });
 
     it("preserves completed step outputs when opportunistic mid-run checkpoints hit transient MeterHoldUnavailableError while keeping explicit checkpoint() and close() strict", async () => {

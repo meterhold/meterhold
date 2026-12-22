@@ -61,7 +61,7 @@ export function meterholdMiddleware(
       try {
         const streamed = await invokeModel("stream", doStream, params, view, request.model ?? "", options.models);
         const ceiling = request.maxOutputTokens ?? request.maxTokens ?? 4096;
-        return wrapStreamedResult(view.lease, streamed, ceiling);
+        return wrapStreamedResult(view.lease, streamed, ceiling, request.estimatedInputTokens);
       } catch (error) {
         await view.lease.cancel().catch(() => undefined);
         throw error;
@@ -139,16 +139,63 @@ function normalizeUsage(record: Record<string, unknown>): Usage {
 
 function numberField(record: Record<string, unknown>, key: string): number | undefined {
   const value = record[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.ceil(value)
+    : undefined;
 }
 
-function wrapStreamedResult(lease: LeaseFinalizer, streamed: unknown, ceiling: number): unknown {
-  if (isReadable(streamed)) return wrapReadable(lease, streamed, ceiling);
-  if (isAsyncIterable(streamed)) return wrapAsyncParts(lease, streamed);
+function validEstimatedInputTokens(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.ceil(value)
+    : undefined;
+}
+
+function hasObservedUsage(usage: Usage): boolean {
+  return (
+    usage.inputTokens !== undefined ||
+    usage.outputTokens !== undefined ||
+    usage.cacheReadTokens !== undefined ||
+    usage.cacheWriteTokens !== undefined ||
+    usage.reasoningTokens !== undefined ||
+    usage.actualMicroUsd !== undefined
+  );
+}
+
+function partialFinalizeAction(
+  chunks: number,
+  chars: number,
+  usage: Usage,
+  estimatedInputTokens?: number,
+): FinalizeAction {
+  if (chunks === 0 && !hasObservedUsage(usage)) {
+    return { outcome: "CANCELLED" };
+  }
+  const partial: Usage = { ...usage };
+  const validEstInput = validEstimatedInputTokens(estimatedInputTokens);
+  const inputTokens = partial.inputTokens ?? validEstInput;
+  if (inputTokens !== undefined) {
+    partial.inputTokens = inputTokens;
+  }
+  partial.outputTokens = partial.outputTokens ?? Math.max(1, Math.ceil(chars / 4));
+  return { outcome: "COMPLETED", usage: partial };
+}
+
+function wrapStreamedResult(
+  lease: LeaseFinalizer,
+  streamed: unknown,
+  ceiling: number,
+  estimatedInputTokens?: number,
+): unknown {
+  if (isReadable(streamed)) return wrapReadable(lease, streamed, ceiling, estimatedInputTokens);
+  if (isAsyncIterable(streamed)) return wrapAsyncParts(lease, streamed, estimatedInputTokens);
   if (typeof streamed === "object" && streamed !== null && "stream" in streamed) {
     const record = streamed as { stream: unknown };
-    if (isReadable(record.stream)) return { ...record, stream: wrapReadable(lease, record.stream, ceiling) };
-    if (isAsyncIterable(record.stream)) return { ...record, stream: wrapAsyncParts(lease, record.stream) };
+    if (isReadable(record.stream)) {
+      return { ...record, stream: wrapReadable(lease, record.stream, ceiling, estimatedInputTokens) };
+    }
+    if (isAsyncIterable(record.stream)) {
+      return { ...record, stream: wrapAsyncParts(lease, record.stream, estimatedInputTokens) };
+    }
   }
   void lease.finalize({ outcome: "COMPLETED", usage: {} });
   return streamed;
@@ -158,9 +205,11 @@ function wrapReadable(
   lease: LeaseFinalizer,
   stream: ReadableStream<unknown>,
   ceiling: number,
+  estimatedInputTokens?: number,
 ): ReadableStream<unknown> {
   const reader = stream.getReader();
   let usage: Usage = {};
+  let chunks = 0;
   let chars = 0;
   let settled = false;
   const finish = (action: FinalizeAction): Promise<void> => {
@@ -171,54 +220,76 @@ function wrapReadable(
       () => undefined,
     );
   };
-  return new ReadableStream({
-    async pull(controller) {
-      try {
-        const next = await reader.read();
-        if (next.done) {
-          controller.close();
-          await finish({ outcome: "COMPLETED", usage });
-          return;
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        try {
+          const next = await reader.read();
+          if (next.done) {
+            controller.close();
+            await finish({ outcome: "COMPLETED", usage });
+            return;
+          }
+          chunks += 1;
+          usage = { ...usage, ...usageFromStreamPart(next.value) };
+          chars += textLength(next.value);
+          const estimated = Math.ceil(chars / 4);
+          if (estimated > ceiling) {
+            const validEstInput = validEstimatedInputTokens(estimatedInputTokens);
+            usage = {
+              ...usage,
+              ...(usage.inputTokens === undefined && validEstInput !== undefined
+                ? { inputTokens: validEstInput }
+                : {}),
+              outputTokens: estimated,
+            };
+            await reader.cancel().catch(() => undefined);
+            controller.close();
+            await finish({ outcome: "COMPLETED", usage });
+            return;
+          }
+          controller.enqueue(next.value);
+        } catch (error) {
+          await finish(partialFinalizeAction(chunks, chars, usage, estimatedInputTokens));
+          controller.error(error);
         }
-        usage = { ...usage, ...usageFromStreamPart(next.value) };
-        chars += textLength(next.value);
-        const estimated = Math.ceil(chars / 4);
-        if (estimated > ceiling) {
-          usage = { ...usage, outputTokens: estimated };
-          await reader.cancel().catch(() => undefined);
-          controller.close();
-          await finish({ outcome: "COMPLETED", usage });
-          return;
-        }
-        controller.enqueue(next.value);
-      } catch (error) {
-        await finish({ outcome: "CANCELLED" });
-        controller.error(error);
-      }
+      },
+      async cancel(reason) {
+        await reader.cancel(reason).catch(() => undefined);
+        await finish(partialFinalizeAction(chunks, chars, usage, estimatedInputTokens));
+      },
     },
-    async cancel(reason) {
-      await reader.cancel(reason).catch(() => undefined);
-      await finish({ outcome: "CANCELLED" });
-    },
-  });
+    { highWaterMark: 0 },
+  );
 }
 
-async function* wrapAsyncParts(lease: LeaseFinalizer, source: AsyncIterable<unknown>): AsyncGenerator<unknown> {
+async function* wrapAsyncParts(
+  lease: LeaseFinalizer,
+  source: AsyncIterable<unknown>,
+  estimatedInputTokens?: number,
+): AsyncGenerator<unknown> {
   let usage: Usage = {};
+  let chunks = 0;
+  let chars = 0;
   let settled = false;
+  const finish = async (action: FinalizeAction): Promise<void> => {
+    if (settled) return;
+    settled = true;
+    await lease.finalize(action);
+  };
   try {
     for await (const part of source) {
+      chunks += 1;
       usage = { ...usage, ...usageFromStreamPart(part) };
+      chars += textLength(part);
       yield part;
     }
-    settled = true;
-    await lease.finalize({ outcome: "COMPLETED", usage });
+    await finish({ outcome: "COMPLETED", usage });
   } catch (error) {
-    settled = true;
-    await lease.finalize({ outcome: "CANCELLED" });
+    await finish(partialFinalizeAction(chunks, chars, usage, estimatedInputTokens));
     throw error;
   } finally {
-    if (!settled) await lease.finalize({ outcome: "CANCELLED" });
+    await finish(partialFinalizeAction(chunks, chars, usage, estimatedInputTokens));
   }
 }
 
@@ -235,6 +306,7 @@ function textLength(value: unknown): number {
   if (typeof value !== "object" || value === null) return 0;
   const record = value as Record<string, unknown>;
   if (typeof record.text === "string") return record.text.length;
+  if (typeof record.textDelta === "string") return record.textDelta.length;
   if (typeof record.delta === "string") return record.delta.length;
   return 0;
 }

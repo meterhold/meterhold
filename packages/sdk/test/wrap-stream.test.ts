@@ -46,8 +46,8 @@ describe("wrapStream", () => {
     expect(calls).toEqual(["COMPLETED"]);
   });
 
-  it("cancels once when the source throws", async () => {
-    const { lease, calls } = trackingLease();
+  it("settles partial usage by default when the source throws after >= 1 chunk", async () => {
+    const { lease, calls, payloads } = trackingLease();
     async function* source() {
       yield "a";
       throw new Error("boom");
@@ -57,11 +57,12 @@ describe("wrapStream", () => {
         // drain
       }
     }).rejects.toThrow("boom");
-    expect(calls).toEqual(["CANCELLED"]);
+    expect(calls).toEqual(["COMPLETED"]);
+    expect(payloads[0]).toMatchObject({ outcome: "COMPLETED", outputTokens: 1 });
   });
 
-  it("cancels once when the consumer breaks", async () => {
-    const { lease, calls } = trackingLease();
+  it("settles partial usage by default when the consumer breaks after >= 1 chunk", async () => {
+    const { lease, calls, payloads } = trackingLease();
     async function* source() {
       yield "a";
       yield "b";
@@ -69,10 +70,11 @@ describe("wrapStream", () => {
     const generator = wrapAsyncIterable(lease, source());
     await generator.next();
     await generator.return(undefined);
-    expect(calls).toEqual(["CANCELLED"]);
+    expect(calls).toEqual(["COMPLETED"]);
+    expect(payloads[0]).toMatchObject({ outcome: "COMPLETED", outputTokens: 1 });
   });
 
-  it("cancels once when a ReadableStream is cancelled", async () => {
+  it("cancels once when a ReadableStream is cancelled before any chunk is pulled", async () => {
     const { lease, calls } = trackingLease();
     const stream = new ReadableStream<string>({
       start(controller) {
@@ -81,6 +83,18 @@ describe("wrapStream", () => {
     });
     const wrapped = wrapStream(lease, stream);
     await wrapped.cancel();
+    expect(calls).toEqual(["CANCELLED"]);
+  });
+
+  it("cancels once when settlePartialOnAbort is explicitly false even after >= 1 chunk", async () => {
+    const { lease, calls } = trackingLease();
+    async function* source() {
+      yield "a";
+      yield "b";
+    }
+    for await (const _item of wrapAsyncIterable(lease, source(), { settlePartialOnAbort: false })) {
+      break;
+    }
     expect(calls).toEqual(["CANCELLED"]);
   });
 
@@ -114,7 +128,7 @@ describe("wrapStream", () => {
     for await (const _ of wrapAsyncIterable(broken.finalizer, longSource())) {
       break;
     }
-    expect(broken.actions).toEqual([{ outcome: "CANCELLED" }]);
+    expect(broken.actions).toEqual([{ outcome: "COMPLETED", usage: { outputTokens: 1 } }]);
 
     const failed = spyFinalizer();
     async function* errSource() {
@@ -126,7 +140,19 @@ describe("wrapStream", () => {
         // drain
       }
     }).rejects.toThrow("fail");
-    expect(failed.actions).toEqual([{ outcome: "CANCELLED" }]);
+    expect(failed.actions).toEqual([{ outcome: "COMPLETED", usage: { outputTokens: 1 } }]);
+
+    const zeroChunkErr = spyFinalizer();
+    async function* preErrSource(): AsyncGenerator<string> {
+      throw new Error("fail-before-chunk");
+      yield "unreachable";
+    }
+    await expect(async () => {
+      for await (const _ of wrapAsyncIterable(zeroChunkErr.finalizer, preErrSource())) {
+        // drain
+      }
+    }).rejects.toThrow("fail-before-chunk");
+    expect(zeroChunkErr.actions).toEqual([{ outcome: "CANCELLED" }]);
   });
 
   it("accumulates usageExtractor chunks and falls back to estimateChunkOutputChars on normal completion", async () => {
@@ -461,6 +487,58 @@ describe("wrapStream", () => {
         },
       ]);
     }
+  });
+
+  it("drops negative usage patches and ceils positive fractional counts in applyUsagePatch", async () => {
+    const spy = spyFinalizer();
+    async function* chunks(): AsyncGenerator<{ usage?: Partial<Usage> }> {
+      yield {
+        usage: {
+          inputTokens: -10,
+          outputTokens: -5,
+          cacheReadTokens: -1,
+          cacheWriteTokens: -2,
+          reasoningTokens: -3,
+          actualMicroUsd: -100,
+        },
+      };
+      yield {
+        usage: {
+          inputTokens: 12.2,
+          outputTokens: 4.1,
+          cacheReadTokens: 0.5,
+          cacheWriteTokens: 2.9,
+          reasoningTokens: 1.1,
+          actualMicroUsd: 99.3,
+        },
+      };
+      yield {
+        usage: {
+          inputTokens: -999,
+          outputTokens: Number.NaN,
+        },
+      };
+    }
+
+    for await (const _ of wrapAsyncIterable(spy.finalizer, chunks(), {
+      usage: { inputTokens: -50, actualMicroUsd: -1 },
+      usageExtractor: (c) => c.usage,
+    })) {
+      // drain
+    }
+    expect(spy.actions).toEqual([
+      {
+        outcome: "COMPLETED",
+        usage: {
+          inputTokens: 13,
+          outputTokens: 5,
+          cacheReadTokens: 1,
+          cacheWriteTokens: 3,
+          reasoningTokens: 2,
+          actualMicroUsd: 100,
+        },
+      },
+    ]);
   });
 
   it("re-exports standalone DEFAULT_RATE_CARD and RATE_CARD_AS_OF matching spec/default-rate-card.json", () => {

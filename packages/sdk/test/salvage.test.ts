@@ -56,6 +56,20 @@ describe("salvage-final-answer", () => {
     );
     expect(withMeta.costCategory).toBe("COGS");
     expect(withMeta.leaseTtlSeconds).toBe(120);
+
+    const withNonce = salvageReserveBody(
+      {
+        tenantId: "acme",
+        model: "flagship",
+        idempotencyKey: "caller-key",
+        maxOutputTokens: 2048,
+      },
+      new MeterHoldDeniedError("LOOP_DETECTED", 429, {
+        suggestedRescueModel: "cheap",
+        salvageIdempotencyKey: "mh_salvage_1_run-1",
+      }),
+    );
+    expect(withNonce.idempotencyKey).toBe("mh_salvage_1_run-1");
   });
 
   it("issues one tool-free salvage and never a second", async () => {
@@ -109,5 +123,36 @@ describe("salvage-final-answer", () => {
         return { output: "nope" };
       }),
     ).rejects.toThrow("salvage callback failed");
+  });
+
+  it("does not cancel a completed withCap callback when settle(COMPLETED) fails", async () => {
+    const { client, calls } = clientWith(
+      async (input) => {
+        if (String(input).endsWith("/v1/settle")) {
+          return jsonResponse(503, { error: "UNAVAILABLE" });
+        }
+        return jsonResponse(200, reserveOk);
+      },
+      { onUnavailable: "fail-open" },
+    );
+    let fnCalls = 0;
+    await expect(
+      client.withCap(
+        { tenantId: "acme", model: "flagship", maxOutputTokens: 100 },
+        async () => {
+          fnCalls += 1;
+          return { output: "real-output", inputTokens: 10, outputTokens: 20 };
+        },
+      ),
+    ).rejects.toMatchObject({ name: "MeterHoldUnavailableError", status: 503 });
+
+    expect(fnCalls).toBe(1);
+    const settles = calls.filter((call) => call.url.endsWith("/v1/settle"));
+    expect(settles).toHaveLength(1);
+    expect(settles[0]?.body).toMatchObject({
+      outcome: "COMPLETED",
+      inputTokens: 10,
+      outputTokens: 20,
+    });
   });
 });

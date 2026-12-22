@@ -21,7 +21,7 @@ export function signAwsRequest(input: {
   const bodyHash = sha256Hex(input.body);
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(input.headers)) {
-    headers[name.toLowerCase()] = value.trim();
+    headers[name.toLowerCase()] = value.trim().replace(/[ \t]+/g, " ");
   }
   headers.host = input.url.host;
   headers["x-amz-date"] = amzDate;

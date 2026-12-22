@@ -107,6 +107,34 @@
         "x-amz-security-token": "FwoGZXIvYXdzEBYaDEXAMPLEUTF8TOKEN==",
         "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261221/ap-northeast-1/lambda/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=a94266638bbbab6f8561615bafa14d20b0146003b0d3d94a3632bd22990fdb75"
       }
+    },
+    {
+      "name": "lambda-url-post-header-whitespace-collapse",
+      "description": "Lambda Function URL POST with custom header containing leading/trailing whitespace and sequential internal spaces and tabs collapsed per SigV4",
+      "method": "POST",
+      "url": "https://abc123xyz.lambda-url.us-east-2.on.aws/v1/reserve",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Custom-Note": "  alpha   beta\t\tgamma  "
+      },
+      "body": "{\"tenantId\":\"acme\",\"model\":\"gpt-5.2-mini\",\"maxOutputTokens\":128}",
+      "now": "2026-12-21T15:04:05.000Z",
+      "region": "us-east-2",
+      "service": "lambda",
+      "credentials": {
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      },
+      "expectedService": "lambda",
+      "expectedRegion": "us-east-2",
+      "expectedHeaders": {
+        "content-type": "application/json",
+        "x-custom-note": "alpha beta gamma",
+        "host": "abc123xyz.lambda-url.us-east-2.on.aws",
+        "x-amz-date": "20261221T150405Z",
+        "x-amz-content-sha256": "bbd5622b8860d5b9f6ec2966e0460a010c0be1d40bbc3a7a1e305a73c03c0d0d",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261221/us-east-2/lambda/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-custom-note, Signature=e5b2d6e88fa18f8b832e9062437cd7cde67954f241d466820d39a780b8185483"
+      }
     }
   ]
 }

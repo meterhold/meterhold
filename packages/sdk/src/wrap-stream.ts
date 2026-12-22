@@ -13,31 +13,42 @@ export interface WrapStreamOptions<T = unknown> {
   estimateChunkOutputChars?: (chunk: T) => number;
 }
 
+function nonNegativeCeil(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.ceil(value);
+}
+
 function applyUsagePatch(target: Usage, patch: Partial<Usage> | undefined): boolean {
   if (!patch) return false;
   let touched = false;
-  if (typeof patch.inputTokens === "number" && Number.isFinite(patch.inputTokens)) {
-    target.inputTokens = patch.inputTokens;
+  const inputTokens = nonNegativeCeil(patch.inputTokens);
+  if (inputTokens !== undefined) {
+    target.inputTokens = inputTokens;
     touched = true;
   }
-  if (typeof patch.outputTokens === "number" && Number.isFinite(patch.outputTokens)) {
-    target.outputTokens = patch.outputTokens;
+  const outputTokens = nonNegativeCeil(patch.outputTokens);
+  if (outputTokens !== undefined) {
+    target.outputTokens = outputTokens;
     touched = true;
   }
-  if (typeof patch.cacheReadTokens === "number" && Number.isFinite(patch.cacheReadTokens)) {
-    target.cacheReadTokens = patch.cacheReadTokens;
+  const cacheReadTokens = nonNegativeCeil(patch.cacheReadTokens);
+  if (cacheReadTokens !== undefined) {
+    target.cacheReadTokens = cacheReadTokens;
     touched = true;
   }
-  if (typeof patch.cacheWriteTokens === "number" && Number.isFinite(patch.cacheWriteTokens)) {
-    target.cacheWriteTokens = patch.cacheWriteTokens;
+  const cacheWriteTokens = nonNegativeCeil(patch.cacheWriteTokens);
+  if (cacheWriteTokens !== undefined) {
+    target.cacheWriteTokens = cacheWriteTokens;
     touched = true;
   }
-  if (typeof patch.reasoningTokens === "number" && Number.isFinite(patch.reasoningTokens)) {
-    target.reasoningTokens = patch.reasoningTokens;
+  const reasoningTokens = nonNegativeCeil(patch.reasoningTokens);
+  if (reasoningTokens !== undefined) {
+    target.reasoningTokens = reasoningTokens;
     touched = true;
   }
-  if (typeof patch.actualMicroUsd === "number" && Number.isFinite(patch.actualMicroUsd)) {
-    target.actualMicroUsd = patch.actualMicroUsd;
+  const actualMicroUsd = nonNegativeCeil(patch.actualMicroUsd);
+  if (actualMicroUsd !== undefined) {
+    target.actualMicroUsd = actualMicroUsd;
     touched = true;
   }
   return touched;
@@ -79,24 +90,19 @@ function createStreamTracker<T>(lease: StreamFinalizer, options: WrapStreamOptio
       await finalizeOnce({ outcome: "COMPLETED", usage: combined });
       return;
     }
-    const usage = hasBase || hasMerged ? combined : options.usage;
+    const usage = hasBase || hasMerged ? combined : undefined;
     await finalizeOnce({ outcome: "COMPLETED", usage });
   };
 
   const finalizeAbortOrError = async (): Promise<void> => {
-    if (!options.settlePartialOnAbort || yieldedChunks === 0) {
+    if (options.settlePartialOnAbort === false || yieldedChunks === 0) {
       await finalizeOnce({ outcome: "CANCELLED" });
       return;
     }
     const partialUsage: Usage = {};
     applyUsagePatch(partialUsage, options.usage);
     applyUsagePatch(partialUsage, mergedUsage);
-    const validEstimatedInput =
-      typeof options.estimatedInputTokens === "number" &&
-      Number.isFinite(options.estimatedInputTokens) &&
-      options.estimatedInputTokens >= 0
-        ? options.estimatedInputTokens
-        : undefined;
+    const validEstimatedInput = nonNegativeCeil(options.estimatedInputTokens);
     const inputTokens = partialUsage.inputTokens ?? validEstimatedInput;
     if (inputTokens !== undefined) {
       partialUsage.inputTokens = inputTokens;
