@@ -1121,5 +1121,403 @@ describe("RunTranche", () => {
       expect(summary.stepsCompleted).toBe(3);
       expect(summary.downgradedSteps).toBe(1);
     });
+
+    it("redirects RUN_BUDGET_EXCEEDED salvage over tranche.asTransport() when fallbackModel comes from DEFAULT_RATE_CARD or TrancheConfig", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-transport-runcap-salvage",
+        runHardCapMicroUsd: 5_300,
+        trancheMicroUsd: 10_000,
+      });
+
+      const seenSalvageParams: Array<{ tools: unknown; maxOutputTokens: number | undefined }> = [];
+      const middleware = meterholdMiddleware(
+        new MeterHoldClient({ transport: tranche.asTransport() }),
+        {
+          model: "gpt-5.2",
+          maxOutputTokens: 4_096,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        {
+          models: {
+            "gpt-5.2-mini": {
+              async doGenerate({ params }) {
+                seenSalvageParams.push({
+                  tools: params.tools,
+                  maxOutputTokens: params.maxOutputTokens,
+                });
+                return {
+                  text: "transport-runcap-salvaged",
+                  usage: { inputTokens: 1_000, outputTokens: 150 },
+                };
+              },
+              async doStream() {
+                throw new Error("unexpected stream");
+              },
+            },
+          },
+        },
+      );
+
+      // Spend 4_500 so 800 run headroom remains (< 2_608 fallback at 4096 out, >= 458 salvage at 512 out)
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 4_500, maxOutputTokens: 100 },
+        async () => ({ output: "seed", actualMicroUsd: 4_500 }),
+      );
+
+      // Notice NO fallbackModel on request — fallback comes purely from DEFAULT_RATE_CARD["gpt-5.2"]!
+      const rescued = await middleware.wrapGenerate?.({
+        doGenerate: async () => {
+          throw new Error("flagship gpt-5.2 must not run on RUN_BUDGET_EXCEEDED salvage");
+        },
+        params: {
+          tools: [{ name: "web.search" }],
+          maxOutputTokens: 4_096,
+          providerOptions: {
+            meterhold: {
+              tenantId: "acme",
+              model: "gpt-5.2",
+              estimatedInputTokens: 1_000,
+              maxOutputTokens: 4_096,
+              onLoopOrRunCap: "salvage-final-answer",
+            },
+          },
+        },
+      });
+      expect(rescued).toEqual({
+        text: "transport-runcap-salvaged",
+        usage: { inputTokens: 1_000, outputTokens: 150 },
+      });
+      expect(seenSalvageParams).toEqual([{ tools: undefined, maxOutputTokens: 512 }]);
+
+      // Second RUN_BUDGET_EXCEEDED over asTransport() must NOT salvage again
+      await expect(
+        middleware.wrapGenerate?.({
+          doGenerate: async () => ({ text: "unreachable" }),
+          params: {
+            tools: [{ name: "web.search" }],
+            maxOutputTokens: 4_096,
+            providerOptions: {
+              meterhold: {
+                tenantId: "acme",
+                model: "gpt-5.2",
+                estimatedInputTokens: 1_000,
+                maxOutputTokens: 4_096,
+                onLoopOrRunCap: "salvage-final-answer",
+              },
+            },
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+
+      await tranche.close();
+      expect(history.reserves).toHaveLength(1);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.stepsCompleted).toBe(2);
+      expect(summary.downgradedSteps).toBe(1);
+
+      // Also verify when fallbackModel comes from TrancheConfig (e.g. "gemini-3-flash") rather than DEFAULT_RATE_CARD or request.fallbackModel
+      const cfgHarness = createRepoHarness();
+      const cfgTranche = await cfgHarness.client.openTranche({
+        tenantId: "acme",
+        runId: "run-transport-cfg-fallback-salvage",
+        runHardCapMicroUsd: 5_300,
+        trancheMicroUsd: 10_000,
+        fallbackModel: "gemini-3-flash",
+      });
+      await cfgTranche.withStep(
+        { model: "gemini-3-flash", estMicroUsd: 4_500, maxOutputTokens: 100 },
+        async () => ({ output: "seed", actualMicroUsd: 4_500 }),
+      );
+      let flashSalvageCalls = 0;
+      const cfgMw = meterholdMiddleware(
+        new MeterHoldClient({ transport: cfgTranche.asTransport() }),
+        { model: "gpt-5.2", maxOutputTokens: 4_096, onLoopOrRunCap: "salvage-final-answer" },
+        {
+          models: {
+            "gemini-3-flash": {
+              async doGenerate() {
+                flashSalvageCalls += 1;
+                return { text: "flash-salvaged", usage: { inputTokens: 1_000, outputTokens: 100 } };
+              },
+              async doStream() {
+                throw new Error("unexpected");
+              },
+            },
+          },
+        },
+      );
+      const flashRes = await cfgMw.wrapGenerate?.({
+        doGenerate: async () => {
+          throw new Error("flagship must not execute");
+        },
+        params: {
+          maxOutputTokens: 4_096,
+          providerOptions: {
+            meterhold: {
+              tenantId: "acme",
+              model: "gpt-5.2",
+              estimatedInputTokens: 1_000,
+              maxOutputTokens: 4_096,
+              onLoopOrRunCap: "salvage-final-answer",
+            },
+          },
+        },
+      });
+      expect(flashRes).toMatchObject({ text: "flash-salvaged" });
+      expect(flashSalvageCalls).toBe(1);
+      await cfgTranche.close();
+    });
+
+    it("triggers single-shot salvage when #ensureOpenBlockCapacity throws MAX_REFILLS_EXCEEDED in withStep and asTransport()", async () => {
+      // Part A: withStep when open block has enough room for 512-token salvage without refilling
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-maxrefills-salvage",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 10_000,
+        maxUnflushedMicroUsd: 20_000,
+        maxRefills: 0,
+      });
+
+      // Spend 8_000 of 10_000 Block #1 => 2_000 open capacity left, 0 refills remaining
+      await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 8_000, maxOutputTokens: 100 },
+        async () => ({ output: "step1", actualMicroUsd: 8_000 }),
+      );
+
+      // Primary gpt-5.2 (4096 out) = 43_460 fits runHardCap (92_000 left) so it hits #ensureOpenBlockCapacity -> MAX_REFILLS_EXCEEDED;
+      // Salvage gpt-5.2-mini (512 out, 1000 in) = 458 <= 2_000 open block capacity (0 refills needed)!
+      const rescued = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estimatedInputTokens: 1_000,
+          maxOutputTokens: 4_096,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(true);
+          expect(view.disableTools).toBe(true);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          return { output: "rescued-from-max-refills", inputTokens: 1_000, outputTokens: 100 };
+        },
+      );
+      expect(rescued.output).toBe("rescued-from-max-refills");
+      expect(history.reserves).toHaveLength(1);
+      await tranche.close();
+
+      // Part B: same MAX_REFILLS_EXCEEDED path over asTransport() + meterholdMiddleware
+      const transportHarness = createRepoHarness();
+      const transportTranche = await transportHarness.client.openTranche({
+        tenantId: "acme",
+        runId: "run-maxrefills-transport-salvage",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 10_000,
+        maxUnflushedMicroUsd: 20_000,
+        maxRefills: 0,
+      });
+      await transportTranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 8_000, maxOutputTokens: 100 },
+        async () => ({ output: "seed", actualMicroUsd: 8_000 }),
+      );
+
+      let miniSalvageCalls = 0;
+      const mw = meterholdMiddleware(
+        new MeterHoldClient({ transport: transportTranche.asTransport() }),
+        { model: "gpt-5.2", maxOutputTokens: 4_096, onLoopOrRunCap: "salvage-final-answer" },
+        {
+          models: {
+            "gpt-5.2-mini": {
+              async doGenerate() {
+                miniSalvageCalls += 1;
+                return { text: "mw-maxrefills-rescued", usage: { inputTokens: 500, outputTokens: 50 } };
+              },
+              async doStream() {
+                throw new Error("unexpected");
+              },
+            },
+          },
+        },
+      );
+
+      const mwRes = await mw.wrapGenerate?.({
+        doGenerate: async () => {
+          throw new Error("flagship must not execute");
+        },
+        params: {
+          maxOutputTokens: 4_096,
+          providerOptions: {
+            meterhold: {
+              tenantId: "acme",
+              model: "gpt-5.2",
+              estimatedInputTokens: 500,
+              maxOutputTokens: 4_096,
+              onLoopOrRunCap: "salvage-final-answer",
+            },
+          },
+        },
+      });
+      expect(mwRes).toMatchObject({ text: "mw-maxrefills-rescued" });
+      expect(miniSalvageCalls).toBe(1);
+
+      // Must block a second salvage turn even though 512-token mini still fits in the remaining ~1_895 open block balance!
+      await expect(
+        mw.wrapGenerate?.({
+          doGenerate: async () => ({ text: "should-not-run" }),
+          params: {
+            maxOutputTokens: 4_096,
+            providerOptions: {
+              meterhold: {
+                tenantId: "acme",
+                model: "gpt-5.2",
+                estimatedInputTokens: 500,
+                maxOutputTokens: 4_096,
+                onLoopOrRunCap: "salvage-final-answer",
+              },
+            },
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+        body: { reason: "MAX_REFILLS_EXCEEDED" },
+      });
+      expect(miniSalvageCalls).toBe(1);
+
+      await transportTranche.close();
+      const transportSummary = JSON.parse(
+        String(transportHarness.history.settles[0]?.receiptSummary),
+      ) as TrancheSummaryV1;
+      expect(transportSummary.salvaged).toBe(true);
+      expect(transportSummary.downgradedSteps).toBe(1);
+
+      // Part C: if open block does NOT have enough room for salvage and maxRefills=0 is reached, salvage must NOT exceed maxRefills
+      const exhaustedHarness = createRepoHarness();
+      const exhaustedTranche = await exhaustedHarness.client.openTranche({
+        tenantId: "acme",
+        runId: "run-maxrefills-no-salvage-over-cap",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 10_000,
+        maxUnflushedMicroUsd: 20_000,
+        maxRefills: 0,
+      });
+      await exhaustedTranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 9_900, maxOutputTokens: 100 },
+        async () => ({ output: "almost-full", actualMicroUsd: 9_900 }),
+      );
+      // Only 100 microUsd left in Block #1 (< 458 needed for 512-token salvage) and maxRefills=0 => rethrows MAX_REFILLS_EXCEEDED with 0 extra reserves!
+      await expect(
+        exhaustedTranche.withStep(
+          {
+            model: "gpt-5.2",
+            estimatedInputTokens: 1_000,
+            maxOutputTokens: 4_096,
+            onLoopOrRunCap: "salvage-final-answer",
+          },
+          async () => ({ output: "unreachable" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+        body: { reason: "MAX_REFILLS_EXCEEDED" },
+      });
+      expect(exhaustedHarness.history.reserves).toHaveLength(1);
+      await exhaustedTranche.close();
+    });
+
+    it("triggers salvage on backend 429 RUN_BUDGET_EXCEEDED (shared rootRunId exhaustion) and clamps unscoped salvage block to neededDelta", async () => {
+      const { repo, client, history } = createRepoHarness();
+
+      // Sibling run on the same rootRunId consumes 11_800 of 12_000 root cap directly in backend repo
+      const siblingRes = await repo.reserve({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "sibling.work",
+        estMicroUsd: 11_800,
+        maxOutputTokens: 0,
+        runId: "sibling-run",
+        runHardCapMicroUsd: 20_000,
+        rootRunId: "shared-root",
+        maxRootRunMicroUsd: 12_000,
+      });
+      expect(siblingRes.ok).toBe(true);
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "child-run",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 50_000,
+        rootRunId: "shared-root",
+        maxRootRunMicroUsd: 12_000,
+      });
+
+      // Local tranche thinks 12_000 root headroom exists, tries to reserve 12_000 -> backend returns 429 RUN_BUDGET_EXCEEDED;
+      // Salvage gpt-5.2-mini (1000 in, 512 out) = 150 + 308 = 458 => unscoped salvage block MUST clamp to 458 (not 50_000)!
+      const salvaged = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estimatedInputTokens: 1_000,
+          maxOutputTokens: 1_000,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(true);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          return { output: "root-cap-salvaged", inputTokens: 1_000, outputTokens: 100 };
+        },
+      );
+      expect(salvaged.output).toBe("root-cap-salvaged");
+      expect(history.reserves).toHaveLength(2);
+      expect(history.reserves[1]?.estMicroUsd).toBe(458);
+      expect(history.reserves[1]?.runId).toBeUndefined();
+      expect(history.reserves[1]?.rootRunId).toBeUndefined();
+
+      await tranche.close();
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.downgradedSteps).toBe(1);
+    });
+
+    it("releases in-flight hold state when settlement calculation throws UNKNOWN_MODEL", async () => {
+      const { client, history } = createRepoHarness();
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "run-settle-throw-leak",
+        runHardCapMicroUsd: 10_000,
+        trancheMicroUsd: 10_000,
+        maxUnflushedMicroUsd: 10_000,
+      });
+
+      // Custom unlisted model passes explicit estMicroUsd=8_000 at reserve, then omits actualMicroUsd at settle => throws 400 UNKNOWN_MODEL
+      await expect(
+        tranche.withStep(
+          { model: "unlisted-custom-v1", estMicroUsd: 8_000, maxOutputTokens: 100 },
+          async () => ({ output: "bad-settle", inputTokens: 100, outputTokens: 50 }),
+        ),
+      ).rejects.toMatchObject({
+        code: "UNKNOWN_MODEL",
+        status: 400,
+      });
+
+      // If the 8_000 hold leaked, this next 8_000 step would fail with RUN_BUDGET_EXCEEDED (8_000 + 8_000 > 10_000)!
+      const next = await tranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 8_000, maxOutputTokens: 100 },
+        async () => ({ output: "recovered", actualMicroUsd: 6_000 }),
+      );
+      expect(next.output).toBe("recovered");
+      expect(history.reserves).toHaveLength(1);
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(6_000);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.stepsCompleted).toBe(1);
+    });
   });
 });

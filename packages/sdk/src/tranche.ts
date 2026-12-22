@@ -419,8 +419,11 @@ export class RunTranche implements AsyncDisposable {
         request.runId === undefined &&
         (request.maxOutputTokens ?? 513) <= 512;
       if (isSalvageRetryShape) {
+        const requestedSalvageModel = request.model ?? "";
         const idx = this.#pendingTransportSalvages.findIndex(
-          (ticket) => ticket.expectedSalvageModel === (request.model ?? ""),
+          (ticket) =>
+            ticket.expectedSalvageModel === requestedSalvageModel ||
+            ticket.originalRequestedModel === requestedSalvageModel,
         );
         if (idx >= 0) {
           const [ticket] = this.#pendingTransportSalvages.splice(idx, 1);
@@ -428,7 +431,7 @@ export class RunTranche implements AsyncDisposable {
             throw ticket.triggerError;
           }
           if (ticket) {
-            const salvageModel = request.model ?? "";
+            const salvageModel = ticket.expectedSalvageModel;
             const tokens: SdkTokenCounts = {
               input: request.estimatedInputTokens ?? 0,
               output: request.maxOutputTokens ?? request.maxTokens ?? 512,
@@ -583,6 +586,8 @@ export class RunTranche implements AsyncDisposable {
     const fallbackEstMicroUsd =
       fallback === undefined ? undefined : quoteSdkModelTokens(tokens, fallback.entry);
 
+    const suggestedRescueModel = fallback?.model ?? null;
+
     if (loopApplies(request.stepFingerprint)) {
       const verdict = evaluateTrancheLoop(
         this.#recentFingerprints,
@@ -595,35 +600,17 @@ export class RunTranche implements AsyncDisposable {
           pattern: verdict.pattern,
           tenantId: this.#config.tenantId,
           runId: this.#config.runId,
-          suggestedRescueModel: fallback?.model ?? null,
+          suggestedRescueModel,
         });
-        if (
-          allowInlineSalvage &&
-          request.onLoopOrRunCap === "salvage-final-answer" &&
-          !this.#salvageAttempted
-        ) {
-          return this.#acquireSalvageSubLease(
-            request,
-            requestedModel,
-            primaryEntry,
-            fallback,
-            tokens,
-            loopError,
-          );
-        }
-        if (!allowInlineSalvage && request.onLoopOrRunCap === "salvage-final-answer") {
-          const allow = !this.#salvageAttempted;
-          if (allow) {
-            this.#salvageAttempted = true;
-          }
-          this.#pendingTransportSalvages.push({
-            allow,
-            triggerError: loopError,
-            originalRequestedModel: requestedModel,
-            expectedSalvageModel: fallback?.model ?? request.fallbackModel ?? requestedModel,
-          });
-        }
-        throw loopError;
+        return this.#routeLlmLoopOrRunCapDenial(
+          request,
+          allowInlineSalvage,
+          requestedModel,
+          primaryEntry,
+          fallback,
+          tokens,
+          loopError,
+        );
       }
     }
 
@@ -652,37 +639,37 @@ export class RunTranche implements AsyncDisposable {
     }
 
     if (estMicroUsd > remainingRunHeadroom) {
-      const runError = this.#runBudgetExceededError(estMicroUsd);
+      const runError = this.#runBudgetExceededError(estMicroUsd, suggestedRescueModel);
+      return this.#routeLlmLoopOrRunCapDenial(
+        request,
+        allowInlineSalvage,
+        requestedModel,
+        primaryEntry,
+        fallback,
+        tokens,
+        runError,
+      );
+    }
+
+    try {
+      await this.#ensureOpenBlockCapacity(estMicroUsd, true);
+    } catch (capacityError) {
       if (
-        allowInlineSalvage &&
-        request.onLoopOrRunCap === "salvage-final-answer" &&
-        !this.#salvageAttempted
+        capacityError instanceof MeterHoldDeniedError &&
+        capacityError.code === "RUN_BUDGET_EXCEEDED"
       ) {
-        return this.#acquireSalvageSubLease(
+        return this.#routeLlmLoopOrRunCapDenial(
           request,
+          allowInlineSalvage,
           requestedModel,
           primaryEntry,
           fallback,
           tokens,
-          runError,
+          withSuggestedRescueModel(capacityError, suggestedRescueModel),
         );
       }
-      if (!allowInlineSalvage && request.onLoopOrRunCap === "salvage-final-answer") {
-        const allow = !this.#salvageAttempted;
-        if (allow) {
-          this.#salvageAttempted = true;
-        }
-        this.#pendingTransportSalvages.push({
-          allow,
-          triggerError: runError,
-          originalRequestedModel: requestedModel,
-          expectedSalvageModel: fallback?.model ?? request.fallbackModel ?? requestedModel,
-        });
-      }
-      throw runError;
+      throw capacityError;
     }
-
-    await this.#ensureOpenBlockCapacity(estMicroUsd, true);
 
     // Re-check THROTTLED right after the initial/refill block response updates #tenantStatus.
     if (
@@ -692,37 +679,37 @@ export class RunTranche implements AsyncDisposable {
       fallbackEstMicroUsd !== undefined
     ) {
       if (fallbackEstMicroUsd > remainingRunHeadroom) {
-        const runError = this.#runBudgetExceededError(fallbackEstMicroUsd);
-        if (
-          allowInlineSalvage &&
-          request.onLoopOrRunCap === "salvage-final-answer" &&
-          !this.#salvageAttempted
-        ) {
-          return this.#acquireSalvageSubLease(
-            request,
-            requestedModel,
-            primaryEntry,
-            fallback,
-            tokens,
-            runError,
-          );
-        }
-        if (!allowInlineSalvage && request.onLoopOrRunCap === "salvage-final-answer") {
-          const allow = !this.#salvageAttempted;
-          if (allow) {
-            this.#salvageAttempted = true;
-          }
-          this.#pendingTransportSalvages.push({
-            allow,
-            triggerError: runError,
-            originalRequestedModel: requestedModel,
-            expectedSalvageModel: fallback.model,
-          });
-        }
-        throw runError;
+        const runError = this.#runBudgetExceededError(fallbackEstMicroUsd, suggestedRescueModel);
+        return this.#routeLlmLoopOrRunCapDenial(
+          request,
+          allowInlineSalvage,
+          requestedModel,
+          primaryEntry,
+          fallback,
+          tokens,
+          runError,
+        );
       }
       if (fallbackEstMicroUsd > estMicroUsd) {
-        await this.#ensureOpenBlockCapacity(fallbackEstMicroUsd, true);
+        try {
+          await this.#ensureOpenBlockCapacity(fallbackEstMicroUsd, true);
+        } catch (capacityError) {
+          if (
+            capacityError instanceof MeterHoldDeniedError &&
+            capacityError.code === "RUN_BUDGET_EXCEEDED"
+          ) {
+            return this.#routeLlmLoopOrRunCapDenial(
+              request,
+              allowInlineSalvage,
+              requestedModel,
+              primaryEntry,
+              fallback,
+              tokens,
+              withSuggestedRescueModel(capacityError, suggestedRescueModel),
+            );
+          }
+          throw capacityError;
+        }
       }
       approvedModel = fallback.model;
       estMicroUsd = fallbackEstMicroUsd;
@@ -745,6 +732,48 @@ export class RunTranche implements AsyncDisposable {
       downgraded,
       isSalvageTurn: false,
     });
+  }
+
+  async #routeLlmLoopOrRunCapDenial(
+    request: TrancheStepRequest,
+    allowInlineSalvage: boolean,
+    requestedModel: string,
+    primaryEntry: SdkRateCardEntry | undefined,
+    fallback: ResolvedCandidateFallback | undefined,
+    tokens: SdkTokenCounts,
+    denialError: MeterHoldDeniedError,
+  ): Promise<LeaseView> {
+    if (request.onLoopOrRunCap === "salvage-final-answer") {
+      if (allowInlineSalvage) {
+        if (!this.#salvageAttempted) {
+          return this.#acquireSalvageSubLease(
+            request,
+            requestedModel,
+            primaryEntry,
+            fallback,
+            tokens,
+            denialError,
+          );
+        }
+      } else {
+        const allow = !this.#salvageAttempted;
+        if (allow) {
+          this.#salvageAttempted = true;
+        }
+        this.#pendingTransportSalvages.push({
+          allow,
+          triggerError: denialError,
+          originalRequestedModel: requestedModel,
+          expectedSalvageModel:
+            fallback?.model ??
+            request.fallbackModel ??
+            this.#config.fallbackModel ??
+            primaryEntry?.fallbackModel ??
+            requestedModel,
+        });
+      }
+    }
+    throw denialError;
   }
 
   async #acquireSalvageSubLease(
@@ -780,17 +809,25 @@ export class RunTranche implements AsyncDisposable {
     }
 
     const remainingRunHeadroom = this.#remainingLocalRunHeadroom();
-    let holdMicroUsd = salvageEstMicroUsd;
 
     try {
-      if (salvageEstMicroUsd <= remainingRunHeadroom) {
-        await this.#ensureOpenBlockCapacity(salvageEstMicroUsd, true);
-      } else if (this.#hasUnsettledBlock()) {
-        holdMicroUsd = Math.max(0, Math.min(salvageEstMicroUsd, this.#netOpenAvailable()));
-      } else if (this.#backendRunHeadroom() > 0) {
-        const available = this.#backendRunHeadroom();
-        await this.#ensureOpenBlockCapacity(available, true);
-        holdMicroUsd = Math.min(salvageEstMicroUsd, available);
+      if (
+        triggerError.code !== "RUN_BUDGET_EXCEEDED" &&
+        salvageEstMicroUsd <= remainingRunHeadroom
+      ) {
+        try {
+          await this.#ensureOpenBlockCapacity(salvageEstMicroUsd, true);
+        } catch (scopedError) {
+          if (
+            scopedError instanceof MeterHoldDeniedError &&
+            scopedError.code === "RUN_BUDGET_EXCEEDED" &&
+            scopedError.body.reason !== "MAX_REFILLS_EXCEEDED"
+          ) {
+            await this.#ensureOpenBlockCapacity(Math.max(1, salvageEstMicroUsd), false);
+          } else {
+            throw scopedError;
+          }
+        }
       } else {
         await this.#ensureOpenBlockCapacity(Math.max(1, salvageEstMicroUsd), false);
       }
@@ -809,7 +846,7 @@ export class RunTranche implements AsyncDisposable {
       requestedModel,
       approvedModel: salvageModel,
       estMicroUsd: salvageEstMicroUsd,
-      holdMicroUsd,
+      holdMicroUsd: salvageEstMicroUsd,
       downgraded: true,
       isSalvageTurn: true,
     });
@@ -880,6 +917,14 @@ export class RunTranche implements AsyncDisposable {
       });
     }
 
+    // Release in-flight hold state immediately before settlement calculation so errors cannot leak holds.
+    this.#inFlightSubLeases.delete(subReservationId);
+    this.#inFlightSteps = Math.max(0, this.#inFlightSteps - 1);
+    this.#inFlightReservedMicroUsd = Math.max(
+      0,
+      this.#inFlightReservedMicroUsd - subLease.holdMicroUsd,
+    );
+
     const rawOutcome = body.outcome;
     const outcome =
       rawOutcome === "CANCELLED" || rawOutcome === "FAILED_RETRYABLE" ? rawOutcome : "COMPLETED";
@@ -917,13 +962,6 @@ export class RunTranche implements AsyncDisposable {
         );
       }
     }
-
-    this.#inFlightSubLeases.delete(subReservationId);
-    this.#inFlightSteps = Math.max(0, this.#inFlightSteps - 1);
-    this.#inFlightReservedMicroUsd = Math.max(
-      0,
-      this.#inFlightReservedMicroUsd - subLease.holdMicroUsd,
-    );
 
     if (outcome === "COMPLETED") {
       this.#stepsCompleted += 1;
@@ -1004,20 +1042,22 @@ export class RunTranche implements AsyncDisposable {
       });
     }
 
-    let blockMicroUsd = Math.max(this.#trancheMicroUsd, neededDelta);
+    let blockMicroUsd = includeRunScope
+      ? Math.max(this.#trancheMicroUsd, neededDelta)
+      : neededDelta;
     if (includeRunScope) {
       const backendRunHeadroom = this.#backendRunHeadroom();
       if (backendRunHeadroom < neededDelta) {
         throw this.#runBudgetExceededError(neededDelta);
       }
       blockMicroUsd = Math.min(blockMicroUsd, backendRunHeadroom);
-    }
-    if (this.#config.rootRunId !== undefined && this.#config.maxRootRunMicroUsd !== undefined) {
-      const backendRootHeadroom = this.#backendRootRunHeadroom();
-      if (backendRootHeadroom < neededDelta) {
-        throw this.#rootRunBudgetExceededError(neededDelta);
+      if (this.#config.rootRunId !== undefined && this.#config.maxRootRunMicroUsd !== undefined) {
+        const backendRootHeadroom = this.#backendRootRunHeadroom();
+        if (backendRootHeadroom < neededDelta) {
+          throw this.#rootRunBudgetExceededError(neededDelta);
+        }
+        blockMicroUsd = Math.min(blockMicroUsd, backendRootHeadroom);
       }
-      blockMicroUsd = Math.min(blockMicroUsd, backendRootHeadroom);
     }
 
     const reserveBody: ReserveBody = {
@@ -1030,12 +1070,13 @@ export class RunTranche implements AsyncDisposable {
         ? {
             runId: this.#config.runId,
             runHardCapMicroUsd: this.#config.runHardCapMicroUsd,
-          }
-        : {}),
-      ...(this.#config.rootRunId !== undefined && this.#config.maxRootRunMicroUsd !== undefined
-        ? {
-            rootRunId: this.#config.rootRunId,
-            maxRootRunMicroUsd: this.#config.maxRootRunMicroUsd,
+            ...(this.#config.rootRunId !== undefined &&
+            this.#config.maxRootRunMicroUsd !== undefined
+              ? {
+                  rootRunId: this.#config.rootRunId,
+                  maxRootRunMicroUsd: this.#config.maxRootRunMicroUsd,
+                }
+              : {}),
           }
         : {}),
       ...(this.#config.costCategory === undefined
@@ -1239,12 +1280,16 @@ export class RunTranche implements AsyncDisposable {
     if (this.#config.maxRootRunMicroUsd === undefined) return Number.POSITIVE_INFINITY;
     let committedOrReserved = 0;
     for (const block of this.#blocks) {
+      if (!block.includesRunScope) continue;
       committedOrReserved += block.settled ? block.allocatedActualMicroUsd : block.reservedMicroUsd;
     }
     return Math.max(0, this.#config.maxRootRunMicroUsd - committedOrReserved);
   }
 
-  #runBudgetExceededError(requestedMicroUsd: number): MeterHoldDeniedError {
+  #runBudgetExceededError(
+    requestedMicroUsd: number,
+    suggestedRescueModel: string | null = null,
+  ): MeterHoldDeniedError {
     return new MeterHoldDeniedError("RUN_BUDGET_EXCEEDED", 429, {
       error: "RUN_BUDGET_EXCEEDED",
       tenantId: this.#config.tenantId,
@@ -1253,10 +1298,14 @@ export class RunTranche implements AsyncDisposable {
       spentMicroUsd: this.#totalActualMicroUsd,
       reservedMicroUsd: this.#inFlightReservedMicroUsd,
       requestedMicroUsd,
+      suggestedRescueModel,
     });
   }
 
-  #rootRunBudgetExceededError(requestedMicroUsd: number): MeterHoldDeniedError {
+  #rootRunBudgetExceededError(
+    requestedMicroUsd: number,
+    suggestedRescueModel: string | null = null,
+  ): MeterHoldDeniedError {
     return new MeterHoldDeniedError("RUN_BUDGET_EXCEEDED", 429, {
       error: "RUN_BUDGET_EXCEEDED",
       tenantId: this.#config.tenantId,
@@ -1267,8 +1316,20 @@ export class RunTranche implements AsyncDisposable {
       spentMicroUsd: this.#totalActualMicroUsd,
       reservedMicroUsd: this.#inFlightReservedMicroUsd,
       requestedMicroUsd,
+      suggestedRescueModel,
     });
   }
+}
+
+function withSuggestedRescueModel(
+  error: MeterHoldDeniedError,
+  suggestedRescueModel: string | null,
+): MeterHoldDeniedError {
+  if (error.body.suggestedRescueModel !== undefined) return error;
+  return new MeterHoldDeniedError(error.code, error.status, {
+    ...error.body,
+    suggestedRescueModel,
+  });
 }
 
 export function serializeTrancheSummary(summary: TrancheSummaryV1): string {
