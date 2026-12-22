@@ -194,6 +194,27 @@ class _SyncAnthropicStreamHandle:
             owner._tracker.finalized = True
             owner._lease.finalize(owner._tracker.build_completed_action())
 
+    @staticmethod
+    def _harvest_final_usage(owner: _SyncAnthropicStreamContextProxy) -> None:
+        assert owner._tracker is not None
+        get_final = getattr(owner._raw_stream, "get_final_message", None)
+        if callable(get_final):
+            try:
+                final_msg = get_final()
+                patch = _extract_anthropic_message_usage(_get_field(final_msg, "usage"), include_output=True)
+                owner._tracker.merge_usage(patch)
+                if "outputTokens" not in owner._tracker.observed_usage and owner._tracker.chars == 0:
+                    content = _get_field(final_msg, "content")
+                    if isinstance(content, (list, tuple)):
+                        for block in content:
+                            txt = _get_field(block, "text")
+                            if isinstance(txt, str) and len(txt) > 0:
+                                owner._tracker.record_text_delta(txt)
+                return
+            except Exception:
+                pass
+        owner._harvest_snapshot_input_usage()
+
     @property
     def text_stream(self) -> Iterator[str]:
         owner: _SyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
@@ -205,17 +226,7 @@ class _SyncAnthropicStreamHandle:
                 owner._tracker.record_text_delta(txt)
                 yield txt
             # Stream finished naturally -> safe to harvest final assembled message usage!
-            get_final = getattr(owner._raw_stream, "get_final_message", None)
-            if callable(get_final):
-                try:
-                    final_msg = get_final()
-                    owner._tracker.merge_usage(
-                        _extract_anthropic_message_usage(_get_field(final_msg, "usage"), include_output=True)
-                    )
-                except Exception:
-                    owner._harvest_snapshot_input_usage()
-            else:
-                owner._harvest_snapshot_input_usage()
+            self._harvest_final_usage(owner)
             owner._completed_normally = True
             if not owner._tracker.finalized:
                 owner._tracker.finalized = True
@@ -236,6 +247,32 @@ class _SyncAnthropicStreamHandle:
             owner._tracker.finalized = True
             owner._lease.finalize(owner._tracker.build_completed_action())
         return final_msg
+
+    def get_final_text(self) -> Any:
+        owner: _SyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
+        assert owner._tracker is not None
+        assert owner._lease is not None
+        final_text = owner._raw_stream.get_final_text()
+        if isinstance(final_text, str) and len(final_text) > 0 and owner._tracker.chars == 0:
+            owner._tracker.record_text_delta(final_text)
+        self._harvest_final_usage(owner)
+        owner._completed_normally = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            owner._lease.finalize(owner._tracker.build_completed_action())
+        return final_text
+
+    def until_done(self) -> Any:
+        owner: _SyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
+        assert owner._tracker is not None
+        assert owner._lease is not None
+        result = owner._raw_stream.until_done()
+        self._harvest_final_usage(owner)
+        owner._completed_normally = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            owner._lease.finalize(owner._tracker.build_completed_action())
+        return result
 
     def __getattr__(self, name: str) -> Any:
         owner: _SyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
@@ -337,6 +374,28 @@ class _AsyncAnthropicStreamHandle:
             owner._tracker.finalized = True
             await owner._lease.finalize(owner._tracker.build_completed_action())
 
+    @staticmethod
+    async def _harvest_final_usage(owner: _AsyncAnthropicStreamContextProxy) -> None:
+        assert owner._tracker is not None
+        get_final = getattr(owner._raw_stream, "get_final_message", None)
+        if callable(get_final):
+            try:
+                maybe_final = get_final()
+                final_msg = await maybe_final if hasattr(maybe_final, "__await__") else maybe_final
+                patch = _extract_anthropic_message_usage(_get_field(final_msg, "usage"), include_output=True)
+                owner._tracker.merge_usage(patch)
+                if "outputTokens" not in owner._tracker.observed_usage and owner._tracker.chars == 0:
+                    content = _get_field(final_msg, "content")
+                    if isinstance(content, (list, tuple)):
+                        for block in content:
+                            txt = _get_field(block, "text")
+                            if isinstance(txt, str) and len(txt) > 0:
+                                owner._tracker.record_text_delta(txt)
+                return
+            except Exception:
+                pass
+        owner._harvest_snapshot_input_usage()
+
     @property
     def text_stream(self) -> AsyncIterator[str]:
         owner: _AsyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
@@ -347,18 +406,7 @@ class _AsyncAnthropicStreamHandle:
             async for txt in owner._raw_stream.text_stream:
                 owner._tracker.record_text_delta(txt)
                 yield txt
-            get_final = getattr(owner._raw_stream, "get_final_message", None)
-            if callable(get_final):
-                try:
-                    maybe_final = get_final()
-                    final_msg = await maybe_final if hasattr(maybe_final, "__await__") else maybe_final
-                    owner._tracker.merge_usage(
-                        _extract_anthropic_message_usage(_get_field(final_msg, "usage"), include_output=True)
-                    )
-                except Exception:
-                    owner._harvest_snapshot_input_usage()
-            else:
-                owner._harvest_snapshot_input_usage()
+            await self._harvest_final_usage(owner)
             owner._completed_normally = True
             if not owner._tracker.finalized:
                 owner._tracker.finalized = True
@@ -380,6 +428,34 @@ class _AsyncAnthropicStreamHandle:
             owner._tracker.finalized = True
             await owner._lease.finalize(owner._tracker.build_completed_action())
         return final_msg
+
+    async def get_final_text(self) -> Any:
+        owner: _AsyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
+        assert owner._tracker is not None
+        assert owner._lease is not None
+        maybe_text = owner._raw_stream.get_final_text()
+        final_text = await maybe_text if hasattr(maybe_text, "__await__") else maybe_text
+        if isinstance(final_text, str) and len(final_text) > 0 and owner._tracker.chars == 0:
+            owner._tracker.record_text_delta(final_text)
+        await self._harvest_final_usage(owner)
+        owner._completed_normally = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            await owner._lease.finalize(owner._tracker.build_completed_action())
+        return final_text
+
+    async def until_done(self) -> Any:
+        owner: _AsyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
+        assert owner._tracker is not None
+        assert owner._lease is not None
+        maybe_res = owner._raw_stream.until_done()
+        result = await maybe_res if hasattr(maybe_res, "__await__") else maybe_res
+        await self._harvest_final_usage(owner)
+        owner._completed_normally = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            await owner._lease.finalize(owner._tracker.build_completed_action())
+        return result
 
     def __getattr__(self, name: str) -> Any:
         owner: _AsyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
@@ -404,7 +480,7 @@ class _SyncMessagesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_anthropic_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_tokens")),
         )
@@ -449,7 +525,7 @@ class _SyncMessagesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_anthropic_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_tokens")),
         )
@@ -480,7 +556,7 @@ class _AsyncMessagesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_anthropic_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_tokens")),
         )
@@ -525,7 +601,7 @@ class _AsyncMessagesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_anthropic_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_tokens")),
         )

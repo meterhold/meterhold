@@ -196,6 +196,9 @@ class FakeOpenAIChatStreamManager:
     def get_final_completion(self) -> Any:
         return self._final
 
+    def until_done(self) -> None:
+        return None
+
 
 class FakeOpenAIResponseStreamManager:
     def __init__(self, events: list[Any], final_response: Any) -> None:
@@ -214,6 +217,9 @@ class FakeOpenAIResponseStreamManager:
 
     def get_final_response(self) -> Any:
         return self._final
+
+    def until_done(self) -> None:
+        return None
 
 
 class FakeSyncOpenAI(_FrozenAttrMixin):
@@ -481,6 +487,73 @@ class FakeSyncOpenAI(_FrozenAttrMixin):
         self._frozen = True
 
 
+class FakeAsyncOpenAIChatStreamManager:
+    def __init__(self, chunks: list[Any], final_completion: Any) -> None:
+        self._chunks = chunks
+        self._final = final_completion
+        self.closed = False
+
+    async def __aenter__(self) -> FakeAsyncOpenAIChatStreamManager:
+        await asyncio.sleep(0)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await asyncio.sleep(0)
+        self.closed = True
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        for c in self._chunks:
+            await asyncio.sleep(0)
+            yield c
+
+    @property
+    def text_deltas(self) -> AsyncIterator[str]:
+        async def _gen() -> AsyncIterator[str]:
+            for c in self._chunks:
+                await asyncio.sleep(0)
+                txt = c.choices[0].delta.content
+                if txt:
+                    yield txt
+
+        return _gen()
+
+    async def get_final_completion(self) -> Any:
+        await asyncio.sleep(0)
+        return self._final
+
+    async def until_done(self) -> None:
+        await asyncio.sleep(0)
+        return None
+
+
+class FakeAsyncOpenAIResponseStreamManager:
+    def __init__(self, events: list[Any], final_response: Any) -> None:
+        self._events = events
+        self._final = final_response
+        self.closed = False
+
+    async def __aenter__(self) -> FakeAsyncOpenAIResponseStreamManager:
+        await asyncio.sleep(0)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await asyncio.sleep(0)
+        self.closed = True
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        for ev in self._events:
+            await asyncio.sleep(0)
+            yield ev
+
+    async def get_final_response(self) -> Any:
+        await asyncio.sleep(0)
+        return self._final
+
+    async def until_done(self) -> None:
+        await asyncio.sleep(0)
+        return None
+
+
 class FakeAsyncOpenAI(_FrozenAttrMixin):
     def __init__(self, *, stream_factory: Callable[[dict[str, Any]], Any] | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -538,6 +611,113 @@ class FakeAsyncOpenAI(_FrozenAttrMixin):
                     usage=SimpleNamespace(prompt_tokens=55, completion_tokens=11),
                 )
 
+            def stream(
+                self,
+                *,
+                model: str,
+                messages: list[Any],
+                max_tokens: int | None = None,
+                max_completion_tokens: int | None = None,
+                tools: list[Any] | None = None,
+                tool_choice: Any | None = None,
+            ) -> FakeAsyncOpenAIChatStreamManager:
+                parent.calls.append(
+                    (
+                        "chat.completions.stream",
+                        {
+                            "model": model,
+                            "messages": messages,
+                            "max_tokens": max_tokens,
+                            "max_completion_tokens": max_completion_tokens,
+                            "tools": tools,
+                            "tool_choice": tool_choice,
+                        },
+                    )
+                )
+                chunks = [
+                    SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="AsyncAlpha "))], usage=None),
+                    SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="AsyncBeta"))], usage=None),
+                ]
+                final = SimpleNamespace(
+                    usage=SimpleNamespace(
+                        prompt_tokens=85,
+                        completion_tokens=17,
+                        prompt_tokens_details=SimpleNamespace(cached_tokens=15),
+                        completion_tokens_details=SimpleNamespace(reasoning_tokens=4),
+                    )
+                )
+                return FakeAsyncOpenAIChatStreamManager(chunks, final)
+
+        class _AsyncBetaChatCompletions(_FrozenAttrMixin):
+            def __init__(self) -> None:
+                self._frozen = True
+
+            async def parse(
+                self,
+                *,
+                model: str,
+                messages: list[Any],
+                response_format: Any = None,
+                max_tokens: int | None = None,
+                max_completion_tokens: int | None = None,
+                tools: list[Any] | None = None,
+                tool_choice: Any | None = None,
+            ) -> Any:
+                await asyncio.sleep(0)
+                parent.calls.append(
+                    (
+                        "beta.chat.completions.parse",
+                        {
+                            "model": model,
+                            "messages": messages,
+                            "response_format": response_format,
+                            "max_tokens": max_tokens,
+                            "max_completion_tokens": max_completion_tokens,
+                            "tools": tools,
+                            "tool_choice": tool_choice,
+                        },
+                    )
+                )
+                return SimpleNamespace(
+                    model=model,
+                    choices=[SimpleNamespace(message=SimpleNamespace(parsed={"async_answer": 99}))],
+                    usage=SimpleNamespace(
+                        prompt_tokens=95,
+                        completion_tokens=19,
+                        prompt_tokens_details=SimpleNamespace(cached_tokens=12),
+                        completion_tokens_details=SimpleNamespace(reasoning_tokens=3),
+                    ),
+                )
+
+            def stream(
+                self,
+                *,
+                model: str,
+                messages: list[Any],
+                response_format: Any = None,
+                max_tokens: int | None = None,
+                max_completion_tokens: int | None = None,
+            ) -> FakeAsyncOpenAIChatStreamManager:
+                parent.calls.append(
+                    (
+                        "beta.chat.completions.stream",
+                        {
+                            "model": model,
+                            "messages": messages,
+                            "max_tokens": max_tokens,
+                            "max_completion_tokens": max_completion_tokens,
+                        },
+                    )
+                )
+                chunks = [
+                    SimpleNamespace(
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content='{"async_a":1}'))],
+                        usage=None,
+                    )
+                ]
+                final = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=52, completion_tokens=7))
+                return FakeAsyncOpenAIChatStreamManager(chunks, final)
+
         class _AsyncResponses(_FrozenAttrMixin):
             def __init__(self) -> None:
                 self._frozen = True
@@ -550,10 +730,22 @@ class FakeAsyncOpenAI(_FrozenAttrMixin):
                 instructions: str | None = None,
                 max_output_tokens: int | None = None,
                 tools: list[Any] | None = None,
+                tool_choice: Any | None = None,
                 stream: bool = False,
             ) -> Any:
                 await asyncio.sleep(0)
-                parent.calls.append(("responses.create", {"model": model, "stream": stream}))
+                parent.calls.append(
+                    (
+                        "responses.create",
+                        {
+                            "model": model,
+                            "stream": stream,
+                            "max_output_tokens": max_output_tokens,
+                            "tools": tools,
+                            "tool_choice": tool_choice,
+                        },
+                    )
+                )
                 if stream:
                     return FakeAsyncStream(
                         [
@@ -571,7 +763,45 @@ class FakeAsyncOpenAI(_FrozenAttrMixin):
                     usage=SimpleNamespace(input_tokens=45, output_tokens=9),
                 )
 
+            def stream(
+                self,
+                *,
+                model: str,
+                input: Any,
+                instructions: str | None = None,
+                max_output_tokens: int | None = None,
+                tools: list[Any] | None = None,
+                tool_choice: Any | None = None,
+            ) -> FakeAsyncOpenAIResponseStreamManager:
+                parent.calls.append(
+                    (
+                        "responses.stream",
+                        {
+                            "model": model,
+                            "input": input,
+                            "instructions": instructions,
+                            "max_output_tokens": max_output_tokens,
+                            "tools": tools,
+                            "tool_choice": tool_choice,
+                        },
+                    )
+                )
+                events = [
+                    SimpleNamespace(type="response.output_text.delta", delta="AsyncCtx "),
+                    SimpleNamespace(type="response.output_text.delta", delta="resp!"),
+                ]
+                final = SimpleNamespace(
+                    usage=SimpleNamespace(
+                        input_tokens=75,
+                        output_tokens=15,
+                        input_tokens_details=SimpleNamespace(cached_tokens=6),
+                        output_tokens_details=SimpleNamespace(reasoning_tokens=2),
+                    )
+                )
+                return FakeAsyncOpenAIResponseStreamManager(events, final)
+
         self.chat = SimpleNamespace(completions=_AsyncChatCompletions())
+        self.beta = SimpleNamespace(chat=SimpleNamespace(completions=_AsyncBetaChatCompletions()))
         self.responses = _AsyncResponses()
         self._frozen = True
 
@@ -611,12 +841,26 @@ class FakeAnthropicStreamManager:
     def get_final_message(self) -> Any:
         return self._final_message
 
+    def get_final_text(self) -> str:
+        return "".join(self._texts)
+
+    def until_done(self) -> None:
+        return None
+
 
 class FakeAsyncAnthropicStreamManager:
     def __init__(self, events: list[Any], texts: list[str], final_message: Any) -> None:
         self._events = events
         self._texts = texts
         self._final_message = final_message
+        self.current_message_snapshot = SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=130,
+                cache_read_input_tokens=15,
+                cache_creation_input_tokens=5,
+                output_tokens=1,
+            )
+        )
         self.closed = False
 
     async def __aenter__(self) -> FakeAsyncAnthropicStreamManager:
@@ -644,6 +888,14 @@ class FakeAsyncAnthropicStreamManager:
     async def get_final_message(self) -> Any:
         await asyncio.sleep(0)
         return self._final_message
+
+    async def get_final_text(self) -> str:
+        await asyncio.sleep(0)
+        return "".join(self._texts)
+
+    async def until_done(self) -> None:
+        await asyncio.sleep(0)
+        return None
 
 
 class FakeSyncAnthropic(_FrozenAttrMixin):
@@ -1590,6 +1842,239 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         self.assertEqual(gate_backend.settles[-1]["cacheReadTokens"], 90)
         self.assertEqual(gate_backend.settles[-1]["cacheWriteTokens"], 30)
 
+    def test_get_final_text_and_until_done_settle_completed_and_survive_post_return_user_exceptions(self) -> None:
+        gate_backend = RecordingGateBackend()
+        mh = MeterHoldClient(transport=gate_backend)
+        oai = wrap_openai(FakeSyncOpenAI(), mh, tenant_id="acme")
+        anth = wrap_anthropic(FakeSyncAnthropic(), mh, tenant_id="acme")
+
+        # 1. Anthropic get_final_text() normal + post-return exception
+        with anth.messages.stream(
+            model="claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "final text"}],
+            max_tokens=512,
+        ) as ms_txt:
+            text = ms_txt.get_final_text()
+            self.assertEqual(text, "Streamed message!")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 210)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 33)
+
+        with self.assertRaisesRegex(RuntimeError, "after get_final_text"):
+            with anth.messages.stream(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "final text exc"}],
+                max_tokens=512,
+            ) as ms_txt_exc:
+                self.assertEqual(ms_txt_exc.get_final_text(), "Streamed message!")
+                raise RuntimeError("after get_final_text")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 210)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 33)
+
+        # 1b. Anthropic get_final_text() fallback when mock/raw stream lacks get_final_message()
+        class TextOnlyAnthropicStream:
+            def __enter__(self) -> TextOnlyAnthropicStream:
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                return None
+
+            def get_final_text(self) -> str:
+                return "twelve-chars"
+
+        class TextOnlyAnthropicClient:
+            def __init__(self) -> None:
+                self.messages = SimpleNamespace(stream=lambda **kwargs: TextOnlyAnthropicStream())
+
+        text_only_anth = wrap_anthropic(TextOnlyAnthropicClient(), mh, tenant_id="acme")
+        prompt_msgs = [{"role": "user", "content": "fallback text stream"}]
+        with text_only_anth.messages.stream(model="claude-sonnet-4-5", messages=prompt_msgs, max_tokens=256) as ms_fb:
+            self.assertEqual(ms_fb.get_final_text(), "twelve-chars")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], estimate_tokens([prompt_msgs]))
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 3)
+
+        # 2. Anthropic until_done() normal + post-return exception
+        with anth.messages.stream(
+            model="claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "until done"}],
+            max_tokens=512,
+        ) as ms_ud:
+            ms_ud.until_done()
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 210)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 33)
+
+        with self.assertRaisesRegex(RuntimeError, "after anthropic until_done"):
+            with anth.messages.stream(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "until done exc"}],
+                max_tokens=512,
+            ) as ms_ud_exc:
+                ms_ud_exc.until_done()
+                raise RuntimeError("after anthropic until_done")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 33)
+
+        # 3. OpenAI chat.completions.stream until_done() + responses.stream until_done() (+ post-return exceptions)
+        with oai.chat.completions.stream(model="gpt-5.2", messages=[{"role": "user", "content": "oai ud"}]) as os_ud:
+            os_ud.until_done()
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 80)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 12)
+
+        with self.assertRaisesRegex(RuntimeError, "after openai chat until_done"):
+            with oai.chat.completions.stream(
+                model="gpt-5.2",
+                messages=[{"role": "user", "content": "oai ud exc"}],
+            ) as os_ud_exc:
+                os_ud_exc.until_done()
+                raise RuntimeError("after openai chat until_done")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 80)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 12)
+
+        with oai.responses.stream(model="gpt-5.2", input="resp ud") as rs_ud:
+            rs_ud.until_done()
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 70)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 14)
+
+        with self.assertRaisesRegex(RuntimeError, "after openai resp until_done"):
+            with oai.responses.stream(model="gpt-5.2", input="resp ud exc") as rs_ud_exc:
+                rs_ud_exc.until_done()
+                raise RuntimeError("after openai resp until_done")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 70)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 14)
+
+    def test_ambient_meterhold_context_run_id_does_not_break_nested_run_tranche_while_tenant_and_explicit_run_mismatch_fail(
+        self,
+    ) -> None:
+        from test_tranche import FakeLedgerBackend
+
+        ledger = FakeLedgerBackend()
+        mh = MeterHoldClient(transport=ledger)
+        raw_oai = FakeSyncOpenAI()
+
+        # Request-level meterhold_context with outer run_id + inner sub-agent RunTranche succeeds!
+        with meterhold_context(tenant_id="acme", run_id="req-outer-123", run_hard_cap_micro_usd=1_500_000):
+            with mh.tranche(
+                tenant_id="acme",
+                run_id="sub-agent-1",
+                run_hard_cap_micro_usd=250_000,
+                root_run_id="req-outer-123",
+                max_root_run_micro_usd=1_500_000,
+            ) as sub_tranche:
+                sub_oai = wrap_openai(raw_oai, sub_tranche)
+                resp = sub_oai.chat.completions.create(
+                    model="gpt-5.2-mini",
+                    messages=[{"role": "user", "content": "hello from sub-agent"}],
+                )
+                self.assertEqual(resp.model, "gpt-5.2-mini")
+
+                # Explicit per-call run_id mismatch MUST still fail closed with 400 VALIDATION_ERROR
+                with self.assertRaises(MeterHoldDeniedError) as bad_call_run:
+                    sub_oai.chat.completions.create(
+                        model="gpt-5.2-mini",
+                        messages=[{"role": "user", "content": "explicit wrong run"}],
+                        meterhold={"run_id": "wrong-explicit-run"},
+                    )
+                self.assertEqual(bad_call_run.exception.code, "VALIDATION_ERROR")
+                self.assertEqual(bad_call_run.exception.status, 400)
+
+                # Explicit wrapper-default run_id mismatch MUST also fail closed
+                bad_default_oai = wrap_openai(raw_oai, sub_tranche, run_id="wrong-default-run")
+                with self.assertRaises(MeterHoldDeniedError) as bad_def_run:
+                    bad_default_oai.chat.completions.create(
+                        model="gpt-5.2-mini",
+                        messages=[{"role": "user", "content": "wrong default"}],
+                    )
+                self.assertEqual(bad_def_run.exception.code, "VALIDATION_ERROR")
+
+        self.assertEqual(ledger.reserves[-1]["runId"], "sub-agent-1")
+
+        # Cross-tenant ambient meterhold_context MUST still fail closed against sub_tranche!
+        with meterhold_context(tenant_id="other-tenant", run_id="req-outer-123", run_hard_cap_micro_usd=1_500_000):
+            with mh.tranche(
+                tenant_id="acme",
+                run_id="sub-agent-cross-tenant",
+                run_hard_cap_micro_usd=250_000,
+            ) as sub_tranche_2:
+                sub_oai_2 = wrap_openai(raw_oai, sub_tranche_2)
+                with self.assertRaises(MeterHoldDeniedError) as bad_tenant:
+                    sub_oai_2.chat.completions.create(
+                        model="gpt-5.2-mini",
+                        messages=[{"role": "user", "content": "cross tenant leak attempt"}],
+                    )
+                self.assertEqual(bad_tenant.exception.code, "VALIDATION_ERROR")
+                self.assertEqual(bad_tenant.exception.status, 400)
+
+    def test_uncoerced_model_validation_and_output_only_stream_estimated_input_tokens_fallback(self) -> None:
+        gate_backend = RecordingGateBackend()
+        mh = MeterHoldClient(transport=gate_backend)
+        oai = wrap_openai(FakeSyncOpenAI(), mh, tenant_id="acme")
+        anth = wrap_anthropic(FakeSyncAnthropic(), mh, tenant_id="acme")
+        br = wrap_bedrock(FakeBedrockRuntime(), mh, tenant_id="acme")
+
+        # 1. None, omitted, whitespace, and non-string models raise MeterHoldConfigError without calling /v1/reserve
+        for bad_model in (None, "", "   ", 123):
+            with self.assertRaises(MeterHoldConfigError):
+                oai.chat.completions.create(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                oai.chat.completions.stream(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                oai.beta.chat.completions.parse(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                oai.beta.chat.completions.stream(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                oai.responses.create(model=bad_model, input="hi")
+            with self.assertRaises(MeterHoldConfigError):
+                oai.responses.stream(model=bad_model, input="hi")
+            with self.assertRaises(MeterHoldConfigError):
+                anth.messages.create(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                anth.messages.stream(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                br.converse(modelId=bad_model, messages=[{"role": "user", "content": [{"text": "hi"}]}])
+            with self.assertRaises(MeterHoldConfigError):
+                br.converse_stream(modelId=bad_model, messages=[{"role": "user", "content": [{"text": "hi"}]}])
+
+        # Also omitted model / modelId entirely
+        with self.assertRaises(MeterHoldConfigError):
+            oai.chat.completions.create(messages=[{"role": "user", "content": "hi"}])
+        with self.assertRaises(MeterHoldConfigError):
+            anth.messages.create(messages=[{"role": "user", "content": "hi"}])
+        with self.assertRaises(MeterHoldConfigError):
+            br.converse(messages=[{"role": "user", "content": [{"text": "hi"}]}])
+        self.assertEqual(len(gate_backend.reserves), 0)
+
+        # 2. Stream emitting output-only usage metadata (without inputTokens) still falls back to estimated_input_tokens
+        output_only_anth = wrap_anthropic(
+            FakeSyncAnthropic(
+                stream_factory=lambda _c: FakeSyncStream(
+                    [
+                        SimpleNamespace(
+                            type="content_block_delta",
+                            delta=SimpleNamespace(type="text_delta", text="Partial telemetry"),
+                        ),
+                        SimpleNamespace(
+                            type="message_delta",
+                            usage=SimpleNamespace(output_tokens=44),
+                        ),
+                    ]
+                )
+            ),
+            mh,
+            tenant_id="acme",
+        )
+        prompt_msgs = [{"role": "user", "content": "stream without message_start input_tokens"}]
+        list(output_only_anth.messages.create(model="claude-sonnet-4-5", messages=prompt_msgs, stream=True))
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 44)
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], estimate_tokens([prompt_msgs]))
+
 
 class TestAsyncContextAndWrappers(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_asyncio_gather_contextvars_isolation_on_shared_wrapper(self) -> None:
@@ -1748,6 +2233,221 @@ class TestAsyncContextAndWrappers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post_err_backend.settles[-1]["outcome"], "COMPLETED")
         self.assertEqual(post_err_backend.settles[-1]["inputTokens"], 130)
         self.assertEqual(post_err_backend.settles[-1]["outputTokens"], 16)
+
+    async def test_async_openai_stream_parse_until_done_get_final_text_salvage_and_nested_tranche_context(
+        self,
+    ) -> None:
+        from test_tranche import FakeLedgerBackend
+
+        gate_backend = RecordingGateBackend()
+        amh = AsyncMeterHoldClient(async_transport=gate_backend.async_transport())
+        raw_aoai = FakeAsyncOpenAI()
+        aoai = wrap_async_openai(raw_aoai, amh, tenant_id="acme")
+        raw_aanth = FakeAsyncAnthropic()
+        aanth = wrap_async_anthropic(raw_aanth, amh, tenant_id="acme")
+
+        # 0. Async model=None / invalid model validation
+        for bad_model in (None, "", "  ", 42):
+            with self.assertRaises(MeterHoldConfigError):
+                await aoai.chat.completions.create(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                aoai.chat.completions.stream(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                await aoai.beta.chat.completions.parse(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                aoai.beta.chat.completions.stream(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                await aoai.responses.create(model=bad_model, input="hi")
+            with self.assertRaises(MeterHoldConfigError):
+                aoai.responses.stream(model=bad_model, input="hi")
+            with self.assertRaises(MeterHoldConfigError):
+                await aanth.messages.create(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+            with self.assertRaises(MeterHoldConfigError):
+                aanth.messages.stream(model=bad_model, messages=[{"role": "user", "content": "hi"}])
+
+        # 1. Async Anthropic get_final_text() & until_done() (+ post-return exceptions)
+        async with aanth.messages.stream(
+            model="claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "async get_final_text"}],
+            max_tokens=512,
+        ) as ams_txt:
+            self.assertEqual(await ams_txt.get_final_text(), "Async text")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 130)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 16)
+
+        with self.assertRaisesRegex(RuntimeError, "async post get_final_text"):
+            async with aanth.messages.stream(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "async final text exc"}],
+                max_tokens=512,
+            ) as ams_ud:
+                await ams_ud.until_done()
+                raise RuntimeError("async post get_final_text")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 130)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 16)
+
+        # 2. Async OpenAI chat.completions.stream: normal iteration, get_final_completion(), until_done(), early abort
+        async with aoai.chat.completions.stream(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": "async chat stream iter"}],
+        ) as acs:
+            deltas = [d async for d in acs.text_deltas]
+            self.assertEqual("".join(deltas), "AsyncAlpha AsyncBeta")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 85)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 17)
+
+        async with aoai.chat.completions.stream(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": "async chat final"}],
+        ) as acs_final:
+            fc = await acs_final.get_final_completion()
+            self.assertEqual(fc.usage.prompt_tokens, 85)
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 17)
+
+        with self.assertRaisesRegex(RuntimeError, "post async chat until_done"):
+            async with aoai.chat.completions.stream(
+                model="gpt-5.2",
+                messages=[{"role": "user", "content": "async chat ud"}],
+            ) as acs_ud:
+                await acs_ud.until_done()
+                raise RuntimeError("post async chat until_done")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 85)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 17)
+
+        # Early abort on async chat.completions.stream after 1 chunk settles partial tokens
+        abort_msgs = [{"role": "user", "content": "async chat early break"}]
+        async with aoai.chat.completions.stream(model="gpt-5.2", messages=abort_msgs) as acs_abort:
+            async for chunk in acs_abort:
+                self.assertEqual(chunk.choices[0].delta.content, "AsyncAlpha ")
+                break
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], estimate_tokens([abort_msgs]))
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], math.ceil(len("AsyncAlpha ") / 4))
+
+        # 3. Async OpenAI responses.stream: normal iteration, get_final_response(), until_done(), early abort
+        async with aoai.responses.stream(model="gpt-5.2", input="async resp iter") as ars:
+            evs = [e async for e in ars]
+            self.assertEqual(len(evs), 2)
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 75)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 15)
+
+        async with aoai.responses.stream(model="gpt-5.2", input="async resp final") as ars_f:
+            fr = await ars_f.get_final_response()
+            self.assertEqual(fr.usage.input_tokens, 75)
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 15)
+
+        with self.assertRaisesRegex(RuntimeError, "post async resp until_done"):
+            async with aoai.responses.stream(model="gpt-5.2", input="async resp ud") as ars_ud:
+                await ars_ud.until_done()
+                raise RuntimeError("post async resp until_done")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 75)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 15)
+
+        async with aoai.responses.stream(model="gpt-5.2", input="async resp early break") as ars_abort:
+            async for _ev in ars_abort:
+                break
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], math.ceil(len("AsyncCtx ") / 4))
+
+        # 4. Async OpenAI beta.chat.completions.parse & .stream
+        parsed = await aoai.beta.chat.completions.parse(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": "async parse"}],
+            response_format={"type": "json_object"},
+        )
+        self.assertEqual(parsed.choices[0].message.parsed, {"async_answer": 99})
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 95)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 19)
+
+        async with aoai.beta.chat.completions.stream(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": "async beta stream"}],
+        ) as abs_s:
+            await abs_s.until_done()
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 52)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 7)
+
+        # 5. Salvage rewrite across async chat.completions.stream, responses.stream, and beta.chat.completions.parse
+        for surface in ("chat.stream", "responses.stream", "beta.parse"):
+            salvage_amh = AsyncMeterHoldClient(
+                async_transport=RecordingGateBackend(
+                    deny_first_with=("LOOP_DETECTED", "gpt-5.2-mini")
+                ).async_transport()
+            )
+            salvage_aoai = wrap_async_openai(
+                raw_aoai,
+                salvage_amh,
+                tenant_id="acme",
+                on_loop_or_run_cap="salvage-final-answer",
+            )
+            if surface == "chat.stream":
+                async with salvage_aoai.chat.completions.stream(
+                    model="gpt-5.2",
+                    messages=[{"role": "user", "content": "salvage chat stream"}],
+                    max_tokens=2000,
+                    tools=[{"type": "function", "function": {"name": "search"}}],
+                    tool_choice="auto",
+                ) as s_cs:
+                    await s_cs.until_done()
+                call_kwargs = raw_aoai.calls[-1][1]
+                self.assertEqual(call_kwargs["model"], "gpt-5.2-mini")
+                self.assertEqual(call_kwargs["max_completion_tokens"], 512)
+                self.assertIsNone(call_kwargs["max_tokens"])
+                self.assertIsNone(call_kwargs["tools"])
+                self.assertIsNone(call_kwargs["tool_choice"])
+            elif surface == "responses.stream":
+                async with salvage_aoai.responses.stream(
+                    model="gpt-5.2",
+                    input="salvage resp stream",
+                    max_output_tokens=2000,
+                    tools=[{"type": "web_search_preview"}],
+                    tool_choice="required",
+                ) as s_rs:
+                    await s_rs.until_done()
+                call_kwargs = raw_aoai.calls[-1][1]
+                self.assertEqual(call_kwargs["model"], "gpt-5.2-mini")
+                self.assertEqual(call_kwargs["max_output_tokens"], 512)
+                self.assertIsNone(call_kwargs["tools"])
+                self.assertIsNone(call_kwargs["tool_choice"])
+            else:
+                await salvage_aoai.beta.chat.completions.parse(
+                    model="gpt-5.2",
+                    messages=[{"role": "user", "content": "salvage beta parse"}],
+                    max_tokens=2000,
+                    tools=[{"type": "function", "function": {"name": "search"}}],
+                    tool_choice="auto",
+                )
+                call_kwargs = raw_aoai.calls[-1][1]
+                self.assertEqual(call_kwargs["model"], "gpt-5.2-mini")
+                self.assertEqual(call_kwargs["max_completion_tokens"], 512)
+                self.assertIsNone(call_kwargs["max_tokens"])
+                self.assertIsNone(call_kwargs["tools"])
+                self.assertIsNone(call_kwargs["tool_choice"])
+
+        # 6. Async nested AsyncRunTranche inside ambient meterhold_context(run_id="outer")
+        ledger = FakeLedgerBackend()
+        ledger_amh = AsyncMeterHoldClient(async_transport=ledger.async_transport())
+        async with meterhold_context(tenant_id="acme", run_id="async-outer-req", run_hard_cap_micro_usd=1_000_000):
+            async with ledger_amh.atranche(
+                tenant_id="acme",
+                run_id="async-sub-agent",
+                run_hard_cap_micro_usd=200_000,
+            ) as sub_atranche:
+                sub_aoai = wrap_async_openai(raw_aoai, sub_atranche)
+                await sub_aoai.chat.completions.create(
+                    model="gpt-5.2-mini",
+                    messages=[{"role": "user", "content": "async nested"}],
+                )
+        self.assertEqual(ledger.reserves[-1]["runId"], "async-sub-agent")
 
 
 if __name__ == "__main__":

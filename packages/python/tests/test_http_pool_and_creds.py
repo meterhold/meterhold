@@ -232,6 +232,80 @@ class TestKeepAliveHttpPool(unittest.TestCase):
                 results = list(executor.map(_worker, range(12)))
             self.assertEqual(results, list(range(12)))
 
+    def test_retries_once_on_reused_socket_ssl_eof_error_but_not_on_fresh_socket(self) -> None:
+        import ssl
+
+        for ssl_exc_cls in (ssl.SSLEOFError, ssl.SSLZeroReturnError):
+            with self.subTest(exc=ssl_exc_cls.__name__):
+                created_conns: list[Any] = []
+
+                class FakeHttpsResp:
+                    status = 200
+                    will_close = False
+
+                    def __init__(self, payload: bytes) -> None:
+                        self._payload = payload
+
+                    def read(self) -> bytes:
+                        return self._payload
+
+                    def getheaders(self) -> list[tuple[str, str]]:
+                        return [("Content-Type", "application/json"), ("Connection", "keep-alive")]
+
+                class FakeHttpsConn:
+                    def __init__(self, fail_on_call: int | None) -> None:
+                        self.sock = SimpleNamespace(settimeout=lambda _t: None)
+                        self.timeout = 3.0
+                        self.calls = 0
+                        self.closed = False
+                        self._fail_on_call = fail_on_call
+
+                    def request(self, _method: str, _target: str, *, body: Any = None, headers: Any = None) -> None:
+                        self.calls += 1
+                        if self._fail_on_call is not None and self.calls == self._fail_on_call:
+                            raise ssl_exc_cls("TLS EOF without close_notify")
+
+                    def getresponse(self) -> FakeHttpsResp:
+                        return FakeHttpsResp(b'{"ok":true}')
+
+                    def close(self) -> None:
+                        self.closed = True
+                        self.sock = None  # type: ignore[assignment]
+
+                from types import SimpleNamespace
+
+                # 1. Reused socket fails on its 2nd request -> retries once on fresh connection and succeeds!
+                with KeepAliveHttpPool(max_idle_per_origin=2) as pool:
+                    def _create_reused(_origin: Any, _timeout_s: float) -> Any:
+                        conn = FakeHttpsConn(fail_on_call=2 if len(created_conns) == 0 else None)
+                        created_conns.append(conn)
+                        return conn
+
+                    with patch.object(pool, "_create_connection", side_effect=_create_reused):
+                        r1 = pool.request("POST", "https://gate.example/v1/reserve", body=b"{}")
+                        self.assertEqual(r1.status, 200)
+                        r2 = pool.request("POST", "https://gate.example/v1/reserve", body=b"{}")
+                        self.assertEqual(r2.status, 200)
+
+                self.assertEqual(len(created_conns), 2)
+                self.assertEqual(created_conns[0].calls, 2)
+                self.assertEqual(created_conns[1].calls, 1)
+
+                # 2. Fresh socket fails immediately on its 1st request -> does NOT retry!
+                fresh_conns: list[Any] = []
+                with KeepAliveHttpPool(max_idle_per_origin=2) as pool_fresh:
+                    def _create_fresh_fail(_origin: Any, _timeout_s: float) -> Any:
+                        conn = FakeHttpsConn(fail_on_call=1)
+                        fresh_conns.append(conn)
+                        return conn
+
+                    with patch.object(pool_fresh, "_create_connection", side_effect=_create_fresh_fail):
+                        with self.assertRaises(MeterHoldUnavailableError):
+                            pool_fresh.request("POST", "https://gate.example/v1/reserve", body=b"{}")
+
+                self.assertEqual(len(fresh_conns), 1)
+                self.assertEqual(fresh_conns[0].calls, 1)
+
 
 class TestAwsCredentialChain(unittest.TestCase):
     def test_explicit_credentials_and_callable_provider(self) -> None:

@@ -93,16 +93,21 @@ def _resolve_call_governance(
     defaults: _WrapperDefaults,
     ctx_snapshot: Mapping[str, Any],
     call_override: Mapping[str, Any],
-    requested_model: str,
+    requested_model: object,
     input_payloads: Sequence[Any],
     explicit_max_tokens: int | None,
 ) -> _ResolvedGovernance:
     merged: dict[str, Any] = {}
 
-    # Seed tranche tenant_id if wrapping a RunTranche / AsyncRunTranche directly
+    # Seed tranche tenant_id (and run_id) if wrapping a RunTranche / AsyncRunTranche directly
     tranche_tenant = getattr(gate, "tenant_id", None)
     if isinstance(tranche_tenant, str) and len(tranche_tenant) > 0:
         merged["tenant_id"] = tranche_tenant
+
+    tranche_run = getattr(gate, "run_id", None)
+    has_bound_tranche_run = isinstance(tranche_run, str) and len(tranche_run) > 0
+    if has_bound_tranche_run:
+        merged["run_id"] = tranche_run
 
     # Tier 1: Bound wrapper defaults
     default_pairs: tuple[tuple[str, Any], ...] = (
@@ -124,9 +129,11 @@ def _resolve_call_governance(
         if val is not None:
             merged[key] = val
 
-    # Tier 2: Active contextvars snapshot
+    # Tier 2: Active contextvars snapshot (never override a bound RunTranche's run_id with ambient run_id)
     for key, val in ctx_snapshot.items():
         if val is not None:
+            if has_bound_tranche_run and key in ("run_id", "run_hard_cap_micro_usd"):
+                continue
             merged[key] = val
 
     # Tier 3: Per-call meterhold={...} override (highest precedence)
@@ -283,7 +290,7 @@ class _ProviderStreamTracker:
         usage = dict(self.observed_usage)
         if "outputTokens" not in usage and self.has_content:
             usage["outputTokens"] = max(1, math.ceil(self.chars / 4)) if self.chars > 0 else 0
-        if "inputTokens" not in usage and not self.observed_usage:
+        if "inputTokens" not in usage:
             usage["inputTokens"] = self.estimated_input_tokens
         if usage:
             return {"outcome": "COMPLETED", "usage": usage}

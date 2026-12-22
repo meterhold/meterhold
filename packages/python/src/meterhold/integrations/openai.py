@@ -361,6 +361,18 @@ class _SyncOpenAIStreamHandle:
             owner._lease.finalize(owner._tracker.build_completed_action())
         return final_obj
 
+    def until_done(self) -> Any:
+        owner: _SyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
+        assert owner._tracker is not None
+        assert owner._lease is not None
+        result = owner._raw_stream.until_done()
+        self._try_harvest_final_usage(owner)
+        owner._completed_via_final = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            owner._lease.finalize(owner._tracker.build_completed_action())
+        return result
+
     def __getattr__(self, name: str) -> Any:
         owner: _SyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
         if name == "text_deltas" and hasattr(owner._raw_stream, "text_deltas"):
@@ -527,6 +539,19 @@ class _AsyncOpenAIStreamHandle:
             await owner._lease.finalize(owner._tracker.build_completed_action())
         return final_obj
 
+    async def until_done(self) -> Any:
+        owner: _AsyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
+        assert owner._tracker is not None
+        assert owner._lease is not None
+        maybe_res = owner._raw_stream.until_done()
+        result = await maybe_res if hasattr(maybe_res, "__await__") else maybe_res
+        await self._try_harvest_final_usage(owner)
+        owner._completed_via_final = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            await owner._lease.finalize(owner._tracker.build_completed_action())
+        return result
+
     def __getattr__(self, name: str) -> Any:
         owner: _AsyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
         if name == "text_deltas" and hasattr(owner._raw_stream, "text_deltas"):
@@ -567,7 +592,7 @@ class _SyncChatCompletionsProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
@@ -622,7 +647,7 @@ class _SyncChatCompletionsProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
@@ -654,7 +679,7 @@ class _SyncBetaChatCompletionsProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
@@ -697,7 +722,7 @@ class _SyncBetaChatCompletionsProxy(_AttributeProxy):
                     defaults=defaults,
                     ctx_snapshot=get_meterhold_context(),
                     call_override=call_override,
-                    requested_model=str(provider_kwargs.get("model", "")),
+                    requested_model=provider_kwargs.get("model"),
                     input_payloads=_collect_openai_inputs(provider_kwargs),
                     explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
                 )
@@ -732,7 +757,7 @@ class _SyncResponsesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_output_tokens")),
         )
@@ -777,7 +802,7 @@ class _SyncResponsesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_output_tokens")),
         )
@@ -809,7 +834,7 @@ class _AsyncChatCompletionsProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
@@ -864,7 +889,7 @@ class _AsyncChatCompletionsProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
@@ -896,7 +921,7 @@ class _AsyncBetaChatCompletionsProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
@@ -939,7 +964,7 @@ class _AsyncBetaChatCompletionsProxy(_AttributeProxy):
                     defaults=defaults,
                     ctx_snapshot=get_meterhold_context(),
                     call_override=call_override,
-                    requested_model=str(provider_kwargs.get("model", "")),
+                    requested_model=provider_kwargs.get("model"),
                     input_payloads=_collect_openai_inputs(provider_kwargs),
                     explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
                 )
@@ -974,7 +999,7 @@ class _AsyncResponsesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_output_tokens")),
         )
@@ -1019,7 +1044,7 @@ class _AsyncResponsesProxy(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("model", "")),
+            requested_model=provider_kwargs.get("model"),
             input_payloads=_collect_openai_inputs(provider_kwargs),
             explicit_max_tokens=_as_non_neg_int(provider_kwargs.get("max_output_tokens")),
         )

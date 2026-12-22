@@ -117,7 +117,7 @@ class _WrappedBedrockRuntime(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("modelId", "")),
+            requested_model=provider_kwargs.get("modelId"),
             input_payloads=_collect_bedrock_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_bedrock_max_tokens(provider_kwargs),
         )
@@ -152,7 +152,7 @@ class _WrappedBedrockRuntime(_AttributeProxy):
             defaults=defaults,
             ctx_snapshot=get_meterhold_context(),
             call_override=call_override,
-            requested_model=str(provider_kwargs.get("modelId", "")),
+            requested_model=provider_kwargs.get("modelId"),
             input_payloads=_collect_bedrock_inputs(provider_kwargs),
             explicit_max_tokens=_explicit_bedrock_max_tokens(provider_kwargs),
         )

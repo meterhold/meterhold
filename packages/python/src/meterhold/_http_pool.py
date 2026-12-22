@@ -22,6 +22,8 @@ _STALE_SOCKET_ERRORS = (
     ConnectionResetError,
     ConnectionAbortedError,
     EOFError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
 )
 
 
