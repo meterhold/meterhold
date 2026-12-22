@@ -12,7 +12,7 @@ import time
 from typing import Any, Literal, TypedDict
 
 from ._default_rate_card import DEFAULT_RATE_CARD
-from .errors import MeterHoldDeniedError, MeterHoldUnavailableError
+from .errors import MeterHoldConfigError, MeterHoldDeniedError, MeterHoldUnavailableError
 from .types import (
     ActiveTenantStatusLiteral,
     CostCategory,
@@ -266,6 +266,98 @@ class _ResolvedFallback:
     entry: dict[str, Any]
 
 
+_REQUIRED_RATE_CARD_FIELDS: tuple[str, ...] = (
+    "inputMicroUsdPer1M",
+    "outputMicroUsdPer1M",
+    "cacheReadMicroUsdPer1M",
+    "cacheWriteMicroUsdPer1M",
+    "reasoningMicroUsdPer1M",
+)
+
+_RATE_CARD_KEY_ALIASES: dict[str, str] = {
+    "inputMicroUsdPer1M": "inputMicroUsdPer1M",
+    "inputMicroUsdPer1m": "inputMicroUsdPer1M",
+    "input_micro_usd_per_1m": "inputMicroUsdPer1M",
+    "input_micro_usd_per1m": "inputMicroUsdPer1M",
+    "input_micro_usd_per_1M": "inputMicroUsdPer1M",
+    "outputMicroUsdPer1M": "outputMicroUsdPer1M",
+    "outputMicroUsdPer1m": "outputMicroUsdPer1M",
+    "output_micro_usd_per_1m": "outputMicroUsdPer1M",
+    "output_micro_usd_per1m": "outputMicroUsdPer1M",
+    "output_micro_usd_per_1M": "outputMicroUsdPer1M",
+    "cacheReadMicroUsdPer1M": "cacheReadMicroUsdPer1M",
+    "cacheReadMicroUsdPer1m": "cacheReadMicroUsdPer1M",
+    "cache_read_micro_usd_per_1m": "cacheReadMicroUsdPer1M",
+    "cache_read_micro_usd_per1m": "cacheReadMicroUsdPer1M",
+    "cache_read_micro_usd_per_1M": "cacheReadMicroUsdPer1M",
+    "cacheWriteMicroUsdPer1M": "cacheWriteMicroUsdPer1M",
+    "cacheWriteMicroUsdPer1m": "cacheWriteMicroUsdPer1M",
+    "cache_write_micro_usd_per_1m": "cacheWriteMicroUsdPer1M",
+    "cache_write_micro_usd_per1m": "cacheWriteMicroUsdPer1M",
+    "cache_write_micro_usd_per_1M": "cacheWriteMicroUsdPer1M",
+    "reasoningMicroUsdPer1M": "reasoningMicroUsdPer1M",
+    "reasoningMicroUsdPer1m": "reasoningMicroUsdPer1M",
+    "reasoning_micro_usd_per_1m": "reasoningMicroUsdPer1M",
+    "reasoning_micro_usd_per1m": "reasoningMicroUsdPer1M",
+    "reasoning_micro_usd_per_1M": "reasoningMicroUsdPer1M",
+    "fallbackModel": "fallbackModel",
+    "fallback_model": "fallbackModel",
+    "longContextThresholdTokens": "longContextThresholdTokens",
+    "long_context_threshold_tokens": "longContextThresholdTokens",
+    "longContextInputMultiplierBps": "longContextInputMultiplierBps",
+    "long_context_input_multiplier_bps": "longContextInputMultiplierBps",
+    "longContextOutputMultiplierBps": "longContextOutputMultiplierBps",
+    "long_context_output_multiplier_bps": "longContextOutputMultiplierBps",
+}
+
+
+def _canonicalize_and_validate_rate_entry(model_key: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+    canonical: dict[str, Any] = {}
+    for raw_k, raw_v in entry.items():
+        if raw_v is None:
+            continue
+        mapped_key = _RATE_CARD_KEY_ALIASES.get(str(raw_k))
+        if mapped_key is None:
+            normalized_dict = normalize_wire_dict({str(raw_k): raw_v})
+            for nk, nv in normalized_dict.items():
+                canonical[_RATE_CARD_KEY_ALIASES.get(nk, nk)] = nv
+        else:
+            canonical[mapped_key] = raw_v
+
+    for req_field in _REQUIRED_RATE_CARD_FIELDS:
+        if req_field not in canonical:
+            raise MeterHoldConfigError(
+                f"rate_card[{model_key!r}] is missing required numeric field {req_field!r}"
+            )
+        val = canonical[req_field]
+        if not _is_finite_number(val) or float(val) < 0:
+            raise MeterHoldConfigError(
+                f"rate_card[{model_key!r}].{req_field} must be a non-negative finite number"
+            )
+        canonical[req_field] = math.ceil(float(val))
+
+    if "fallbackModel" in canonical:
+        fb = canonical["fallbackModel"]
+        if not isinstance(fb, str) or len(fb) == 0:
+            raise MeterHoldConfigError(
+                f"rate_card[{model_key!r}].fallbackModel must be a non-empty string"
+            )
+
+    for opt_int_field in (
+        "longContextThresholdTokens",
+        "longContextInputMultiplierBps",
+        "longContextOutputMultiplierBps",
+    ):
+        if opt_int_field in canonical:
+            opt_val = canonical[opt_int_field]
+            if not _is_strict_int(opt_val) or int(opt_val) <= 0:
+                raise MeterHoldConfigError(
+                    f"rate_card[{model_key!r}].{opt_int_field} must be a positive integer"
+                )
+
+    return canonical
+
+
 def merge_sdk_rate_cards(
     *cards: Mapping[str, Mapping[str, Any]] | None,
 ) -> dict[str, dict[str, Any]]:
@@ -275,10 +367,15 @@ def merge_sdk_rate_cards(
     for card in sources:
         if card is None:
             continue
+        if not isinstance(card, Mapping):
+            raise MeterHoldConfigError("rate_card must be a mapping of model IDs to rate entries")
         for key, entry in card.items():
-            if key in _FORBIDDEN_KEYS or not isinstance(entry, Mapping):
+            if key in _FORBIDDEN_KEYS:
                 continue
-            merged[str(key)] = normalize_wire_dict(entry)
+            if not isinstance(entry, Mapping):
+                raise MeterHoldConfigError(f"rate_card[{key!r}] must be a mapping")
+            model_key = str(key)
+            merged[model_key] = _canonicalize_and_validate_rate_entry(model_key, entry)
     return merged
 
 

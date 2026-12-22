@@ -1116,7 +1116,7 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         self.assertEqual(gate_backend.settles[-1]["inputTokens"], 70)
         self.assertEqual(gate_backend.settles[-1]["outputTokens"], 14)
 
-        # 2. Salvage rewrite strips tools & tool_choice and clamps max_tokens / max_output_tokens to 512
+        # 2. Salvage rewrite strips tools & tool_choice and prefers max_completion_tokens=512 (removing max_tokens)
         salvage_backend = RecordingGateBackend(deny_first_with=("LOOP_DETECTED", "gpt-5.2-mini"))
         salvage_mh = MeterHoldClient(transport=salvage_backend)
         salvage_oai = wrap_openai(
@@ -1134,9 +1134,42 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         )
         last_chat_call = raw_oai.calls[-1][1]
         self.assertEqual(last_chat_call["model"], "gpt-5.2-mini")
-        self.assertEqual(last_chat_call["max_tokens"], 512)
+        self.assertEqual(last_chat_call["max_completion_tokens"], 512)
+        self.assertIsNone(last_chat_call["max_tokens"])
         self.assertIsNone(last_chat_call["tools"])
         self.assertIsNone(last_chat_call["tool_choice"])
+
+        # Also verify salvage when caller omits BOTH max_tokens and max_completion_tokens -> max_completion_tokens=512
+        salvage_oai_omitted = wrap_openai(
+            raw_oai,
+            MeterHoldClient(transport=RecordingGateBackend(deny_first_with=("LOOP_DETECTED", "gpt-5.2-mini"))),
+            tenant_id="acme",
+            on_loop_or_run_cap="salvage-final-answer",
+        )
+        salvage_oai_omitted.chat.completions.create(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": "stuck without max tokens"}],
+            tools=[{"type": "function", "function": {"name": "web_search"}}],
+        )
+        omitted_call = raw_oai.calls[-1][1]
+        self.assertEqual(omitted_call["model"], "gpt-5.2-mini")
+        self.assertEqual(omitted_call["max_completion_tokens"], 512)
+        self.assertIsNone(omitted_call["max_tokens"])
+        self.assertIsNone(omitted_call["tools"])
+
+        # Legacy stub signature accepting ONLY max_tokens (no max_completion_tokens) still falls back to max_tokens=512
+        with wrap_openai(
+            raw_oai,
+            MeterHoldClient(transport=RecordingGateBackend(deny_first_with=("LOOP_DETECTED", "gpt-5.2-mini"))),
+            tenant_id="acme",
+            on_loop_or_run_cap="salvage-final-answer",
+        ).chat.completions.stream(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": "legacy stream sig"}],
+            tools=[{"type": "function", "function": {"name": "web_search"}}],
+        ) as legacy_s:
+            legacy_s.get_final_completion()
+        self.assertEqual(raw_oai.calls[-1][1]["max_tokens"], 512)
 
         salvage_backend_2 = RecordingGateBackend(deny_first_with=("RUN_BUDGET_EXCEEDED", "gpt-5.2-mini"))
         salvage_oai_2 = wrap_openai(
@@ -1515,6 +1548,48 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
             break
         self.assertEqual(no_partial_backend.settles[-1], {"reservationId": "res_1", "outcome": "CANCELLED"})
 
+    def test_post_get_final_user_exceptions_still_settle_completed_with_exact_tokens(self) -> None:
+        gate_backend = RecordingGateBackend()
+        mh = MeterHoldClient(transport=gate_backend)
+        oai = wrap_openai(FakeSyncOpenAI(), mh, tenant_id="acme")
+        anth = wrap_anthropic(FakeSyncAnthropic(), mh, tenant_id="acme")
+
+        # 1. OpenAI chat.completions.stream -> get_final_completion() -> user raises RuntimeError
+        with self.assertRaisesRegex(RuntimeError, "post-completion app bug"):
+            with oai.chat.completions.stream(model="gpt-5.2", messages=[{"role": "user", "content": "hi"}]) as s:
+                comp = s.get_final_completion()
+                self.assertEqual(comp.usage.prompt_tokens, 80)
+                raise RuntimeError("post-completion app bug")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 80)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 12)
+
+        # 2. OpenAI responses.stream -> get_final_response() -> user raises RuntimeError
+        with self.assertRaisesRegex(RuntimeError, "post-response app bug"):
+            with oai.responses.stream(model="gpt-5.2", input="hi") as rs:
+                resp = rs.get_final_response()
+                self.assertEqual(resp.usage.input_tokens, 70)
+                raise RuntimeError("post-response app bug")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 70)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 14)
+
+        # 3. Anthropic messages.stream -> get_final_message() -> user raises RuntimeError
+        with self.assertRaisesRegex(RuntimeError, "post-message app bug"):
+            with anth.messages.stream(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=512,
+            ) as ms:
+                msg = ms.get_final_message()
+                self.assertEqual(msg.usage.output_tokens, 33)
+                raise RuntimeError("post-message app bug")
+        self.assertEqual(gate_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(gate_backend.settles[-1]["inputTokens"], 210)
+        self.assertEqual(gate_backend.settles[-1]["outputTokens"], 33)
+        self.assertEqual(gate_backend.settles[-1]["cacheReadTokens"], 90)
+        self.assertEqual(gate_backend.settles[-1]["cacheWriteTokens"], 30)
+
 
 class TestAsyncContextAndWrappers(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_asyncio_gather_contextvars_isolation_on_shared_wrapper(self) -> None:
@@ -1653,6 +1728,26 @@ class TestAsyncContextAndWrappers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ledger.settles), 1)
         summary = json.loads(ledger.settles[0]["receiptSummary"])
         self.assertEqual(summary["stepsCompleted"], 4)
+
+        # 3. Async get_final_message() followed by user exception still settles COMPLETED with exact tokens
+        post_err_backend = RecordingGateBackend()
+        post_err_aanth = wrap_async_anthropic(
+            raw_aanth,
+            AsyncMeterHoldClient(async_transport=post_err_backend.async_transport()),
+            tenant_id="acme",
+        )
+        with self.assertRaisesRegex(RuntimeError, "async post-final bug"):
+            async with post_err_aanth.messages.stream(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "async final"}],
+                max_tokens=512,
+            ) as ams:
+                amsg = await ams.get_final_message()
+                self.assertEqual(amsg.usage.output_tokens, 16)
+                raise RuntimeError("async post-final bug")
+        self.assertEqual(post_err_backend.settles[-1]["outcome"], "COMPLETED")
+        self.assertEqual(post_err_backend.settles[-1]["inputTokens"], 130)
+        self.assertEqual(post_err_backend.settles[-1]["outputTokens"], 16)
 
 
 if __name__ == "__main__":

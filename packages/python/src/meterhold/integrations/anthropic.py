@@ -171,7 +171,7 @@ class _SyncAnthropicStreamContextProxy:
         finally:
             if self._lease is not None and self._tracker is not None and not self._tracker.finalized:
                 self._tracker.finalized = True
-                if exc_type is None and self._completed_normally:
+                if self._completed_normally:
                     self._lease.finalize(self._tracker.build_completed_action())
                 else:
                     self._lease.finalize(self._tracker.build_abort_or_error_action())
@@ -226,11 +226,15 @@ class _SyncAnthropicStreamHandle:
     def get_final_message(self) -> Any:
         owner: _SyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
         assert owner._tracker is not None
+        assert owner._lease is not None
         final_msg = owner._raw_stream.get_final_message()
         owner._tracker.merge_usage(
             _extract_anthropic_message_usage(_get_field(final_msg, "usage"), include_output=True)
         )
         owner._completed_normally = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            owner._lease.finalize(owner._tracker.build_completed_action())
         return final_msg
 
     def __getattr__(self, name: str) -> Any:
@@ -310,7 +314,7 @@ class _AsyncAnthropicStreamContextProxy:
         finally:
             if self._lease is not None and self._tracker is not None and not self._tracker.finalized:
                 self._tracker.finalized = True
-                if exc_type is None and self._completed_normally:
+                if self._completed_normally:
                     await self._lease.finalize(self._tracker.build_completed_action())
                 else:
                     await self._lease.finalize(self._tracker.build_abort_or_error_action())
@@ -365,12 +369,16 @@ class _AsyncAnthropicStreamHandle:
     async def get_final_message(self) -> Any:
         owner: _AsyncAnthropicStreamContextProxy = object.__getattribute__(self, "_owner")
         assert owner._tracker is not None
+        assert owner._lease is not None
         maybe_final = owner._raw_stream.get_final_message()
         final_msg = await maybe_final if hasattr(maybe_final, "__await__") else maybe_final
         owner._tracker.merge_usage(
             _extract_anthropic_message_usage(_get_field(final_msg, "usage"), include_output=True)
         )
         owner._completed_normally = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            await owner._lease.finalize(owner._tracker.build_completed_action())
         return final_msg
 
     def __getattr__(self, name: str) -> Any:

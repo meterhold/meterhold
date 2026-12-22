@@ -15,6 +15,7 @@ from meterhold import (
     AsyncMeterHoldClient,
     AsyncRunTranche,
     MeterHoldClient,
+    MeterHoldConfigError,
     MeterHoldDeniedError,
     MeterHoldUnavailableError,
     RunTranche,
@@ -955,6 +956,97 @@ class TestRunTrancheSync(unittest.TestCase):
                     lambda _v: {"output": "done", "actual_micro_usd": 1_234},
                 )
                 raise ValueError("caller body crash")
+
+    def test_snake_case_custom_rate_card_pricing_long_context_scaling_and_validation(self) -> None:
+        backend = FakeLedgerBackend()
+        client = MeterHoldClient(
+            transport=backend,
+            rate_card={
+                "custom-snake-long": {
+                    "input_micro_usd_per_1m": 2_000_000,
+                    "output_micro_usd_per_1m": 8_000_000,
+                    "cache_read_micro_usd_per_1m": 200_000,
+                    "cache_write_micro_usd_per_1m": 2_500_000,
+                    "reasoning_micro_usd_per_1m": 8_000_000,
+                    "fallback_model": "custom-snake-mini",
+                    "long_context_threshold_tokens": 200_000,
+                    "long_context_input_multiplier_bps": 20_000,
+                    "long_context_output_multiplier_bps": 15_000,
+                },
+                "custom-snake-mini": {
+                    "input_micro_usd_per_1m": 200_000,
+                    "output_micro_usd_per_1m": 800_000,
+                    "cache_read_micro_usd_per_1m": 20_000,
+                    "cache_write_micro_usd_per_1m": 250_000,
+                    "reasoning_micro_usd_per_1m": 800_000,
+                },
+            },
+        )
+
+        with client.tranche(
+            tenant_id="acme",
+            run_id="r-snake-rate-card",
+            run_hard_cap_micro_usd=5_000_000,
+        ) as tranche:
+            # Standard context (<= 200K): 1_000 in @ $2/1M = 2_000, 500 out @ $8/1M = 4_000 => 6_000 micro-USD
+            s1 = tranche.with_step(
+                {
+                    "model": "custom-snake-long",
+                    "estimated_input_tokens": 1_000,
+                    "max_output_tokens": 500,
+                },
+                lambda _v: {"output": "std", "input_tokens": 1_000, "output_tokens": 500},
+            )
+            self.assertEqual(s1.receipt.actual_micro_usd, 6_000)
+
+            # >200K long context: total input = 10_000 + 200_000 + 2_000 = 212_000 > 200_000
+            # Scaled rates: in=4M, cacheRead=400K, cacheWrite=5M, out=12M, reasoning=12M
+            # Cost = 40_000 + 80_000 + 10_000 + 12_000 + 6_000 = 148_000 micro-USD
+            s2 = tranche.with_step(
+                {
+                    "model": "custom-snake-long",
+                    "estimated_input_tokens": 10_000,
+                    "cache_read_tokens": 200_000,
+                    "cache_write_tokens": 2_000,
+                    "max_output_tokens": 1_000,
+                    "reasoning_tokens": 500,
+                },
+                lambda _v: {
+                    "output": "long",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 200_000,
+                    "cache_write_tokens": 2_000,
+                    "output_tokens": 1_000,
+                    "reasoning_tokens": 500,
+                },
+            )
+            self.assertEqual(s2.receipt.actual_micro_usd, 148_000)
+
+        self.assertEqual(backend.tenant_spent["acme"], 154_000)
+
+        # Missing or invalid rate-card fields fail fast with MeterHoldConfigError
+        with self.assertRaises(MeterHoldConfigError):
+            client.open_tranche(
+                tenant_id="acme",
+                run_id="r-bad-card",
+                run_hard_cap_micro_usd=100_000,
+                rate_card={"broken-model": {"input_micro_usd_per_1m": 1_000_000}},
+            )
+        with self.assertRaises(MeterHoldConfigError):
+            client.open_tranche(
+                tenant_id="acme",
+                run_id="r-neg-card",
+                run_hard_cap_micro_usd=100_000,
+                rate_card={
+                    "neg-model": {
+                        "input_micro_usd_per_1m": -100,
+                        "output_micro_usd_per_1m": 0,
+                        "cache_read_micro_usd_per_1m": 0,
+                        "cache_write_micro_usd_per_1m": 0,
+                        "reasoning_micro_usd_per_1m": 0,
+                    }
+                },
+            )
 
 
 class TestAsyncRunTranche(unittest.IsolatedAsyncioTestCase):

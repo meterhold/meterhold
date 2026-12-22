@@ -173,20 +173,40 @@ def _explicit_chat_max_tokens(provider_kwargs: Mapping[str, Any]) -> int | None:
 def _apply_chat_salvage_rewrite(
     provider_kwargs: dict[str, Any],
     target_fn: Callable[..., Any],
+    *,
+    model_switched: bool = False,
 ) -> None:
     _apply_salvage_strip_tools(provider_kwargs)
-    clamped_any = False
-    if "max_completion_tokens" in provider_kwargs and provider_kwargs["max_completion_tokens"] is not None:
-        provider_kwargs["max_completion_tokens"] = min(int(provider_kwargs["max_completion_tokens"]), 512)
-        clamped_any = True
-    if "max_tokens" in provider_kwargs and provider_kwargs["max_tokens"] is not None:
-        provider_kwargs["max_tokens"] = min(int(provider_kwargs["max_tokens"]), 512)
-        clamped_any = True
-    if not clamped_any:
-        if _accepts_kwarg(target_fn, "max_tokens"):
-            provider_kwargs["max_tokens"] = 512
-        elif _accepts_kwarg(target_fn, "max_completion_tokens"):
-            provider_kwargs["max_completion_tokens"] = 512
+    supports_mct = _accepts_kwarg(target_fn, "max_completion_tokens")
+    supports_mt = _accepts_kwarg(target_fn, "max_tokens")
+
+    has_mct = (
+        "max_completion_tokens" in provider_kwargs
+        and provider_kwargs["max_completion_tokens"] is not None
+    )
+    has_mt = "max_tokens" in provider_kwargs and provider_kwargs["max_tokens"] is not None
+
+    if has_mct:
+        clamped = min(int(provider_kwargs["max_completion_tokens"]), 512)
+        if has_mt:
+            clamped = min(clamped, int(provider_kwargs["max_tokens"]))
+            provider_kwargs.pop("max_tokens", None)
+        provider_kwargs["max_completion_tokens"] = clamped
+        return
+
+    if has_mt:
+        clamped = min(int(provider_kwargs["max_tokens"]), 512)
+        if model_switched and supports_mct:
+            provider_kwargs.pop("max_tokens", None)
+            provider_kwargs["max_completion_tokens"] = clamped
+        else:
+            provider_kwargs["max_tokens"] = clamped
+        return
+
+    if supports_mct:
+        provider_kwargs["max_completion_tokens"] = 512
+    elif supports_mt:
+        provider_kwargs["max_tokens"] = 512
 
 
 def _apply_responses_salvage_rewrite(
@@ -229,12 +249,17 @@ class _SyncOpenAIStreamContextProxy:
         view = _sync_acquire_view(self._gate, self._gov.reserve_request)
         self._lease = view.lease
         call_kwargs = dict(self._provider_kwargs)
+        requested_model = str(call_kwargs.get("model", ""))
         call_kwargs["model"] = view.approved_model
         if view.is_salvage_turn:
             if self._is_responses:
                 _apply_responses_salvage_rewrite(call_kwargs, self._raw_stream_fn)
             else:
-                _apply_chat_salvage_rewrite(call_kwargs, self._raw_stream_fn)
+                _apply_chat_salvage_rewrite(
+                    call_kwargs,
+                    self._raw_stream_fn,
+                    model_switched=view.approved_model != requested_model,
+                )
 
         inspector: StreamEventInspector = (
             _inspect_responses_stream_event if self._is_responses else _inspect_chat_stream_chunk
@@ -269,7 +294,7 @@ class _SyncOpenAIStreamContextProxy:
         finally:
             if self._lease is not None and self._tracker is not None and not self._tracker.finalized:
                 self._tracker.finalized = True
-                if exc_type is None and self._completed_via_final:
+                if self._completed_via_final:
                     self._lease.finalize(self._tracker.build_completed_action())
                 else:
                     self._lease.finalize(self._tracker.build_abort_or_error_action())
@@ -315,17 +340,25 @@ class _SyncOpenAIStreamHandle:
     def get_final_completion(self) -> Any:
         owner: _SyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
         assert owner._tracker is not None
+        assert owner._lease is not None
         final_obj = owner._raw_stream.get_final_completion()
         owner._tracker.merge_usage(_extract_chat_usage(_get_field(final_obj, "usage")))
         owner._completed_via_final = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            owner._lease.finalize(owner._tracker.build_completed_action())
         return final_obj
 
     def get_final_response(self) -> Any:
         owner: _SyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
         assert owner._tracker is not None
+        assert owner._lease is not None
         final_obj = owner._raw_stream.get_final_response()
         owner._tracker.merge_usage(_extract_responses_usage(_get_field(final_obj, "usage")))
         owner._completed_via_final = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            owner._lease.finalize(owner._tracker.build_completed_action())
         return final_obj
 
     def __getattr__(self, name: str) -> Any:
@@ -379,12 +412,17 @@ class _AsyncOpenAIStreamContextProxy:
         view = await _async_acquire_view(self._gate, self._gov.reserve_request)
         self._lease = view.lease
         call_kwargs = dict(self._provider_kwargs)
+        requested_model = str(call_kwargs.get("model", ""))
         call_kwargs["model"] = view.approved_model
         if view.is_salvage_turn:
             if self._is_responses:
                 _apply_responses_salvage_rewrite(call_kwargs, self._raw_stream_fn)
             else:
-                _apply_chat_salvage_rewrite(call_kwargs, self._raw_stream_fn)
+                _apply_chat_salvage_rewrite(
+                    call_kwargs,
+                    self._raw_stream_fn,
+                    model_switched=view.approved_model != requested_model,
+                )
 
         inspector: StreamEventInspector = (
             _inspect_responses_stream_event if self._is_responses else _inspect_chat_stream_chunk
@@ -420,7 +458,7 @@ class _AsyncOpenAIStreamContextProxy:
         finally:
             if self._lease is not None and self._tracker is not None and not self._tracker.finalized:
                 self._tracker.finalized = True
-                if exc_type is None and self._completed_via_final:
+                if self._completed_via_final:
                     await self._lease.finalize(self._tracker.build_completed_action())
                 else:
                     await self._lease.finalize(self._tracker.build_abort_or_error_action())
@@ -466,19 +504,27 @@ class _AsyncOpenAIStreamHandle:
     async def get_final_completion(self) -> Any:
         owner: _AsyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
         assert owner._tracker is not None
+        assert owner._lease is not None
         maybe = owner._raw_stream.get_final_completion()
         final_obj = await maybe if hasattr(maybe, "__await__") else maybe
         owner._tracker.merge_usage(_extract_chat_usage(_get_field(final_obj, "usage")))
         owner._completed_via_final = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            await owner._lease.finalize(owner._tracker.build_completed_action())
         return final_obj
 
     async def get_final_response(self) -> Any:
         owner: _AsyncOpenAIStreamContextProxy = object.__getattribute__(self, "_owner")
         assert owner._tracker is not None
+        assert owner._lease is not None
         maybe = owner._raw_stream.get_final_response()
         final_obj = await maybe if hasattr(maybe, "__await__") else maybe
         owner._tracker.merge_usage(_extract_responses_usage(_get_field(final_obj, "usage")))
         owner._completed_via_final = True
+        if not owner._tracker.finalized:
+            owner._tracker.finalized = True
+            await owner._lease.finalize(owner._tracker.build_completed_action())
         return final_obj
 
     def __getattr__(self, name: str) -> Any:
@@ -526,10 +572,15 @@ class _SyncChatCompletionsProxy(_AttributeProxy):
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
 
+        requested_model = str(provider_kwargs.get("model", ""))
         view = _sync_acquire_view(gate, gov.reserve_request)
         provider_kwargs["model"] = view.approved_model
         if view.is_salvage_turn:
-            _apply_chat_salvage_rewrite(provider_kwargs, raw_target.create)
+            _apply_chat_salvage_rewrite(
+                provider_kwargs,
+                raw_target.create,
+                model_switched=view.approved_model != requested_model,
+            )
 
         is_stream = bool(provider_kwargs.get("stream"))
         if is_stream and gov.inject_stream_usage:
@@ -608,10 +659,15 @@ class _SyncBetaChatCompletionsProxy(_AttributeProxy):
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
 
+        requested_model = str(provider_kwargs.get("model", ""))
         view = _sync_acquire_view(gate, gov.reserve_request)
         provider_kwargs["model"] = view.approved_model
         if view.is_salvage_turn:
-            _apply_chat_salvage_rewrite(provider_kwargs, raw_target.parse)
+            _apply_chat_salvage_rewrite(
+                provider_kwargs,
+                raw_target.parse,
+                model_switched=view.approved_model != requested_model,
+            )
 
         try:
             resp = raw_target.parse(*args, **provider_kwargs)
@@ -758,10 +814,15 @@ class _AsyncChatCompletionsProxy(_AttributeProxy):
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
 
+        requested_model = str(provider_kwargs.get("model", ""))
         view = await _async_acquire_view(gate, gov.reserve_request)
         provider_kwargs["model"] = view.approved_model
         if view.is_salvage_turn:
-            _apply_chat_salvage_rewrite(provider_kwargs, raw_target.create)
+            _apply_chat_salvage_rewrite(
+                provider_kwargs,
+                raw_target.create,
+                model_switched=view.approved_model != requested_model,
+            )
 
         is_stream = bool(provider_kwargs.get("stream"))
         if is_stream and gov.inject_stream_usage:
@@ -840,10 +901,15 @@ class _AsyncBetaChatCompletionsProxy(_AttributeProxy):
             explicit_max_tokens=_explicit_chat_max_tokens(provider_kwargs),
         )
 
+        requested_model = str(provider_kwargs.get("model", ""))
         view = await _async_acquire_view(gate, gov.reserve_request)
         provider_kwargs["model"] = view.approved_model
         if view.is_salvage_turn:
-            _apply_chat_salvage_rewrite(provider_kwargs, raw_target.parse)
+            _apply_chat_salvage_rewrite(
+                provider_kwargs,
+                raw_target.parse,
+                model_switched=view.approved_model != requested_model,
+            )
 
         try:
             resp = await raw_target.parse(*args, **provider_kwargs)
