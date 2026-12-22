@@ -379,9 +379,7 @@ class MeterHoldClient:
         if api_key is not None:
             self._base_headers["x-meterhold-key"] = api_key
 
-        self._pool: KeepAliveHttpPool | None = (
-            KeepAliveHttpPool() if (transport is None or not hasattr(transport, "reserve")) else None
-        )
+        self._pool: KeepAliveHttpPool | None = KeepAliveHttpPool() if transport is None else None
         self._credentials_provider: Callable[[], AwsCredentials] | None = None
         if sigv4:
             self._credentials_provider = resolve_aws_credentials_provider(
@@ -409,8 +407,13 @@ class MeterHoldClient:
         """Inspect monthly cap, spend, holds, and cost buckets (`GET /v1/tenants/{tenant_id}/status`)."""
         if not tenant_id:
             raise MeterHoldConfigError("tenant_id must be a non-empty string")
-        if self._transport is not None and hasattr(self._transport, "status"):
-            raw = self._invoke_object_transport(lambda: self._transport.status(tenant_id, period))
+        if self._transport is not None and not callable(self._transport):
+            status_fn = getattr(self._transport, "status", None)
+            if not callable(status_fn):
+                raise MeterHoldConfigError(
+                    "Configured transport does not implement 'status' and no HTTP endpoint/pool is active"
+                )
+            raw = self._invoke_object_transport(lambda: status_fn(tenant_id, period))
             return TenantStatusResponse(raw)
 
         encoded_tenant = urllib.parse.quote(tenant_id, safe="-._~")
@@ -436,8 +439,13 @@ class MeterHoldClient:
             combined.update(kwargs)
         wire_body = normalize_wire_dict(combined, exclude_keys=_CAP_ONLY_WIRE_KEYS)
 
-        if self._transport is not None and hasattr(self._transport, "reserve"):
-            raw = self._invoke_object_transport(lambda: self._transport.reserve(wire_body))
+        if self._transport is not None and not callable(self._transport):
+            reserve_fn = getattr(self._transport, "reserve", None)
+            if not callable(reserve_fn):
+                raise MeterHoldConfigError(
+                    "Configured transport does not implement 'reserve' and no HTTP endpoint/pool is active"
+                )
+            raw = self._invoke_object_transport(lambda: reserve_fn(wire_body))
             return ReserveResponse(raw)
 
         payload = self._http_json("POST", "/v1/reserve", body=wire_body, extra_headers=headers)
@@ -452,8 +460,13 @@ class MeterHoldClient:
             combined.update(kwargs)
         wire_body = normalize_wire_dict(combined)
 
-        if self._transport is not None and hasattr(self._transport, "settle"):
-            raw = self._invoke_object_transport(lambda: self._transport.settle(wire_body))
+        if self._transport is not None and not callable(self._transport):
+            settle_fn = getattr(self._transport, "settle", None)
+            if not callable(settle_fn):
+                raise MeterHoldConfigError(
+                    "Configured transport does not implement 'settle' and no HTTP endpoint/pool is active"
+                )
+            raw = self._invoke_object_transport(lambda: settle_fn(wire_body))
             receipt_obj = raw["receipt"] if isinstance(raw.get("receipt"), Mapping) else raw
             return SettlementReceipt(receipt_obj)
 
@@ -742,7 +755,8 @@ class MeterHoldClient:
             req_headers.update(extra_headers)
 
         if self._sigv4:
-            assert self._credentials_provider is not None
+            if self._credentials_provider is None:
+                raise MeterHoldConfigError("SigV4 credentials provider is not initialized")
             inferred_service, inferred_region = infer_aws_endpoint_target(url)
             target_service = self._service or inferred_service
             target_region = (
@@ -786,7 +800,8 @@ class MeterHoldClient:
             status, _hdrs, resp_bytes = _coerce_http_tuple(raw)
             return _parse_json_response(status, resp_bytes)
 
-        assert self._pool is not None
+        if self._pool is None or not self._endpoint:
+            raise MeterHoldConfigError("No HTTP endpoint/pool is active for direct HTTP requests")
         resp = self._pool.request(
             method,
             url,
@@ -883,10 +898,13 @@ class AsyncMeterHoldClient:
         """Inspect monthly cap, spend, holds, and cost buckets asynchronously."""
         if not tenant_id:
             raise MeterHoldConfigError("tenant_id must be a non-empty string")
-        if self._async_transport is not None and hasattr(self._async_transport, "status"):
-            raw = await self._invoke_object_transport(
-                lambda: self._async_transport.status(tenant_id, period)
-            )
+        if self._async_transport is not None and not callable(self._async_transport):
+            status_fn = getattr(self._async_transport, "status", None)
+            if not callable(status_fn):
+                raise MeterHoldConfigError(
+                    "Configured async_transport does not implement 'status' and no HTTP endpoint/client is active"
+                )
+            raw = await self._invoke_object_transport(lambda: status_fn(tenant_id, period))
             return TenantStatusResponse(raw)
 
         encoded_tenant = urllib.parse.quote(tenant_id, safe="-._~")
@@ -912,10 +930,13 @@ class AsyncMeterHoldClient:
             combined.update(kwargs)
         wire_body = normalize_wire_dict(combined, exclude_keys=_CAP_ONLY_WIRE_KEYS)
 
-        if self._async_transport is not None and hasattr(self._async_transport, "reserve"):
-            raw = await self._invoke_object_transport(
-                lambda: self._async_transport.reserve(wire_body)
-            )
+        if self._async_transport is not None and not callable(self._async_transport):
+            reserve_fn = getattr(self._async_transport, "reserve", None)
+            if not callable(reserve_fn):
+                raise MeterHoldConfigError(
+                    "Configured async_transport does not implement 'reserve' and no HTTP endpoint/client is active"
+                )
+            raw = await self._invoke_object_transport(lambda: reserve_fn(wire_body))
             return ReserveResponse(raw)
 
         payload = await self._http_json("POST", "/v1/reserve", body=wire_body, extra_headers=headers)
@@ -930,10 +951,13 @@ class AsyncMeterHoldClient:
             combined.update(kwargs)
         wire_body = normalize_wire_dict(combined)
 
-        if self._async_transport is not None and hasattr(self._async_transport, "settle"):
-            raw = await self._invoke_object_transport(
-                lambda: self._async_transport.settle(wire_body)
-            )
+        if self._async_transport is not None and not callable(self._async_transport):
+            settle_fn = getattr(self._async_transport, "settle", None)
+            if not callable(settle_fn):
+                raise MeterHoldConfigError(
+                    "Configured async_transport does not implement 'settle' and no HTTP endpoint/client is active"
+                )
+            raw = await self._invoke_object_transport(lambda: settle_fn(wire_body))
             receipt_obj = raw["receipt"] if isinstance(raw.get("receipt"), Mapping) else raw
             return SettlementReceipt(receipt_obj)
 
@@ -1225,7 +1249,8 @@ class AsyncMeterHoldClient:
             req_headers.update(extra_headers)
 
         if self._sigv4:
-            assert self._credentials_provider is not None
+            if self._credentials_provider is None:
+                raise MeterHoldConfigError("SigV4 credentials provider is not initialized")
             inferred_service, inferred_region = infer_aws_endpoint_target(url)
             target_service = self._service or inferred_service
             target_region = (
@@ -1270,8 +1295,8 @@ class AsyncMeterHoldClient:
             status, _hdrs, resp_bytes = _coerce_http_tuple(raw)
             return _parse_json_response(status, resp_bytes)
 
-        assert self._httpx_client is not None
-        assert self._httpx_mod is not None
+        if self._httpx_client is None or self._httpx_mod is None or not self._endpoint:
+            raise MeterHoldConfigError("No HTTP endpoint/httpx client is active for direct HTTP requests")
         timeout_exc_cls = getattr(self._httpx_mod, "TimeoutException", TimeoutError)
         http_err_cls = getattr(self._httpx_mod, "HTTPError", OSError)
         try:

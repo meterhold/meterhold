@@ -595,6 +595,25 @@ class TestSyncMeterHoldClient(unittest.TestCase):
                 raise RuntimeError("caller exploded")
         self.assertEqual(settled_outcomes, ["CANCELLED"])
 
+    def test_status_and_missing_methods_on_object_transport_raise_config_error(self) -> None:
+        class ReserveSettleOnlyTransport:
+            def reserve(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _reserve_payload()}
+
+            def settle(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _receipt_payload()}
+
+        client = MeterHoldClient(transport=ReserveSettleOnlyTransport())
+        with self.assertRaises(MeterHoldConfigError) as status_ctx:
+            client.status("acme")
+        self.assertIn("status", str(status_ctx.exception))
+
+        empty_client = MeterHoldClient(transport=object())
+        with self.assertRaises(MeterHoldConfigError):
+            empty_client.reserve(tenant_id="acme", model="gpt-5.2", max_output_tokens=32)
+        with self.assertRaises(MeterHoldConfigError):
+            empty_client.settle(reservation_id="res_01", output_tokens=10)
+
     def test_hold_action_held_replay_conflict_and_retryable_failure(self) -> None:
         calls: list[dict[str, Any]] = []
         script: list[tuple[int, dict[str, Any]]] = [
@@ -835,6 +854,25 @@ class TestAsyncMeterHoldClient(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r1["reservationId"], "res_01")
             self.assertEqual(r2["reservationId"], "res_01")
         self.assertEqual(settle_calls, 1)
+
+    async def test_status_and_missing_methods_on_async_object_transport_raise_config_error(self) -> None:
+        class AsyncReserveSettleOnlyTransport:
+            async def reserve(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _reserve_payload()}
+
+            async def settle(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _receipt_payload()}
+
+        client = AsyncMeterHoldClient(async_transport=AsyncReserveSettleOnlyTransport())
+        with self.assertRaises(MeterHoldConfigError) as status_ctx:
+            await client.status("acme")
+        self.assertIn("status", str(status_ctx.exception))
+
+        empty_client = AsyncMeterHoldClient(async_transport=object())
+        with self.assertRaises(MeterHoldConfigError):
+            await empty_client.reserve(tenant_id="acme", model="gpt-5.2", max_output_tokens=32)
+        with self.assertRaises(MeterHoldConfigError):
+            await empty_client.settle(reservation_id="res_01", output_tokens=10)
 
 
 if __name__ == "__main__":
