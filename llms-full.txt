@@ -467,6 +467,11 @@ npx meterhold audit --region us-east-1
 - `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
 - `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
 
+## Architecture Decision Records (ADRs)
+
+- [ADR-0001: In-VPC Two-Phase DynamoDB Ledger, Zero Prompt Custody & Reconciling GAAP Semantics](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md)
+- [ADR-0002: Polyglot Monorepo Python SDK, Hardened Provider Wrappers & Checkpointed `RunTranche` Sub-Leasing](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md)
+
 ## License and trademarks
 
 The source code in this repository is released under the [MIT License](./LICENSE) and is provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**.
