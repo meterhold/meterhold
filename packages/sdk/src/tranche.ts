@@ -98,7 +98,8 @@ interface InFlightSubLease {
   requestedModel: string;
   approvedModel: string;
   estMicroUsd: number;
-  holdMicroUsd: number;
+  scopedHoldMicroUsd: number;
+  unscopedHoldMicroUsd: number;
   downgraded: boolean;
   isSalvageTurn: boolean;
   expiresAt: string;
@@ -155,9 +156,13 @@ export class RunTranche implements AsyncDisposable {
   #refillsUsed = 0;
   #ageReplacementCredits = 0;
   #inFlightSteps = 0;
-  #inFlightReservedMicroUsd = 0;
-  #totalActualMicroUsd = 0;
-  #unallocatedActualMicroUsd = 0;
+  #inFlightScopedSteps = 0;
+  #inFlightUnscopedSteps = 0;
+  #inFlightScopedReservedMicroUsd = 0;
+  #inFlightUnscopedReservedMicroUsd = 0;
+  #totalScopedActualMicroUsd = 0;
+  #unallocatedScopedActualMicroUsd = 0;
+  #unallocatedUnscopedActualMicroUsd = 0;
 
   #stepsCompleted = 0;
   #downgradedSteps = 0;
@@ -359,11 +364,7 @@ export class RunTranche implements AsyncDisposable {
       this.#closing = true;
       const unsettled = this.#blocks.filter((block) => !block.settled);
       if (unsettled.length > 0) {
-        const finalBlock = unsettled[unsettled.length - 1]!;
-        if (this.#unallocatedActualMicroUsd > 0) {
-          finalBlock.allocatedActualMicroUsd += this.#unallocatedActualMicroUsd;
-          this.#unallocatedActualMicroUsd = 0;
-        }
+        this.#assignRemainingOverageToFinalBlocks(unsettled);
         const summaryJson = serializeTrancheSummary(this.#buildSummary());
         for (let i = 0; i < unsettled.length; i += 1) {
           const block = unsettled[i]!;
@@ -544,7 +545,8 @@ export class RunTranche implements AsyncDisposable {
       requestedModel,
       approvedModel: requestedModel,
       estMicroUsd,
-      holdMicroUsd: estMicroUsd,
+      scopedHoldMicroUsd: estMicroUsd,
+      unscopedHoldMicroUsd: 0,
       downgraded: false,
       isSalvageTurn: false,
     });
@@ -728,7 +730,8 @@ export class RunTranche implements AsyncDisposable {
       requestedModel,
       approvedModel,
       estMicroUsd,
-      holdMicroUsd: estMicroUsd,
+      scopedHoldMicroUsd: estMicroUsd,
+      unscopedHoldMicroUsd: 0,
       downgraded,
       isSalvageTurn: false,
     });
@@ -809,27 +812,49 @@ export class RunTranche implements AsyncDisposable {
     }
 
     const remainingRunHeadroom = this.#remainingLocalRunHeadroom();
+    let scopedHoldMicroUsd = 0;
+    let unscopedHoldMicroUsd = 0;
+
+    const assignUnscopedOrMixedSalvage = async (): Promise<void> => {
+      const usableOpenScoped = this.#hasUnsettledBlock(true)
+        ? Math.max(0, Math.min(remainingRunHeadroom, this.#netOpenAvailable(true)))
+        : 0;
+      scopedHoldMicroUsd = Math.min(salvageEstMicroUsd, usableOpenScoped);
+      unscopedHoldMicroUsd = salvageEstMicroUsd - scopedHoldMicroUsd;
+      if (unscopedHoldMicroUsd > 0) {
+        await this.#ensureOpenBlockCapacity(Math.max(1, unscopedHoldMicroUsd), false);
+      }
+    };
 
     try {
       if (
+        this.#hasUnsettledBlock(true) &&
+        this.#netOpenAvailable(true) >= salvageEstMicroUsd &&
+        salvageEstMicroUsd <= remainingRunHeadroom
+      ) {
+        scopedHoldMicroUsd = salvageEstMicroUsd;
+        unscopedHoldMicroUsd = 0;
+      } else if (
         triggerError.code !== "RUN_BUDGET_EXCEEDED" &&
         salvageEstMicroUsd <= remainingRunHeadroom
       ) {
         try {
           await this.#ensureOpenBlockCapacity(salvageEstMicroUsd, true);
+          scopedHoldMicroUsd = salvageEstMicroUsd;
+          unscopedHoldMicroUsd = 0;
         } catch (scopedError) {
           if (
             scopedError instanceof MeterHoldDeniedError &&
             scopedError.code === "RUN_BUDGET_EXCEEDED" &&
             scopedError.body.reason !== "MAX_REFILLS_EXCEEDED"
           ) {
-            await this.#ensureOpenBlockCapacity(Math.max(1, salvageEstMicroUsd), false);
+            await assignUnscopedOrMixedSalvage();
           } else {
             throw scopedError;
           }
         }
       } else {
-        await this.#ensureOpenBlockCapacity(Math.max(1, salvageEstMicroUsd), false);
+        await assignUnscopedOrMixedSalvage();
       }
     } catch (salvageError) {
       if (
@@ -846,7 +871,8 @@ export class RunTranche implements AsyncDisposable {
       requestedModel,
       approvedModel: salvageModel,
       estMicroUsd: salvageEstMicroUsd,
-      holdMicroUsd: salvageEstMicroUsd,
+      scopedHoldMicroUsd,
+      unscopedHoldMicroUsd,
       downgraded: true,
       isSalvageTurn: true,
     });
@@ -857,7 +883,8 @@ export class RunTranche implements AsyncDisposable {
     requestedModel: string;
     approvedModel: string;
     estMicroUsd: number;
-    holdMicroUsd: number;
+    scopedHoldMicroUsd: number;
+    unscopedHoldMicroUsd: number;
     downgraded: boolean;
     isSalvageTurn: boolean;
   }): LeaseView {
@@ -870,14 +897,22 @@ export class RunTranche implements AsyncDisposable {
       requestedModel: input.requestedModel,
       approvedModel: input.approvedModel,
       estMicroUsd: input.estMicroUsd,
-      holdMicroUsd: input.holdMicroUsd,
+      scopedHoldMicroUsd: input.scopedHoldMicroUsd,
+      unscopedHoldMicroUsd: input.unscopedHoldMicroUsd,
       downgraded: input.downgraded,
       isSalvageTurn: input.isSalvageTurn,
       expiresAt,
     };
     this.#inFlightSubLeases.set(subReservationId, subLease);
     this.#inFlightSteps += 1;
-    this.#inFlightReservedMicroUsd += input.holdMicroUsd;
+    if (input.scopedHoldMicroUsd > 0 || input.unscopedHoldMicroUsd === 0) {
+      this.#inFlightScopedSteps += 1;
+    }
+    if (input.unscopedHoldMicroUsd > 0) {
+      this.#inFlightUnscopedSteps += 1;
+    }
+    this.#inFlightScopedReservedMicroUsd += input.scopedHoldMicroUsd;
+    this.#inFlightUnscopedReservedMicroUsd += input.unscopedHoldMicroUsd;
 
     const lease = new ReservationLease(
       subReservationId,
@@ -920,9 +955,19 @@ export class RunTranche implements AsyncDisposable {
     // Release in-flight hold state immediately before settlement calculation so errors cannot leak holds.
     this.#inFlightSubLeases.delete(subReservationId);
     this.#inFlightSteps = Math.max(0, this.#inFlightSteps - 1);
-    this.#inFlightReservedMicroUsd = Math.max(
+    if (subLease.scopedHoldMicroUsd > 0 || subLease.unscopedHoldMicroUsd === 0) {
+      this.#inFlightScopedSteps = Math.max(0, this.#inFlightScopedSteps - 1);
+    }
+    if (subLease.unscopedHoldMicroUsd > 0) {
+      this.#inFlightUnscopedSteps = Math.max(0, this.#inFlightUnscopedSteps - 1);
+    }
+    this.#inFlightScopedReservedMicroUsd = Math.max(
       0,
-      this.#inFlightReservedMicroUsd - subLease.holdMicroUsd,
+      this.#inFlightScopedReservedMicroUsd - subLease.scopedHoldMicroUsd,
+    );
+    this.#inFlightUnscopedReservedMicroUsd = Math.max(
+      0,
+      this.#inFlightUnscopedReservedMicroUsd - subLease.unscopedHoldMicroUsd,
     );
 
     const rawOutcome = body.outcome;
@@ -990,9 +1035,22 @@ export class RunTranche implements AsyncDisposable {
         };
       }
 
-      this.#totalActualMicroUsd += actualMicroUsd;
-      this.#unallocatedActualMicroUsd += actualMicroUsd;
-      this.#allocatePendingActualsWithinReserved();
+      if (subLease.unscopedHoldMicroUsd === 0) {
+        this.#totalScopedActualMicroUsd += actualMicroUsd;
+        this.#unallocatedScopedActualMicroUsd += actualMicroUsd;
+        this.#allocatePendingActualsWithinReserved(true);
+      } else if (subLease.scopedHoldMicroUsd === 0) {
+        this.#unallocatedUnscopedActualMicroUsd += actualMicroUsd;
+        this.#allocatePendingActualsWithinReserved(false);
+      } else {
+        const scopedPortion = Math.min(actualMicroUsd, subLease.scopedHoldMicroUsd);
+        const unscopedPortion = actualMicroUsd - scopedPortion;
+        this.#totalScopedActualMicroUsd += scopedPortion;
+        this.#unallocatedScopedActualMicroUsd += scopedPortion;
+        this.#allocatePendingActualsWithinReserved(true);
+        this.#unallocatedUnscopedActualMicroUsd += unscopedPortion;
+        this.#allocatePendingActualsWithinReserved(false);
+      }
     }
 
     const subReceipt: SettlementReceipt = {
@@ -1020,8 +1078,8 @@ export class RunTranche implements AsyncDisposable {
     requiredEstMicroUsd: number,
     includeRunScope: boolean,
   ): Promise<void> {
-    const netOpenAvailable = this.#netOpenAvailable();
-    if (this.#hasUnsettledBlock() && netOpenAvailable >= requiredEstMicroUsd) {
+    const netOpenAvailable = this.#netOpenAvailable(includeRunScope);
+    if (this.#hasUnsettledBlock(includeRunScope) && netOpenAvailable >= requiredEstMicroUsd) {
       return;
     }
 
@@ -1112,7 +1170,7 @@ export class RunTranche implements AsyncDisposable {
       includesRunScope: includeRunScope,
     });
 
-    this.#allocatePendingActualsWithinReserved();
+    this.#allocatePendingActualsWithinReserved(includeRunScope);
   }
 
   async #reserveBlockWithShrink(
@@ -1144,21 +1202,49 @@ export class RunTranche implements AsyncDisposable {
     }
   }
 
-  #allocatePendingActualsWithinReserved(): void {
-    if (this.#unallocatedActualMicroUsd <= 0) return;
+  #allocatePendingActualsWithinReserved(includeRunScope: boolean): void {
+    let pending = includeRunScope
+      ? this.#unallocatedScopedActualMicroUsd
+      : this.#unallocatedUnscopedActualMicroUsd;
+    if (pending <= 0) return;
     for (const block of this.#blocks) {
-      if (block.settled) continue;
+      if (block.settled || block.includesRunScope !== includeRunScope) continue;
       const capacity = Math.max(0, block.reservedMicroUsd - block.allocatedActualMicroUsd);
       if (capacity <= 0) continue;
-      const take = Math.min(this.#unallocatedActualMicroUsd, capacity);
+      const take = Math.min(pending, capacity);
       block.allocatedActualMicroUsd += take;
-      this.#unallocatedActualMicroUsd -= take;
-      if (this.#unallocatedActualMicroUsd <= 0) break;
+      pending -= take;
+      if (pending <= 0) break;
+    }
+    if (includeRunScope) {
+      this.#unallocatedScopedActualMicroUsd = pending;
+    } else {
+      this.#unallocatedUnscopedActualMicroUsd = pending;
     }
   }
 
-  #hasUnsettledBlock(): boolean {
-    return this.#blocks.some((block) => !block.settled);
+  #assignRemainingOverageToFinalBlocks(unsettled: readonly TrancheBlock[]): void {
+    if (unsettled.length === 0) return;
+    if (this.#unallocatedScopedActualMicroUsd > 0) {
+      const target =
+        findLastMatchingBlock(unsettled, (block) => block.includesRunScope) ??
+        unsettled[unsettled.length - 1]!;
+      target.allocatedActualMicroUsd += this.#unallocatedScopedActualMicroUsd;
+      this.#unallocatedScopedActualMicroUsd = 0;
+    }
+    if (this.#unallocatedUnscopedActualMicroUsd > 0) {
+      const target =
+        findLastMatchingBlock(unsettled, (block) => !block.includesRunScope) ??
+        unsettled[unsettled.length - 1]!;
+      target.allocatedActualMicroUsd += this.#unallocatedUnscopedActualMicroUsd;
+      this.#unallocatedUnscopedActualMicroUsd = 0;
+    }
+  }
+
+  #hasUnsettledBlock(includeRunScope: boolean): boolean {
+    return this.#blocks.some(
+      (block) => !block.settled && block.includesRunScope === includeRunScope,
+    );
   }
 
   #hasAgedOpenBlock(): boolean {
@@ -1169,7 +1255,7 @@ export class RunTranche implements AsyncDisposable {
   }
 
   #unflushedActualMicroUsd(): number {
-    let total = this.#unallocatedActualMicroUsd;
+    let total = this.#unallocatedScopedActualMicroUsd + this.#unallocatedUnscopedActualMicroUsd;
     for (const block of this.#blocks) {
       if (!block.settled) {
         total += block.allocatedActualMicroUsd;
@@ -1190,33 +1276,48 @@ export class RunTranche implements AsyncDisposable {
     if (unsettled.length === 0) return;
 
     if (this.#inFlightSteps === 0) {
-      if (this.#unallocatedActualMicroUsd > 0) {
-        const last = unsettled[unsettled.length - 1]!;
-        last.allocatedActualMicroUsd += this.#unallocatedActualMicroUsd;
-        this.#unallocatedActualMicroUsd = 0;
-      }
+      this.#assignRemainingOverageToFinalBlocks(unsettled);
       for (const block of unsettled) {
         await this.#settleBlock(block, undefined, true);
       }
       return;
     }
 
-    let remainingCount = unsettled.length;
-    let remainingUnallocated = 0;
+    let remainingScopedCount = 0;
+    let remainingUnscopedCount = 0;
+    let remainingScopedUnallocated = 0;
+    let remainingUnscopedUnallocated = 0;
     for (const block of unsettled) {
-      remainingUnallocated += Math.max(0, block.reservedMicroUsd - block.allocatedActualMicroUsd);
+      const unalloc = Math.max(0, block.reservedMicroUsd - block.allocatedActualMicroUsd);
+      if (block.includesRunScope) {
+        remainingScopedCount += 1;
+        remainingScopedUnallocated += unalloc;
+      } else {
+        remainingUnscopedCount += 1;
+        remainingUnscopedUnallocated += unalloc;
+      }
     }
 
     for (const block of unsettled) {
       const blockUnallocated = Math.max(0, block.reservedMicroUsd - block.allocatedActualMicroUsd);
-      const canSettle =
-        remainingCount - 1 >= 1 &&
-        remainingUnallocated - blockUnallocated - this.#unallocatedActualMicroUsd >=
-          this.#inFlightReservedMicroUsd;
+      const canSettle = block.includesRunScope
+        ? (this.#inFlightScopedSteps === 0 || remainingScopedCount - 1 >= 1) &&
+          remainingScopedUnallocated - blockUnallocated - this.#unallocatedScopedActualMicroUsd >=
+            this.#inFlightScopedReservedMicroUsd
+        : (this.#inFlightUnscopedSteps === 0 || remainingUnscopedCount - 1 >= 1) &&
+          remainingUnscopedUnallocated -
+            blockUnallocated -
+            this.#unallocatedUnscopedActualMicroUsd >=
+            this.#inFlightUnscopedReservedMicroUsd;
       if (!canSettle) break;
       await this.#settleBlock(block, undefined, true);
-      remainingCount -= 1;
-      remainingUnallocated -= blockUnallocated;
+      if (block.includesRunScope) {
+        remainingScopedCount -= 1;
+        remainingScopedUnallocated -= blockUnallocated;
+      } else {
+        remainingUnscopedCount -= 1;
+        remainingUnscopedUnallocated -= blockUnallocated;
+      }
     }
   }
 
@@ -1244,24 +1345,32 @@ export class RunTranche implements AsyncDisposable {
     return receipt;
   }
 
-  #netOpenAvailable(): number {
+  #netOpenAvailable(includeRunScope: boolean): number {
     let openUnallocated = 0;
     for (const block of this.#blocks) {
-      if (!block.settled) {
+      if (!block.settled && block.includesRunScope === includeRunScope) {
         openUnallocated += Math.max(0, block.reservedMicroUsd - block.allocatedActualMicroUsd);
       }
     }
-    return openUnallocated - this.#unallocatedActualMicroUsd - this.#inFlightReservedMicroUsd;
+    const unallocatedActual = includeRunScope
+      ? this.#unallocatedScopedActualMicroUsd
+      : this.#unallocatedUnscopedActualMicroUsd;
+    const inFlightReserved = includeRunScope
+      ? this.#inFlightScopedReservedMicroUsd
+      : this.#inFlightUnscopedReservedMicroUsd;
+    return openUnallocated - unallocatedActual - inFlightReserved;
   }
 
   #remainingLocalRunHeadroom(): number {
     const runRemaining =
-      this.#config.runHardCapMicroUsd - this.#totalActualMicroUsd - this.#inFlightReservedMicroUsd;
+      this.#config.runHardCapMicroUsd -
+      this.#totalScopedActualMicroUsd -
+      this.#inFlightScopedReservedMicroUsd;
     if (this.#config.maxRootRunMicroUsd !== undefined) {
       const rootRemaining =
         this.#config.maxRootRunMicroUsd -
-        this.#totalActualMicroUsd -
-        this.#inFlightReservedMicroUsd;
+        this.#totalScopedActualMicroUsd -
+        this.#inFlightScopedReservedMicroUsd;
       return Math.max(0, Math.min(runRemaining, rootRemaining));
     }
     return Math.max(0, runRemaining);
@@ -1295,8 +1404,8 @@ export class RunTranche implements AsyncDisposable {
       tenantId: this.#config.tenantId,
       runId: this.#config.runId,
       hardCapMicroUsd: this.#config.runHardCapMicroUsd,
-      spentMicroUsd: this.#totalActualMicroUsd,
-      reservedMicroUsd: this.#inFlightReservedMicroUsd,
+      spentMicroUsd: this.#totalScopedActualMicroUsd,
+      reservedMicroUsd: this.#inFlightScopedReservedMicroUsd,
       requestedMicroUsd,
       suggestedRescueModel,
     });
@@ -1313,12 +1422,25 @@ export class RunTranche implements AsyncDisposable {
       rootRunId: this.#config.rootRunId ?? null,
       scope: "root_run",
       hardCapMicroUsd: this.#config.maxRootRunMicroUsd ?? 0,
-      spentMicroUsd: this.#totalActualMicroUsd,
-      reservedMicroUsd: this.#inFlightReservedMicroUsd,
+      spentMicroUsd: this.#totalScopedActualMicroUsd,
+      reservedMicroUsd: this.#inFlightScopedReservedMicroUsd,
       requestedMicroUsd,
       suggestedRescueModel,
     });
   }
+}
+
+function findLastMatchingBlock(
+  blocks: readonly TrancheBlock[],
+  predicate: (block: TrancheBlock) => boolean,
+): TrancheBlock | undefined {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i];
+    if (block !== undefined && predicate(block)) {
+      return block;
+    }
+  }
+  return undefined;
 }
 
 function withSuggestedRescueModel(

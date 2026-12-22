@@ -1484,6 +1484,108 @@ describe("RunTranche", () => {
       expect(summary.downgradedSteps).toBe(1);
     });
 
+    it("isolates unspent headroom on an unscoped salvage block so subsequent normal steps cannot bypass exhausted shared rootRunId caps", async () => {
+      const { repo, client, history } = createRepoHarness();
+
+      // Sibling run consumes 11_950 of 12_000 shared root cap -> only 50 microUsd left on backend shared-root!
+      const siblingRes = await repo.reserve({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "sibling.work",
+        estMicroUsd: 11_950,
+        maxOutputTokens: 0,
+        runId: "sibling-run",
+        runHardCapMicroUsd: 20_000,
+        rootRunId: "shared-root-isolation",
+        maxRootRunMicroUsd: 12_000,
+      });
+      expect(siblingRes.ok).toBe(true);
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "child-run-isolation",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 50_000,
+        maxUnflushedMicroUsd: 50_000,
+        rootRunId: "shared-root-isolation",
+        maxRootRunMicroUsd: 12_000,
+      });
+
+      // Salvage reserves unscoped block of 458 microUsd, then settles for 210 microUsd (leaving 248 unallocated on the unscoped block)
+      const salvaged = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estimatedInputTokens: 1_000,
+          maxOutputTokens: 1_000,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(true);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          return { output: "salvage-210", inputTokens: 1_000, outputTokens: 100 };
+        },
+      );
+      expect(salvaged.output).toBe("salvage-210");
+      expect(history.reserves).toHaveLength(2);
+      expect(history.reserves[1]?.estMicroUsd).toBe(458);
+      expect(history.reserves[1]?.runId).toBeUndefined();
+
+      // Subsequent small normal withStep (est = 100 <= 248 leftover on unscoped block, > 50 left on shared-root)
+      // MUST NOT use the unscoped salvage block locally; it must hit /v1/reserve and fail with 429 RUN_BUDGET_EXCEEDED!
+      await expect(
+        tranche.withStep(
+          { model: "gpt-5.2-mini", estMicroUsd: 100, maxOutputTokens: 100 },
+          async () => ({ output: "must-not-bypass-withStep" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+      expect(history.reserves).toHaveLength(3);
+      expect(history.reserves[2]?.rootRunId).toBe("shared-root-isolation");
+
+      // Subsequent small holdAction (est = 100 <= 248 leftover) MUST ALSO hit /v1/reserve and fail with 429 RUN_BUDGET_EXCEEDED!
+      await expect(
+        tranche.holdAction({ action: "paid.search", estMicroUsd: 100 }, async () => "must-not-bypass-action"),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+      expect(history.reserves).toHaveLength(4);
+      expect(history.reserves[3]?.rootRunId).toBe("shared-root-isolation");
+
+      // Subsequent small asTransport() request (est = 100 <= 248 leftover) MUST ALSO hit /v1/reserve and fail with 429 RUN_BUDGET_EXCEEDED!
+      const transportClient = new MeterHoldClient({ transport: tranche.asTransport() });
+      await expect(
+        transportClient.withCap(
+          { tenantId: "acme", model: "gpt-5.2-mini", estMicroUsd: 100, maxOutputTokens: 100 },
+          async () => ({ output: "must-not-bypass-transport" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+      expect(history.reserves).toHaveLength(5);
+      expect(history.reserves[4]?.rootRunId).toBe("shared-root-isolation");
+
+      // close() reconciles the unscoped salvage block for exact 210 microUsd actuals
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(210);
+      expect(history.settles).toHaveLength(1);
+      expect(history.settles[0]?.actualMicroUsd).toBe(210);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary).toEqual({
+        kind: "meterhold.tranche.v1",
+        stepsCompleted: 1,
+        downgradedSteps: 1,
+        salvaged: true,
+        models: {
+          "gpt-5.2-mini": { calls: 1, inputTokens: 1_000, outputTokens: 100, microUsd: 210 },
+        },
+      });
+    });
+
     it("releases in-flight hold state when settlement calculation throws UNKNOWN_MODEL", async () => {
       const { client, history } = createRepoHarness();
       const tranche = await client.openTranche({
