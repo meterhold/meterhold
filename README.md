@@ -69,7 +69,7 @@ Unknown models fail closed with `400 UNKNOWN_MODEL` unless the caller supplies `
 | Prompt cache & reasoning | `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` on both reserve and settle |
 | Your AWS account | Single on-demand DynamoDB table, 512 MB ARM64 Node.js 22 Lambda, EventBridge bus, 14-day CloudWatch logs |
 | Ingress | API Gateway HTTP API (`http_api`) by default, or IAM-signed Lambda Function URL (`function_url`) |
-| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
+| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`, `RunTranche`), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), `meterhold` on PyPI (zero-dependency Python 3.11+ SDK, `RunTranche`, `wrap_openai` / `wrap_anthropic` / `wrap_bedrock`), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
 
 ## Who it is for
 
@@ -222,6 +222,120 @@ const local = new MeterHoldClient({ transport: inProcessTransport(repo) });
 
 `@meterhold/sdk` has zero runtime dependencies (`"dependencies": {}`), keeping browser and edge bundles free of `@aws-sdk/*`.
 
+### Python 3.11+ SDK (`pip install meterhold`)
+
+The `meterhold` PyPI package has zero mandatory runtime dependencies (`KeepAliveHttpPool` + stdlib AWS SigV4 credential discovery) and ships `py.typed` annotations for `mypy --strict`:
+
+```bash
+pip install meterhold
+pip install "meterhold[aws,async]"  # optional httpx AsyncMeterHoldClient + botocore SSO/IMDSv2 fallback
+```
+
+Wrap shared OpenAI, Anthropic, or AWS Bedrock Runtime clients once without mutating them, and scope per-tenant / per-run holds safely across concurrent requests or tasks with `meterhold_context`:
+
+```python
+from meterhold import (
+    MeterHoldClient,
+    meterhold_context,
+    wrap_anthropic,
+    wrap_bedrock,
+    wrap_openai,
+)
+
+gate = MeterHoldClient("https://abc123.lambda-url.us-east-1.on.aws", sigv4=True)
+oai = wrap_openai(openai_client, gate)
+anth = wrap_anthropic(anthropic_client, gate)
+bedrock = wrap_bedrock(bedrock_runtime_client, gate)
+
+with meterhold_context(
+    tenant_id="acme-corp",
+    run_id="ticket-42",
+    run_hard_cap_micro_usd=1_500_000,
+    cost_category="COGS",
+    on_loop_or_run_cap="salvage-final-answer",
+):
+    stream = oai.chat.completions.create(
+        model="gpt-5.2",
+        messages=[{"role": "user", "content": "Summarize Q4 margin"}],
+        stream=True,
+    )
+    for chunk in stream:
+        ...
+
+    msg = anth.messages.create(
+        model="claude-sonnet-4-5",
+        max_tokens=1024,
+        messages=[{"role": "user", "content": "Check renewal terms"}],
+    )
+    conv = bedrock.converse(
+        modelId="anthropic.claude-sonnet-4-5",
+        messages=[{"role": "user", "content": [{"text": "Verify policy"}]}],
+    )
+```
+
+Streaming calls automatically merge split usage events (OpenAI `stream_options={"include_usage": True}` and Anthropic `message_start` + `message_delta`) and settle partial output tokens if the caller breaks or disconnects mid-stream.
+
+### Sub-millisecond `RunTranche` sub-leasing (TypeScript & Python)
+
+Multi-step agent loops can amortize DynamoDB round trips into checkpointed block reservations (`kind: "action"`, `actionName: "meterhold.tranche"`) while enforcing sub-millisecond local step sub-leases, automatic fast-tier downgrade when a tenant enters `THROTTLED`, 6-step loop detection + single-shot salvage, and a `meterhold.tranche.v1` JSON `receiptSummary` persisted on the final settled ledger row.
+
+**TypeScript (`@meterhold/sdk`):**
+
+```ts
+await using tranche = await gate.openTranche({
+  tenantId: "acme-corp",
+  runId: "agent-run-42",
+  runHardCapMicroUsd: 1_000_000,
+  trancheMicroUsd: 250_000,
+  costCategory: "COGS",
+});
+
+await tranche.withStep(
+  {
+    model: "gpt-5.2",
+    estimatedInputTokens: 2_000,
+    maxOutputTokens: 1_000,
+    onLoopOrRunCap: "salvage-final-answer",
+  },
+  async ({ approvedModel, isSalvageTurn, disableTools }) => {
+    const res = await callYourLlm(approvedModel, { disableTools: disableTools || isSalvageTurn });
+    return {
+      output: res.text,
+      inputTokens: res.usage.input_tokens,
+      outputTokens: res.usage.output_tokens,
+    };
+  },
+);
+
+await tranche.holdAction({ action: "exa.search", estMicroUsd: 10_000 }, () => runExaSearch());
+```
+
+**Python (`meterhold`):**
+
+```python
+with gate.tranche(
+    tenant_id="acme-corp",
+    run_id="agent-run-42",
+    run_hard_cap_micro_usd=1_000_000,
+    tranche_micro_usd=250_000,
+    cost_category="COGS",
+) as tranche:
+    step = tranche.with_step(
+        {
+            "model": "claude-sonnet-4-5",
+            "estimated_input_tokens": 2_000,
+            "max_output_tokens": 1_000,
+            "on_loop_or_run_cap": "salvage-final-answer",
+        },
+        lambda view: {
+            "output": call_llm(view.approved_model, disable_tools=view.disable_tools),
+            "input_tokens": 1_450,
+            "output_tokens": 380,
+        },
+    )
+    tranche.hold_action({"action": "exa.search", "est_micro_usd": 10_000}, run_exa_search)
+```
+
 ## HTTP contract
 
 All monetary fields are integer micro-USD (`1 USD = 1_000_000`).
@@ -346,6 +460,13 @@ npx meterhold audit --region us-east-1
 - `meterhold status --sigv4` signs IAM requests against Lambda Function URLs or API Gateway HTTP APIs (auto-inferring target service and AWS region from the endpoint hostname when `--region` is omitted).
 - `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
 - `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
+
+## Documentation & Architecture Decision Records
+
+- **[Documentation Hub & Integration Flowchart](./docs/README.md)**
+- **User Guides:** [Python 3.11+ SDK & FastAPI / Provider Wrappers](./docs/guides/python-sdk.md) · [`RunTranche` Sub-Leasing & DynamoDB Streams](./docs/guides/run-tranche-and-streams.md) · [Raw HTTP & `curl --aws-sigv4` Cookbook](./docs/guides/http-cookbook.md) · [Troubleshooting & Failure-Mode Truth Table](./docs/guides/troubleshooting.md)
+- **Operations, Security & Data Model:** [Security Review & Least-Privilege IAM](./docs/SECURITY_REVIEW.md) · [Single-Table DynamoDB Data Model](./docs/DATA_MODEL.md) · [Release Runbook](./docs/RELEASE_RUNBOOK.md) · [Runnable Examples](./examples/README.md)
+- **ADRs & Contracts:** [ADR-0001 (In-VPC Two-Phase DynamoDB Ledger)](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md) · [ADR-0002 (Polyglot Python SDK & `RunTranche`)](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md) · [OpenAPI 3.1](./openapi.yaml) · [CHANGELOG](./CHANGELOG.md) · [CONTRIBUTING](./CONTRIBUTING.md) · [llms.txt](./llms.txt) / [llms-full.txt](./llms-full.txt)
 
 ## License and trademarks
 

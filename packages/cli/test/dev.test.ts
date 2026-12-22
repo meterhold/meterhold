@@ -101,7 +101,7 @@ describe("meterhold dev", () => {
     }
   });
 
-  it("reports v0.4.0 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
+  it("reports v0.5.0 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
     const trusted = await startDevServer({
       port: 0,
       hardCapMicroUsd: 10_000_000,
@@ -117,7 +117,7 @@ describe("meterhold dev", () => {
       expect(await health.json()).toEqual({
         ok: true,
         service: "meterhold",
-        version: "0.4.0",
+        version: "0.5.0",
       });
 
       const baggage = "meterhold-tenant=acme, meterhold-root-run=wf-root-1, meterhold-root-cap=500";
@@ -182,6 +182,89 @@ describe("meterhold dev", () => {
     } finally {
       await trusted.close();
       await untrusted.close();
+    }
+  });
+
+  it("exposes repo, honors defaultHardCapMicroUsd/softWarnPct/tenantCaps, and transitions to THROTTLED only when autoThrottleOnSoftWarn is enabled", async () => {
+    const throttledServer = await startDevServer({
+      port: 0,
+      defaultHardCapMicroUsd: 1_000,
+      softWarnPct: 80,
+      tenantCaps: { custom: { hardCapMicroUsd: 500 } },
+      autoThrottleOnSoftWarn: true,
+    });
+    const defaultServer = await startDevServer({
+      port: 0,
+      defaultHardCapMicroUsd: 1_000,
+      softWarnPct: 80,
+    });
+    try {
+      // Crossing 80% without autoThrottleOnSoftWarn keeps tenantStatus ACTIVE
+      const warnOnly = await post(defaultServer.port, {
+        tenantId: "acme",
+        kind: "action",
+        actionName: "tool.search",
+        maxOutputTokens: 0,
+        estMicroUsd: 850,
+      });
+      expect(warnOnly.status).toBe(200);
+      expect(await warnOnly.json()).toMatchObject({ tenantStatus: "ACTIVE" });
+
+      // Crossing 80% with autoThrottleOnSoftWarn transitions cap to THROTTLED and reflects tenantStatus
+      const first = await post(throttledServer.port, {
+        tenantId: "acme",
+        kind: "action",
+        actionName: "meterhold.tranche",
+        maxOutputTokens: 0,
+        estMicroUsd: 800,
+      });
+      expect(first.status).toBe(200);
+      const firstBody = (await first.json()) as { reservationId: string; tenantStatus?: string };
+      expect(firstBody.tenantStatus).toBe("THROTTLED");
+
+      // Subsequent flagship LLM call automatically downgrades under THROTTLED
+      const second = await post(throttledServer.port, {
+        tenantId: "acme",
+        model: "gpt-5.2",
+        maxOutputTokens: 10,
+        estimatedInputTokens: 10,
+      });
+      expect(second.status).toBe(200);
+      expect(await second.json()).toMatchObject({
+        approvedModel: "gpt-5.2-mini",
+        downgraded: true,
+        tenantStatus: "THROTTLED",
+      });
+
+      // tenantCaps seed applies to custom tenant
+      const customOver = await post(throttledServer.port, {
+        tenantId: "custom",
+        kind: "action",
+        actionName: "tool.expensive",
+        maxOutputTokens: 0,
+        estMicroUsd: 600,
+      });
+      expect(customOver.status).toBe(429);
+
+      // Settle with receiptSummary and inspect exposed server.repo ledger
+      const settled = await fetch(`http://127.0.0.1:${throttledServer.port}/v1/settle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          reservationId: firstBody.reservationId,
+          actualMicroUsd: 800,
+          outcome: "COMPLETED",
+          receiptSummary: '{"kind":"meterhold.tranche.v1","stepsCompleted":1}',
+        }),
+      });
+      expect(settled.status).toBe(200);
+      expect(throttledServer.repo.debugState().ledger).toHaveLength(1);
+      expect(throttledServer.repo.debugState().ledger[0]?.receiptSummary).toBe(
+        '{"kind":"meterhold.tranche.v1","stepsCompleted":1}',
+      );
+    } finally {
+      await throttledServer.close();
+      await defaultServer.close();
     }
   });
 });

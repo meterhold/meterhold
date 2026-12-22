@@ -60,13 +60,8 @@ export async function withCap<T>(
   request: CapRequest,
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
 ): Promise<CapSuccess<T>> {
-  try {
-    const view = await openGovernedLease(client, request);
-    return await execute(view, fn);
-  } catch (error) {
-    if (error instanceof MeterHoldUnavailableError) return degrade(client, request, fn, error);
-    throw error;
-  }
+  const view = await openGovernedLease(client, request);
+  return await execute(view, fn);
 }
 
 async function reservedView(
@@ -107,11 +102,9 @@ async function execute<T>(
   view: LeaseView,
   fn: (view: LeaseView) => Promise<CapFnResult<T>>,
 ): Promise<CapSuccess<T>> {
+  let value: CapFnResult<T>;
   try {
-    const value = await fn(view);
-    const usage: Usage = usageFrom(value);
-    const receipt = await view.lease.settle(usage);
-    return { output: value.output, receipt };
+    value = await fn(view);
   } catch (error) {
     try {
       await view.lease.cancel();
@@ -120,20 +113,9 @@ async function execute<T>(
     }
     throw error;
   }
-}
-
-async function degrade<T>(
-  client: MeterHoldClient,
-  request: CapRequest,
-  fn: (view: LeaseView) => Promise<CapFnResult<T>>,
-  error: MeterHoldUnavailableError,
-): Promise<CapSuccess<T>> {
-  const view = degradedView(client, request, error);
-  const value = await fn(view);
-  return {
-    output: value.output,
-    receipt: unavailableReceipt(request, view),
-  };
+  const usage: Usage = usageFrom(value);
+  const receipt = await view.lease.settle(usage);
+  return { output: value.output, receipt };
 }
 
 function degradedView(client: MeterHoldClient, request: CapRequest, error: MeterHoldUnavailableError): LeaseView {
@@ -152,17 +134,5 @@ function degradedView(client: MeterHoldClient, request: CapRequest, error: Meter
     isSalvageTurn: false,
     disableTools: false,
     lease,
-  };
-}
-
-function unavailableReceipt(request: CapRequest, view: LeaseView): SettlementReceipt {
-  return {
-    reservationId: view.reservationId,
-    tenantId: request.tenantId,
-    period: "",
-    requestedModel: request.model ?? "",
-    approvedModel: view.approvedModel,
-    actualMicroUsd: 0,
-    settledAt: new Date(0).toISOString(),
   };
 }

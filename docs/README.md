@@ -1,0 +1,55 @@
+# MeterHold Documentation
+
+Everything you need to run **in-account B2B AI gross-margin enforcement, per-tenant credit holds, and agent cost circuit breakers** on AWS DynamoDB—with zero prompt/API-key proxy custody and near-zero idle cost.
+
+## Choose Your 5-Minute Path
+
+| Goal | Time | Start Here |
+| :--- | :--- | :--- |
+| **Quantify historical margin erosion (zero AWS)** | 60 sec | `npx meterhold@latest replay ./spend-logs.jsonl --unit-revenue-usd 99` ([CLI Quick Start](../README.md#cli-and-operator-commands)) |
+| **Add budget caps to a Python AI app (FastAPI / LangGraph / Bedrock)** | 3 min | [Python SDK & Provider Wrappers Guide](./guides/python-sdk.md) |
+| **Amortize 10–20 step agent loops into sub-millisecond sub-leases** | 3 min | [`RunTranche` Sub-Leasing & Streams Guide](./guides/run-tranche-and-streams.md) |
+| **Integrate from Go, Rust, Ruby, Java, or raw `curl`** | 3 min | [Raw HTTP & `curl --aws-sigv4` Cookbook](./guides/http-cookbook.md) |
+| **Pass InfoSec / SOC2 review & deploy to AWS** | 10 min | [Security Review & IAM Least-Privilege Guide](./SECURITY_REVIEW.md) + [DynamoDB Data Model](./DATA_MODEL.md) |
+
+---
+
+## Which Integration Pattern Should I Pick?
+
+```mermaid
+flowchart TD
+    Start["How does your workload call LLMs or paid tools?"]
+    Start -->|"Python (OpenAI / Anthropic / Bedrock)"| PyMulti{"Multi-step agent loop (>= 4 calls/run)?"}
+    PyMulti -->|"No (1–3 calls/request)"| PyWrap["wrap_openai / wrap_anthropic / wrap_bedrock + meterhold_context"]
+    PyMulti -->|"Yes (4–50 steps/run)"| PyTranche["gate.tranche(...) / atranche(...) + wrapped clients"]
+    Start -->|"TypeScript / Node / Edge"| TsMulti{"Using Vercel AI SDK?"}
+    TsMulti -->|"Yes"| Vercel["@meterhold/sdk/ai meterholdMiddleware"]
+    TsMulti -->|"No — multi-step agent"| TsTranche["@meterhold/sdk gate.openTranche(...)"]
+    TsMulti -->|"No — same AWS account, min latency"| InProc["@meterhold/aws inProcessTransport(repo)"]
+    Start -->|"Go / Rust / Java / Ruby / other"| RawHttp["POST /v1/reserve + POST /v1/settle (openapi.yaml + SigV4)"]
+```
+
+---
+
+## Directory
+
+### User Guides
+- [Python 3.11+ SDK, FastAPI & Provider Wrappers](./guides/python-sdk.md) — Zero-dep `pip install meterhold`, `wrap_openai` / `wrap_anthropic` / `wrap_bedrock`, `meterhold_context`, AWS SigV4 matrix, streaming & local 30-second verification.
+- [`RunTranche` Sub-Leasing, Salvage & DynamoDB Streams](./guides/run-tranche-and-streams.md) — Sizing blocks, opportunistic vs. strict checkpoints, loop salvage, and consuming `meterhold.tranche.v1` receipts into Stripe Billing Meters.
+- [Raw HTTP & `curl --aws-sigv4` Cookbook](./guides/http-cookbook.md) — Language-agnostic HTTP requests, responses, error codes, and W3C `baggage` headers (paired with [openapi.yaml](../openapi.yaml)).
+- [Troubleshooting & Failure-Mode Truth Table](./guides/troubleshooting.md) — Exact behavior on `503`s, stream disconnects, worker OOMs, late settlements, and top error fixes.
+
+### Operations, Security & Data Model
+- [Security Review, Threat Model & Least-Privilege IAM](./SECURITY_REVIEW.md) — InfoSec/SOC2 fast-track: zero-prompt custody proof, exact IAM JSON, SSRF & baggage boundaries.
+- [Single-Table DynamoDB Data Model & Access Patterns](./DATA_MODEL.md) — Exact `PK`/`SK`/`GSI1` keys, TTLs, and `LEDGER` item schemas (zero `Scan`).
+- [Internal Release & Operations Runbook](./RELEASE_RUNBOOK.md) — Lockstep npm + PyPI OIDC Trusted Publishing + `terraform-aws-meterhold` sync procedure.
+
+### Architecture Decision Records & Specs
+- [ADR-0001: In-VPC Two-Phase DynamoDB Ledger & GAAP Semantics](./adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md)
+- [ADR-0002: Polyglot Monorepo Python SDK & Checkpointed `RunTranche`](./adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md)
+- [v0.4.0 Core Hardening & Replay Spec](./specs/2026-12-21-meterhold-v0.4.0-core-hardening-and-replay-design.md)
+- [v0.5.0 Python SDK & `RunTranche` Spec](./specs/2026-12-21-meterhold-v0.5.0-python-sdk-and-tranche-design.md)
+
+### Runnable Examples & AI-Agent Contracts
+- [Runnable Examples](../examples/README.md) — Copy-paste Python, TypeScript, and DynamoDB Stream consumer scripts tested against `npx meterhold dev`.
+- [OpenAPI 3.1 Contract](../openapi.yaml) · [llms.txt](../llms.txt) · [llms-full.txt](../llms-full.txt) · [CHANGELOG.md](../CHANGELOG.md)

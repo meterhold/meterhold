@@ -1,5 +1,7 @@
+import type { SdkRateCard } from "./default-rate-card.generated.js";
 import { MeterHoldDeniedError, MeterHoldUnavailableError } from "./errors.js";
 import { ReservationLease, type CostCategory, type SettlementReceipt } from "./lease.js";
+import { RunTranche, type TrancheConfig } from "./tranche.js";
 import { withCap, type CapFnResult, type CapRequest, type CapSuccess, type LeaseView } from "./with-cap.js";
 
 export type UnavailablePolicy = "fail-closed" | "fail-open" | { fallbackModel: string };
@@ -23,6 +25,7 @@ export interface MeterHoldClientConfig {
   fetchImpl?: typeof fetch;
   onUnavailable?: UnavailablePolicy;
   onDegraded?: (error: Error) => void;
+  rateCard?: SdkRateCard;
 }
 
 export interface ReserveBody {
@@ -79,6 +82,7 @@ export class MeterHoldClient {
   readonly timeoutMs: number;
   readonly onUnavailable: UnavailablePolicy;
   readonly onDegraded: ((error: Error) => void) | undefined;
+  readonly rateCard: SdkRateCard | undefined;
   readonly #fetch: typeof fetch;
   readonly #endpoint: string;
   readonly #headers: Record<string, string>;
@@ -94,6 +98,7 @@ export class MeterHoldClient {
     this.timeoutMs = config.timeoutMs ?? 3000;
     this.onUnavailable = config.onUnavailable ?? "fail-closed";
     this.onDegraded = config.onDegraded;
+    this.rateCard = config.rateCard;
     this.#headers = {
       "content-type": "application/json",
       ...config.headers,
@@ -115,6 +120,10 @@ export class MeterHoldClient {
 
   withCap<T>(request: CapRequest, fn: (view: LeaseView) => Promise<CapFnResult<T>>): Promise<CapSuccess<T>> {
     return withCap(this, request, fn);
+  }
+
+  async openTranche(config: TrancheConfig): Promise<RunTranche> {
+    return new RunTranche(this, config, this.rateCard);
   }
 
   openLease(response: ReserveResponse, extras?: Record<string, unknown>): ReservationLease {

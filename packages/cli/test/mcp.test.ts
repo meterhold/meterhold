@@ -22,7 +22,7 @@ const operator: McpOperator = {
 describe("meterhold mcp", () => {
   it("lists tools and returns a tenant status", async () => {
     const initRes = await handleMcpMessage({ jsonrpc: "2.0", id: 0, method: "initialize" }, operator);
-    expect(JSON.stringify(initRes)).toContain('"version":"0.4.0"');
+    expect(JSON.stringify(initRes)).toContain('"version":"0.5.0"');
     const listed = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, operator);
     expect(JSON.stringify(listed)).toContain("meterhold_tenant_status");
     const called = await handleMcpMessage(

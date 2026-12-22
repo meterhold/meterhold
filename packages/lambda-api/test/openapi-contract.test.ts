@@ -187,12 +187,12 @@ function loadOpenApiSpec(): { raw: string; doc: YamlMap } {
 }
 
 describe("openapi.yaml 3.1.0 contract", () => {
-  it("declares OpenAPI 3.1.0, version 0.4.0, required paths, status codes, security schemes, baggage header, and v0.4.0 fields", () => {
+  it("declares OpenAPI 3.1.0, version 0.5.0, required paths, status codes, security schemes, baggage header, and v0.4.0 fields", () => {
     const { doc } = loadOpenApiSpec();
 
     expect(doc.openapi).toBe("3.1.0");
     const info = asMap(doc.info, "info");
-    expect(info.version).toBe("0.4.0");
+    expect(info.version).toBe("0.5.0");
     expect(info.version).toBe(SERVICE_VERSION);
 
     const paths = asMap(doc.paths, "paths");

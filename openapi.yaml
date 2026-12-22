@@ -2,7 +2,7 @@ openapi: "3.1.0"
 jsonSchemaDialect: "https://spec.openapis.org/oas/3.1/dialect/base"
 info:
   title: "MeterHold Budget Enforcement API"
-  version: "0.4.0"
+  version: "0.5.0"
   summary: "In-VPC B2B margin and budget enforcement engine for LLM and tool actions."
   description: |
     MeterHold enforces atomic two-phase budget reservations and settlements over a single DynamoDB table.
@@ -309,7 +309,7 @@ components:
           const: "meterhold"
         version:
           type: "string"
-          example: "0.4.0"
+          example: "0.5.0"
 
     ActionIdempotencyOptions:
       type: "object"

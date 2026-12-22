@@ -125,45 +125,170 @@ describe("@meterhold/sdk/ai", () => {
     expect(reserveCalls[1]?.body.runId).toBeUndefined();
   });
 
-  it("cancels the lease when a ReadableStream consumer cancels", async () => {
+  it("settles partial usage when a ReadableStream consumer cancels after >= 1 chunk, and cancels on zero-chunk cancel/error", async () => {
     const { client, calls } = clientWith(async (input) => {
       if (String(input).endsWith("/v1/settle")) return jsonResponse(200, { receipt });
       return jsonResponse(200, reserveOk);
     });
     const middleware = meterholdMiddleware(client);
+
+    // 1. Partial read (1 textDelta chunk of 7 chars => ceil(7/4) = 2 outputTokens) then cancel => COMPLETED
     const streamed = await middleware.wrapStream?.({
       doStream: async () =>
         new ReadableStream({
           start(controller) {
             controller.enqueue({ type: "text-delta", textDelta: "partial" });
+            controller.enqueue({ type: "text-delta", textDelta: "never-read" });
           },
         }),
-      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship" } } },
+      params: {
+        providerOptions: {
+          meterhold: { tenantId: "acme", model: "flagship", estimatedInputTokens: 120 },
+        },
+      },
     });
     const reader = (streamed as ReadableStream<unknown>).getReader();
     await reader.read();
     await reader.cancel();
-    expect(calls.filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({ outcome: "CANCELLED" });
+    expect(calls.filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({
+      outcome: "COMPLETED",
+      inputTokens: 120,
+      outputTokens: 2,
+    });
+
+    // 2. Cancel before any chunk is read => CANCELLED
+    const beforeZero = calls.length;
+    const unpulled = await middleware.wrapStream?.({
+      doStream: async () =>
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-delta", textDelta: "buffered" });
+          },
+        }),
+      params: {
+        providerOptions: {
+          meterhold: { tenantId: "acme", model: "flagship", estimatedInputTokens: 120 },
+        },
+      },
+    });
+    await (unpulled as ReadableStream<unknown>).cancel();
+    expect(calls.slice(beforeZero).filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({
+      outcome: "CANCELLED",
+    });
+
+    // 3. Error before any chunk is pulled => CANCELLED
+    const beforeErr = calls.length;
+    const errStream = await middleware.wrapStream?.({
+      doStream: async () =>
+        new ReadableStream({
+          pull() {
+            throw new Error("upstream 502");
+          },
+        }),
+      params: {
+        providerOptions: {
+          meterhold: { tenantId: "acme", model: "flagship", estimatedInputTokens: 120 },
+        },
+      },
+    });
+    await expect((errStream as ReadableStream<unknown>).getReader().read()).rejects.toThrow("upstream 502");
+    expect(calls.slice(beforeErr).filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({
+      outcome: "CANCELLED",
+    });
   });
 
-  it("cancels when an async stream stops early", async () => {
+  it("settles partial usage when an async stream stops or throws after >= 1 chunk, and cancels on zero-chunk abort/error", async () => {
     const { client, calls } = clientWith(async (input) => {
       if (String(input).endsWith("/v1/settle")) return jsonResponse(200, { receipt });
       return jsonResponse(200, reserveOk);
     });
     const middleware = meterholdMiddleware(client);
+
+    // 1. Consumer breaks after 1 textDelta chunk => COMPLETED with partial usage
     const streamed = await middleware.wrapStream?.({
       doStream: async () => ({
         stream: (async function* () {
-          yield { type: "text-delta", textDelta: "a" };
+          yield { type: "text-delta", textDelta: "12345" };
           yield { type: "text-delta", textDelta: "b" };
         })(),
       }),
-      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship" } } },
+      params: {
+        providerOptions: {
+          meterhold: { tenantId: "acme", model: "flagship", estimatedInputTokens: 85 },
+        },
+      },
     });
     for await (const _part of (streamed as { stream: AsyncIterable<unknown> }).stream) {
       break;
     }
-    expect(calls.filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({ outcome: "CANCELLED" });
+    expect(calls.filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({
+      outcome: "COMPLETED",
+      inputTokens: 85,
+      outputTokens: 2,
+    });
+
+    // 2. Mid-stream error after 1 chunk => COMPLETED with partial usage
+    const beforeMidErr = calls.length;
+    const midErrStreamed = await middleware.wrapStream?.({
+      doStream: async () => ({
+        stream: (async function* () {
+          yield { type: "text-delta", textDelta: "abcd" };
+          throw new Error("socket reset");
+        })(),
+      }),
+      params: {
+        providerOptions: {
+          meterhold: { tenantId: "acme", model: "flagship", estimatedInputTokens: 40 },
+        },
+      },
+    });
+    await expect(async () => {
+      for await (const _part of (midErrStreamed as { stream: AsyncIterable<unknown> }).stream) {
+        // drain
+      }
+    }).rejects.toThrow("socket reset");
+    expect(calls.slice(beforeMidErr).filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({
+      outcome: "COMPLETED",
+      inputTokens: 40,
+      outputTokens: 1,
+    });
+
+    // 3. Error before any chunk is yielded => CANCELLED
+    const beforeZeroErr = calls.length;
+    const zeroErrStreamed = await middleware.wrapStream?.({
+      doStream: async () => ({
+        stream: (async function* () {
+          throw new Error("pre-chunk boom");
+          yield { type: "text-delta", textDelta: "never" };
+        })(),
+      }),
+      params: {
+        providerOptions: {
+          meterhold: { tenantId: "acme", model: "flagship", estimatedInputTokens: 40 },
+        },
+      },
+    });
+    await expect(async () => {
+      for await (const _part of (zeroErrStreamed as { stream: AsyncIterable<unknown> }).stream) {
+        // drain
+      }
+    }).rejects.toThrow("pre-chunk boom");
+    expect(calls.slice(beforeZeroErr).filter((call) => call.url.endsWith("/v1/settle"))[0]?.body).toMatchObject({
+      outcome: "CANCELLED",
+    });
+
+    // 4. Drops negative usage fields and ceils fractional positive fields
+    const beforeNorm = calls.length;
+    await middleware.wrapGenerate?.({
+      doGenerate: async () => ({
+        text: "ok",
+        usage: { inputTokens: -10, outputTokens: 3.2, cachedInputTokens: -1 },
+      }),
+      params: { providerOptions: { meterhold: { tenantId: "acme", model: "flagship" } } },
+    });
+    const normSettle = calls.slice(beforeNorm).find((call) => call.url.endsWith("/v1/settle"))?.body;
+    expect(normSettle).toMatchObject({ outcome: "COMPLETED", outputTokens: 4 });
+    expect(normSettle?.inputTokens).toBeUndefined();
+    expect(normSettle?.cacheReadTokens).toBeUndefined();
   });
 });
