@@ -467,10 +467,12 @@ npx meterhold audit --region us-east-1
 - `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
 - `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
 
-## Architecture Decision Records (ADRs)
+## Documentation & Architecture Decision Records
 
-- [ADR-0001: In-VPC Two-Phase DynamoDB Ledger, Zero Prompt Custody & Reconciling GAAP Semantics](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md)
-- [ADR-0002: Polyglot Monorepo Python SDK, Hardened Provider Wrappers & Checkpointed `RunTranche` Sub-Leasing](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md)
+- **[Documentation Hub & Integration Flowchart](./docs/README.md)**
+- **User Guides:** [Python 3.11+ SDK & FastAPI / Provider Wrappers](./docs/guides/python-sdk.md) · [`RunTranche` Sub-Leasing & DynamoDB Streams](./docs/guides/run-tranche-and-streams.md) · [Raw HTTP & `curl --aws-sigv4` Cookbook](./docs/guides/http-cookbook.md) · [Troubleshooting & Failure-Mode Truth Table](./docs/guides/troubleshooting.md)
+- **Operations, Security & Data Model:** [Security Review & Least-Privilege IAM](./docs/SECURITY_REVIEW.md) · [Single-Table DynamoDB Data Model](./docs/DATA_MODEL.md) · [Release Runbook](./docs/RELEASE_RUNBOOK.md) · [Runnable Examples](./examples/README.md)
+- **ADRs & Contracts:** [ADR-0001 (In-VPC Two-Phase DynamoDB Ledger)](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md) · [ADR-0002 (Polyglot Python SDK & `RunTranche`)](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md) · [OpenAPI 3.1](./openapi.yaml) · [CHANGELOG](./CHANGELOG.md) · [CONTRIBUTING](./CONTRIBUTING.md) · [llms.txt](./llms.txt) / [llms-full.txt](./llms-full.txt)
 
 ## License and trademarks
 
@@ -479,6 +481,484 @@ The source code in this repository is released under the [MIT License](./LICENSE
 © 2026 Composite Logic LLC. MeterHold™ and Composite Logic™ are trademarks of Composite Logic LLC. The MIT License covers software source code only and does not grant rights to use the MeterHold name, `@meterhold/*` package namespaces, or Composite Logic trademarks for forks or commercial hosted offerings. See [TRADEMARK.md](./TRADEMARK.md) and [SECURITY.md](./SECURITY.md).
 
 Composite Logic LLC is an independent software and systems architecture studio and is not affiliated with, endorsed by, or sponsored by Amazon Web Services, Inc., Anthropic, PBC, OpenAI, Google LLC, Stripe, Inc., or Cloudflare, Inc. All third-party product and company names are trademarks of their respective holders and are used solely for nominative compatibility identification.
+
+## Python 3.11+ SDK & Provider Wrappers Guide
+
+# Python 3.11+ SDK & Provider Wrappers Guide
+
+The `meterhold` PyPI package ships a **100% stdlib core (`dependencies = []`)**, PEP 561 `py.typed` type annotations (`mypy --strict`), a thread-safe keep-alive `http.client` pool with OpenSSL 3.x stale-socket retry, pure-Python AWS SigV4 signing, and non-mutating structural wrappers for OpenAI, Anthropic, and AWS Bedrock Runtime.
+
+## 1. Installation & Extras
+
+```bash
+# Base install: 0 third-party dependencies (Lambda, ECS Fargate, sync FastAPI, scripts)
+pip install meterhold
+
+# Optional async client (AsyncMeterHoldClient, AsyncRunTranche, wrap_async_*)
+pip install "meterhold[async]"
+
+# Optional botocore credential fallback (EC2 IMDSv2, EKS IRSA/Pod Identity, local AWS SSO)
+pip install "meterhold[aws]"
+
+# Both extras
+pip install "meterhold[aws,async]"
+```
+
+## 2. AWS Compute & SigV4 Auth Matrix
+
+When `sigv4=True`, `MeterHoldClient` auto-infers service (`lambda` for `*.lambda-url.<region>.on.aws`, `execute-api` for API Gateway) and region from your endpoint URL, computes mandatory `x-amz-content-sha256` body hashes, and walks a 5-step credential chain:
+
+| Runtime Environment | Credential Source Used | `meterhold[aws]` Needed? | Required Caller IAM Action(s) |
+| :--- | :--- | :--- | :--- |
+| **AWS Lambda** | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` env vars | **No** | `lambda:InvokeFunctionUrl` + `lambda:InvokeFunction` (or `execute-api:Invoke`) |
+| **AWS ECS Fargate / ECS EC2** | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` / allowlisted `FULL_URI` (cached until `Expiration - 60s`) | **No** | Same as above |
+| **EC2 (IMDSv2), EKS (IRSA / Pod Identity), Local AWS SSO** | Cached `botocore.session.Session().get_frozen_credentials()` | **Yes** (`pip install "meterhold[aws]"`) | Same as above |
+| **Local dev (`meterhold dev`) or shared-key mode** | Pass `api_key="..."` (`sigv4=False`) | **No** | None |
+
+> **Security note:** `AWS_CONTAINER_CREDENTIALS_FULL_URI` enforces a strict SSRF host/scheme allowlist (`169.254.170.2`, `169.254.170.23`, `localhost`, `127.0.0.1`, `[::1]`) and rejects embedded credentials or CRLF headers.
+
+## 3. Production Recipe: FastAPI Middleware + Shared Client Singletons + Nested `RunTranche`
+
+Never mutate or instantiate a fresh OpenAI/Anthropic client per tenant. Wrap your shared singleton once at startup, bind request-level tenant governance via `meterhold_context` (`ContextVar`), and open a nested `AsyncRunTranche` inside multi-step agent endpoints:
+
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+from openai import AsyncOpenAI
+from meterhold import (
+    AsyncMeterHoldClient,
+    meterhold_context,
+    wrap_async_openai,
+)
+
+gate = AsyncMeterHoldClient(
+    endpoint="https://abc123.lambda-url.us-east-1.on.aws",
+    sigv4=True,
+    on_unavailable="fail-closed",
+)
+raw_openai = AsyncOpenAI()
+oai = wrap_async_openai(raw_openai, gate, default_max_output_tokens=1024)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await gate.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def bind_meterhold_tenant(request: Request, call_next):
+    tenant_id = request.headers["x-tenant-id"]
+    with meterhold_context(
+        tenant_id=tenant_id,
+        run_id=request.headers.get("x-request-id"),
+        cost_category="COGS",
+        on_loop_or_run_cap="salvage-final-answer",
+    ):
+        return await call_next(request)
+
+
+@app.post("/chat")
+async def simple_chat(prompt: str):
+    # Inherits tenant_id, run_id, cost_category, and salvage from meterhold_context
+    res = await oai.responses.create(model="gpt-5.2", input=prompt)
+    return {"text": res.output_text}
+
+
+@app.post("/agent")
+async def multi_step_agent(prompt: str, request: Request):
+    # Inner RunTranche composes cleanly with outer meterhold_context:
+    # tenant_id is strictly verified across tiers, while tranche.run_id stays isolated
+    async with gate.atranche(
+        tenant_id=request.headers["x-tenant-id"],
+        run_id=f"agent-{request.headers['x-request-id']}",
+        run_hard_cap_micro_usd=1_000_000,
+        tranche_micro_usd=250_000,
+        cost_category="COGS",
+    ) as tranche:
+        tranche_oai = wrap_async_openai(raw_openai, tranche)
+        step1 = await tranche_oai.chat.completions.create(
+            model="gpt-5.2",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return {"answer": step1.choices[0].message.content}
+```
+
+### 3-Tier Governance Precedence
+
+Every wrapped provider call resolves governance deterministically from lowest to highest priority:
+
+1. **Tier 0 (Bound `RunTranche`):** Seeds `tenant_id` and `run_id` when wrapping a tranche directly.
+2. **Tier 1 (Wrapper Defaults):** Keyword defaults passed to `wrap_openai(..., tenant_id=..., cost_category=...)`.
+3. **Tier 2 (`meterhold_context`):** Ambient `ContextVar` values (automatically preserves a bound tranche's `run_id` while enforcing strict `tenant_id` matching across all tiers).
+4. **Tier 3 (Per-Call Override):** `meterhold={...}` kwarg on an individual call (stripped before forwarding to OpenAI/Anthropic/Bedrock).
+
+## 4. Supported Provider Surfaces & Streaming Guarantees
+
+| Wrapper | Covered SDK Surfaces | Streaming & Salvage Behavior |
+| :--- | :--- | :--- |
+| `wrap_openai` / `wrap_async_openai` | `chat.completions.create`, `chat.completions.stream`, `responses.create`, `responses.stream`, `beta.chat.completions.parse`, `beta.chat.completions.stream` | Injects `stream_options={"include_usage": True}` (opt-out via `include_usage=False`), intercepts `.get_final_completion()`, `.get_final_response()`, and `.until_done()`, settles `COMPLETED` immediately so post-return user exceptions never downgrade to `$0`. On salvage, strips `tools`/`tool_choice`/`functions` and caps `max_completion_tokens=512` (or `max_output_tokens=512` on Responses). |
+| `wrap_anthropic` / `wrap_async_anthropic` | `messages.create`, `messages.stream` | Merges split `message_start` (input + cache read/write tokens) and `message_delta` (output tokens), intercepts `.get_final_message()`, `.get_final_text()`, and `.until_done()`, settles partial output tokens on mid-stream disconnect. On salvage, strips `tools`/`tool_choice` and caps `max_tokens=512`. |
+| `wrap_bedrock` | `converse`, `converse_stream` (sync `boto3`) | Extracts `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens` from response/stream metadata, settles partial text on early stream close, strips `toolConfig` and caps `inferenceConfig.maxTokens=512` on salvage. *(Async callers wrap sync `boto3` via `asyncio.to_thread` or call `AsyncMeterHoldClient.acap`.)* |
+
+- **Multimodal safety:** Base64 data URIs (`data:image/...;base64,...`) and raw binary image/document blocks are estimated at a flat **`1,600` tokens per media block** in `O(1)` without copying multi-megabyte strings, preventing false `>200K` long-context denials.
+- **Disconnect policy:** Closing a stream (`break`, `GeneratorExit`, `.close()`) after `>= 1` text delta settles `COMPLETED` with `estimated_input_tokens + max(1, ceil(output_chars / 4))`. Upstream errors before the first chunk settle `CANCELLED` (`0` micro-USD).
+
+## 5. Verify Locally in 30 Seconds (Zero AWS Required)
+
+Start the local in-memory server in terminal 1:
+
+```bash
+npx meterhold@latest dev --port 8787 --trust-baggage
+```
+
+Run a quick Python check in terminal 2:
+
+```bash
+python - <<'PY'
+from meterhold import MeterHoldClient, hash_step
+
+with MeterHoldClient("http://127.0.0.1:8787") as gate:
+    with gate.cap(
+        tenant_id="acme-local",
+        model="gpt-5.2",
+        max_output_tokens=512,
+        estimated_input_tokens=1_200,
+        cost_category="COGS",
+        step_fingerprint=hash_step({"toolName": "crm.lookup", "canonicalArgs": {"id": 42}}),
+    ) as view:
+        print("approved_model:", view.approved_model, "est_micro_usd:", view.est_micro_usd)
+        receipt = view.settle(input_tokens=1_150, output_tokens=210)
+        print("settled actual_micro_usd:", receipt["actualMicroUsd"])
+
+    print("tenant status:", gate.status("acme-local"))
+PY
+```
+
+Next: see [`RunTranche` Sub-Leasing & Streams](./run-tranche-and-streams.md) or [Troubleshooting & Failure Modes](./troubleshooting.md).
+
+## RunTranche Sub-Leasing & DynamoDB Streams Guide
+
+# `RunTranche` Sub-Leasing, Salvage & DynamoDB Streams Guide
+
+A 15-step agent workflow making individual `POST /v1/reserve` + `POST /v1/settle` calls performs **30 DynamoDB transactions** (`~570 ms` cumulative control-plane latency at `19 ms` p50). `RunTranche` amortizes those steps into **1–2 checkpointed block holds** (`kind: "action"`, `actionName: "meterhold.tranche"`) with **`~0.005 ms` in-memory sub-leases**—with **zero DynamoDB schema changes**.
+
+## 1. How `RunTranche` Works
+
+```mermaid
+stateDiagram-v2
+    [*] --> OpenBlock: POST /v1/reserve (kind=action, meterhold.tranche)
+    OpenBlock --> SubLease: withStep / holdAction / wrap_* (~0.005ms local)
+    SubLease --> OpenBlock: settle sub-lease locally
+    OpenBlock --> Checkpoint: burn >= 50% OR age >= 60% TTL
+    Checkpoint --> OpenBlock: POST /v1/settle + refill (age-flush exempt from maxRefills)
+    SubLease --> Salvage: LOOP_DETECTED or RUN_BUDGET_EXCEEDED
+    Salvage --> Close: single-shot fallback (tools stripped, <=512 tokens)
+    OpenBlock --> Close: tranche.close() / exit context
+    Close --> [*]: POST /v1/settle + meterhold.tranche.v1 receiptSummary
+```
+
+## 2. Sizing `trancheMicroUsd`, `runHardCapMicroUsd` & `maxRefills`
+
+| Parameter (TS / Python) | Default | Guidance |
+| :--- | :--- | :--- |
+| `runHardCapMicroUsd` / `run_hard_cap_micro_usd` | *(Required)* | Hard ceiling for the entire agent run (e.g., `1_000_000` = `\$1.00`). |
+| `trancheMicroUsd` / `tranche_micro_usd` | `min(runHardCapMicroUsd, 250_000)` | Block hold size per DynamoDB reserve. Smaller blocks limit worst-case unbilled exposure on process crash; larger blocks reduce DynamoDB round trips. Sweet spot: `20–35%` of `runHardCapMicroUsd`. |
+| `maxRefills` / `max_refills` | `4` | Caps net-new spend refills. **Age-triggered replacement blocks** (flushing at `>= 60%` TTL to refund unused headroom before `GSI1` expiry) are **exempt** from `maxRefills`. |
+| `leaseTtlSeconds` / `lease_ttl_seconds` | `300` | `60..900s`. Must exceed the longest single LLM/tool step duration. |
+| `maxUnflushedMicroUsd` / `max_unflushed_micro_usd` | `ceil(0.5 * trancheMicroUsd)` | Opportunistic burn checkpoint threshold. |
+
+- **Block-shrink on tight monthly cap:** If a tenant's remaining monthly headroom is smaller than `trancheMicroUsd`, `RunTranche` automatically retries with a smaller shrunk block (or switches to fast-tier fallback if `tenantStatus === "THROTTLED"`).
+- **Concurrency safety:** Both TypeScript (`Promise` queue) and Python (`threading.Lock` on `RunTranche`, `asyncio.Lock` on `AsyncRunTranche`) serialize block reserves/checkpoints/refills behind a single-flight lock while **releasing the lock during upstream LLM/tool I/O** so `Promise.all` / `asyncio.gather` / threadpools run in parallel without over-reserving.
+- **Opportunistic vs. strict durability:** Mid-run opportunistic checkpoints swallow transient `MeterHoldUnavailableError` (`503` / timeout) so completed LLM/tool outputs are never discarded (leaving `block.settled = false` for retry), while explicit `tranche.checkpoint()` and `tranche.close()` / `aclose()` stay strict and idempotently retryable per block reservation ID.
+
+## 3. TypeScript & Python Examples
+
+### TypeScript (`@meterhold/sdk`)
+
+```ts
+import { MeterHoldClient, hashStep } from "@meterhold/sdk";
+
+const gate = new MeterHoldClient({ endpoint: process.env.METERHOLD_ENDPOINT! });
+
+await using tranche = await gate.openTranche({
+  tenantId: "acme-corp",
+  runId: "agent-run-42",
+  rootRunId: "workflow-9",          // optional hierarchical workflow envelope
+  maxRootRunMicroUsd: 5_000_000,
+  runHardCapMicroUsd: 1_000_000,
+  trancheMicroUsd: 250_000,
+  costCategory: "COGS",
+});
+
+const step = await tranche.withStep(
+  {
+    model: "claude-sonnet-4-5",
+    estimatedInputTokens: 2_000,
+    maxOutputTokens: 1_000,
+    stepFingerprint: hashStep({ toolName: "crm.upsert", canonicalArgs: { id: "1" } }),
+    onLoopOrRunCap: "salvage-final-answer",
+  },
+  async ({ approvedModel, isSalvageTurn, disableTools }) => {
+    const res = await callYourLlm(approvedModel, { disableTools: disableTools || isSalvageTurn });
+    return {
+      output: res.text,
+      inputTokens: res.usage.input_tokens,
+      outputTokens: res.usage.output_tokens,
+    };
+  },
+);
+
+await tranche.holdAction({ action: "exa.search", estMicroUsd: 10_000 }, () => runExaSearch());
+```
+
+You can also pass `tranche.asTransport()` into `new MeterHoldClient({ transport: tranche.asTransport() })` to back `@meterhold/sdk/ai` (`meterholdMiddleware`) transparently with a single `RunTranche`.
+
+### Python (`meterhold`)
+
+```python
+with gate.tranche(
+    tenant_id="acme-corp",
+    run_id="agent-run-42",
+    run_hard_cap_micro_usd=1_000_000,
+    tranche_micro_usd=250_000,
+    cost_category="COGS",
+) as tranche:
+    oai = wrap_openai(openai_client, tranche)
+    anth = wrap_anthropic(anthropic_client, tranche)
+
+    draft = oai.chat.completions.create(
+        model="gpt-5.2",
+        messages=[{"role": "user", "content": "Draft renewal summary"}],
+    )
+    reviewed = anth.messages.create(
+        model="claude-sonnet-4-5",
+        max_tokens=1024,
+        messages=[{"role": "user", "content": draft.choices[0].message.content}],
+    )
+    tranche.hold_action({"action": "exa.search", "est_micro_usd": 10_000}, run_exa_search)
+```
+
+## 4. Consuming `meterhold.tranche.v1` `receiptSummary` from DynamoDB Streams
+
+Enable DynamoDB Streams in Terraform (`enable_ledger_stream = true`, exporting `table_stream_arn`) to feed Stripe Billing Meters, ClickHouse, or Snowflake out-of-band.
+
+When `tranche.close()` settles the final block, MeterHold persists a compact JSON `receiptSummary` (`<= 4,096` UTF-8 bytes) on the immutable `TENANT#{tenantId}#LEDGER#{YYYY-MM}` item:
+
+```json
+{
+  "kind": "meterhold.tranche.v1",
+  "stepsCompleted": 7,
+  "downgradedSteps": 2,
+  "salvaged": false,
+  "models": {
+    "gpt-5.2": { "calls": 3, "inputTokens": 6400, "outputTokens": 1250, "microUsd": 34500 },
+    "claude-haiku-4-5": { "calls": 2, "inputTokens": 4100, "outputTokens": 820, "microUsd": 8200 },
+    "action:exa.search": { "calls": 2, "inputTokens": 0, "outputTokens": 0, "microUsd": 20000 }
+  }
+}
+```
+
+Filter stream events where `eventName === "INSERT"` and `PK` contains `#LEDGER#`, and skip `costCategory === "R_AND_D" || costCategory === "EVAL"` before emitting billable customer usage to Stripe Billing Meters (see runnable example in [examples/stripe-stream-consumer.mjs](../../examples/stripe-stream-consumer.mjs)).
+
+## Raw HTTP & curl --aws-sigv4 Cookbook
+
+# Raw HTTP & `curl --aws-sigv4` Cookbook
+
+Using Go, Rust, Java, Ruby, C#, or shell scripts? MeterHold exposes a 4-endpoint JSON HTTP API documented in [openapi.yaml](../../openapi.yaml). Every monetary amount is an integer in **micro-USD** (`1 USD = 1_000_000` micro-USD).
+
+## Authentication Headers
+
+- **AWS IAM (default in Terraform — `api_auth_mode = "AWS_IAM"`):**
+  - Sign requests with SigV4 including **`x-amz-content-sha256`** set to the lowercase hex SHA-256 of the UTF-8 request body (`lambda` service for `*.lambda-url.<region>.on.aws`, `execute-api` for API Gateway HTTP API).
+  - Cross-language test vectors live in [spec/sigv4-vectors.json](../../spec/sigv4-vectors.json).
+- **Shared Key (`api_auth_mode = "NONE"` with `shared_key_secret_arn`):**
+  - Send `x-meterhold-key: <secret>` (verified via constant-time comparison).
+- **Local Dev (`npx meterhold dev --port 8787`):**
+  - No auth required on `http://127.0.0.1:8787`.
+
+---
+
+## 1. Reserve an LLM Call (`POST /v1/reserve`)
+
+### Local Dev
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/reserve \
+  -H "content-type: application/json" \
+  -d '{
+    "tenantId": "acme-corp",
+    "model": "claude-sonnet-4-5",
+    "estimatedInputTokens": 2000,
+    "maxOutputTokens": 1024,
+    "cacheReadTokens": 0,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 0,
+    "runId": "ticket-42",
+    "runHardCapMicroUsd": 1500000,
+    "costCategory": "COGS",
+    "leaseTtlSeconds": 300,
+    "idempotencyKey": "req-42-step-1"
+  }'
+```
+
+### AWS Lambda Function URL (`curl` 7.75+ with `--aws-sigv4`)
+
+```bash
+curl -sS -X POST "https://abc123.lambda-url.us-east-1.on.aws/v1/reserve" \
+  --aws-sigv4 "aws:amz:us-east-1:lambda" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H "x-amz-security-token: $AWS_SESSION_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"tenantId":"acme-corp","model":"gpt-5.2","estimatedInputTokens":1200,"maxOutputTokens":512,"costCategory":"COGS"}'
+```
+
+### `200 OK` Response
+
+```json
+{
+  "reservationId": "res_01j...",
+  "tenantId": "acme-corp",
+  "period": "2026-12",
+  "requestedModel": "claude-sonnet-4-5",
+  "approvedModel": "claude-sonnet-4-5",
+  "estMicroUsd": 21360,
+  "downgraded": false,
+  "tenantStatus": "ACTIVE",
+  "expiresAt": "2026-12-22T16:45:00.000Z",
+  "idempotent": false
+}
+```
+
+## 2. Reserve a Non-LLM Paid Action (`kind: "action"`)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/reserve \
+  -H "content-type: application/json" \
+  -d '{
+    "tenantId": "acme-corp",
+    "kind": "action",
+    "actionName": "exa.search",
+    "estMicroUsd": 10000,
+    "costCategory": "COGS",
+    "dedupeKey": "sha256_canonical_action_key"
+  }'
+```
+
+## 3. Settle or Cancel a Reservation (`POST /v1/settle`)
+
+### Capture Actual Spend (`outcome: "COMPLETED"`)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/settle \
+  -H "content-type: application/json" \
+  -d '{
+    "reservationId": "res_01j...",
+    "outcome": "COMPLETED",
+    "inputTokens": 1850,
+    "outputTokens": 412,
+    "cacheReadTokens": 0,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 0
+  }'
+```
+
+### Void Hold on Upstream Failure (`outcome: "CANCELLED"`)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/settle \
+  -H "content-type: application/json" \
+  -d '{"reservationId":"res_01j...","outcome":"CANCELLED"}'
+```
+
+## 4. Check Reconciling Tenant Status (`GET /v1/tenants/{tenantId}/status`)
+
+```bash
+curl -sS "http://127.0.0.1:8787/v1/tenants/acme-corp/status?period=2026-12"
+```
+
+```json
+{
+  "tenantId": "acme-corp",
+  "period": "2026-12",
+  "hardCapMicroUsd": 500000000,
+  "spentMicroUsd": 11730,
+  "reservedMicroUsd": 0,
+  "remainingMicroUsd": 499988270,
+  "status": "ACTIVE",
+  "cogsSpentMicroUsd": 11730,
+  "rndSpentMicroUsd": 0,
+  "evalSpentMicroUsd": 0,
+  "unclassifiedSpentMicroUsd": 0
+}
+```
+
+## 5. Opt-In W3C `baggage` Propagation
+
+Include `baggage: meterhold-tenant=acme-corp,meterhold-root-run=wf-9,meterhold-root-cap=5000000` across sub-agent RPCs:
+
+- `tenantId` is **never** hydrated from `baggage` (must be in the JSON body; mismatches always fail closed with `400 VALIDATION_ERROR`).
+- Omitted `rootRunId` / `maxRootRunMicroUsd` hydrate from `baggage` **only** when `TRUST_BAGGAGE_HEADERS="true"` (`trust_baggage_headers = true` in Terraform or `meterhold dev --trust-baggage`).
+
+## 6. HTTP Error Reference
+
+| HTTP Status | `error` Code | Meaning | Caller Action |
+| ---: | :--- | :--- | :--- |
+| `400` | `UNKNOWN_MODEL` | Model not in rate card and no `estMicroUsd` supplied | Add model to `RATE_CARD_JSON` or pass `estMicroUsd` |
+| `400` | `VALIDATION_ERROR` | Schema error, bad `baggage` encoding, or body/header mismatch | Fix request payload/headers; do not blindly retry |
+| `401` | `UNAUTHORIZED` | Invalid/missing `x-meterhold-key` | Check secret / IAM config |
+| `404` | `TENANT_CAP_NOT_FOUND` | No monthly cap seeded (`default_hard_cap_usd = 0`) | Provision cap via `meterhold set-cap` |
+| `404` | `RESERVATION_NOT_FOUND` | Unknown `reservationId` on `/v1/settle` | Verify reservation ID |
+| `409` | `IDEMPOTENCY_CONFLICT` | Same `idempotencyKey` reused with different payload or settled hold | Generate fresh `idempotencyKey` for distinct calls |
+| `409` | `IN_FLIGHT_CONFLICT` | Paid action `dedupeKey` already in flight | Back off and retry or await prior result |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeded `65,536` bytes | Never send prompts/completions to MeterHold |
+| `429` | `BUDGET_EXCEEDED` | Monthly `CAP#{YYYY-MM}` exhausted | Stop or prompt upgrade |
+| `429` | `RUN_BUDGET_EXCEEDED` | `runId` or `rootRunId` cap exhausted | Trigger single-shot salvage or stop run |
+| `429` | `LOOP_DETECTED` | 3-turn identical-retry or ping-pong loop tripped | Trigger single-shot salvage with tools stripped |
+| `429` | `TENANT_FROZEN` | Tenant explicitly frozen (`meterhold freeze`) | Hard stop; never salvage |
+
+## Troubleshooting & Failure-Mode Truth Table
+
+# Troubleshooting & Failure-Mode Truth Table
+
+## 1. Failure-Mode & Financial Integrity Truth Table
+
+Every failure mode below is tested in CI across both TypeScript and Python SDKs:
+
+| Failure Scenario | What MeterHold Does | Recorded Spend (`actualMicroUsd`) | Caller Recovery |
+| :--- | :--- | :--- | :--- |
+| **Upstream LLM throws before first token** | Context-managed lease / wrapper automatically settles `outcome: "CANCELLED"` | `0` (100% hold refunded) | Re-raises upstream provider exception |
+| **User closes SSE stream mid-response (`GeneratorExit` / `.close()`)** | After `>= 1` output chunk, settles `outcome: "COMPLETED"` using `estimatedInputTokens + max(1, ceil(outputChars / 4))` | Partial estimated spend (never `$0` leak) | Clean exit; hold released immediately |
+| **Caller uses `.get_final_text()` / `.get_final_message()` / `.until_done()` then raises an exception inside `with`** | Terminal stream helper settles `COMPLETED` immediately upon completion before returning | Exact provider usage tokens | Post-return user exception propagates without downgrading to `CANCELLED` |
+| **Slow reasoning model finishes *after* `leaseTtlSeconds` expired and `GSI1` reclaimed the hold** | `settleTransact` accepts `status = "EXPIRED"`, sets `settledAfterExpiry: true`, increments `spentMicroUsd` **without** double-subtracting `reservedMicroUsd` | Exact actual spend (zero silent drop, zero negative `reservedMicroUsd`) | Tune `leaseTtlSeconds` (`60..900s`) above p99 reasoning latency |
+| **Worker crashes / OOMs mid-`RunTranche`** | Prior opportunistic checkpoints (`>= 50%` burn or `>= 60%` TTL) are already durable; remaining open block expires via `GSI1` at `leaseTtlSeconds` | Prior checkpoints preserved; uncheckpointed tail bounded to `< maxUnflushedMicroUsd` | Size `trancheMicroUsd` to 20–35% of `runHardCapMicroUsd` |
+| **Control plane returns `503` / timeout during normal `reserve`** | Follows `onUnavailable` / `on_unavailable`: `"fail-closed"` (raises `MeterHoldUnavailableError`), `"fail-open"` (runs requested model unbilled), or `{ fallbackModel }` (runs cheap model) | `0` if failed-open / degraded | Choose `"fail-closed"` for strict credit enforcement; `{ fallbackModel }` for high-availability chat |
+| **Control plane returns `503` during opportunistic mid-run `RunTranche` checkpoint** | Swallows `MeterHoldUnavailableError` ONLY so completed LLM/tool output is **not** discarded; `block.settled` remains `false` | Deferred until next flush or strict `close()` | Explicit `tranche.checkpoint()` and `tranche.close()` remain strict and idempotently retryable |
+| **Tenant crosses soft-warn / enters `THROTTLED`** | Admits terminal fast-tier fallback models and bounded `kind: "action"` holds; returns `tenantStatus: "THROTTLED"` so `RunTranche` downgrades subsequent steps locally | Fast-tier actual spend + `fallbackSavingsMicroUsd` | Increase cap (`meterhold set-cap`) or leave throttled until period rollover |
+| **Tenant is `FROZEN` (`meterhold freeze`)** | Returns `429 TENANT_FROZEN` immediately | `0` | Hard stop; **never** salvaged even when `onLoopOrRunCap: "salvage-final-answer"` |
+| **Idle HTTPS keep-alive socket dropped by AWS API Gateway / Lambda URL / NAT (OpenSSL 3.x `ssl.SSLEOFError`)** | Python `KeepAliveHttpPool` detects stale reused socket and transparently retries **once** on a fresh TLS connection | Unchanged (idempotent) | Automatic; fresh-socket failures still fail fast |
+
+---
+
+## 2. Common Errors & Exact Fixes
+
+| Error / Symptom | Root Cause | Exact Fix |
+| :--- | :--- | :--- |
+| **`400 UNKNOWN_MODEL`** | Model string is not in `spec/default-rate-card.json` (and no `estMicroUsd` was supplied). | Add the SKU to `RATE_CARD_JSON` (Lambda env / `rate_card_json` Terraform variable), pass `rateCard` / `rate_card` to `RunTranche`, or supply `estMicroUsd` for custom actions. Note: Bedrock regional prefixes (`us.`, `eu.`, `apac.`, `global.`) are stripped automatically. |
+| **`403 Forbidden` on Lambda Function URL with `sigv4=True`** | Missing `lambda:InvokeFunctionUrl` **or** `lambda:InvokeFunction` (`invoked_via_function_url = true`), or unsigned/mismatched `x-amz-content-sha256` body hash. | Verify caller IAM role allows both `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction` on the Lambda ARN, and verify `function_url_principal` in Terraform includes the caller account/role. |
+| **`MeterHoldConfigError: AsyncMeterHoldClient requires httpx`** | Installed base `pip install meterhold` without the `async` extra. | Install `pip install "meterhold[async]"` (or pass a custom `async_transport=` callable). |
+| **`MeterHoldConfigError: No AWS credentials found` on EC2 / EKS / local SSO** | Outside AWS Lambda and ECS Fargate, AWS does not populate env vars or ECS container URIs. | Install `pip install "meterhold[aws]"` so MeterHold's cached `botocore` session resolves IMDSv2, EKS IRSA/Pod Identity, or SSO credentials. |
+| **`400 VALIDATION_ERROR` with `baggage` header** | Mismatch between `baggage` `meterhold-tenant` / `meterhold-root-run` / `meterhold-root-cap` and JSON body fields, or invalid percent-encoding. | Ensure JSON body `tenantId` matches `meterhold-tenant`. Remember `tenantId` is never hydrated from `baggage`, and `rootRunId` / `maxRootRunMicroUsd` only hydrate when `TRUST_BAGGAGE_HEADERS="true"` (`meterhold dev --trust-baggage`). |
+| **`400 VALIDATION_ERROR: step runId does not match tranche runId`** | Explicitly passed a mismatched `defaults.run_id` or `meterhold={"run_id": "..."}` into a wrapper backed by a `RunTranche`. | Remove the explicit mismatched `run_id` override (ambient `meterhold_context(run_id=...)` from outer middleware is automatically isolated from an inner `RunTranche`, whereas explicit per-call mismatches intentionally fail closed). |
+| **`400` from an older OpenAI-compatible gateway (vLLM / proxy) on streaming** | Upstream proxy rejects `stream_options={"include_usage": True}`. | Pass `include_usage=False` to `wrap_openai(client, gate, include_usage=False)` (or per-call `meterhold={"include_usage": False}`). |
+| **`409 IDEMPOTENCY_CONFLICT`** | Reused the same `idempotencyKey` with a different request payload (model, tokens, cap, `costCategory`, or `leaseTtlSeconds`) or after the reservation was already settled. | Derive `idempotencyKey` uniquely per logical attempt (e.g., `f"{run_id}:step-{step_index}"`). |
+| **`404 TENANT_CAP_NOT_FOUND`** | Deployed with `default_hard_cap_usd = 0` and no cap row exists for `TENANT#{id} / CAP#{YYYY-MM}`. | Seed a tenant cap via `npx meterhold set-cap --tenant <id> --usd 250 --table <table-name>` or set `default_hard_cap_usd > 0` in Terraform. |
+| **`meterhold replay` reports `loopsDetected: "not observable"`** | Bedrock Invocation Logs with body logging disabled do not contain `runId` or tool call arguments. | Expected—MeterHold distinguishes `"not observable in log format"` from `0` loops so CFO reports stay audit-defensible. |
 
 ## Terraform variables
 

@@ -14,6 +14,8 @@
     "build:lambda": "node packages/lambda-api/src/build.mjs",
     "llms": "node scripts/gen-llms-txt.mjs",
     "gen:llms": "node scripts/gen-llms-txt.mjs",
+    "check:llms": "node scripts/gen-llms-txt.mjs --check",
+    "check:docs": "node scripts/check-docs.mjs",
     "sync:rate-cards": "node scripts/sync-rate-cards.mjs",
     "check:rate-cards": "node scripts/sync-rate-cards.mjs --check",
     "test:polyglot": "node scripts/test-polyglot-contract.mjs",

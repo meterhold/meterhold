@@ -45,8 +45,11 @@ jobs:
       - name: Check Terraform sync
         run: node scripts/check-terraform-sync.mjs
 
-      - name: Check llms-full.txt drift
-        run: pnpm run gen:llms && git diff --exit-code llms-full.txt
+      - name: Check docs & registry links
+        run: node scripts/check-docs.mjs
+
+      - name: Check llms.txt & llms-full.txt drift
+        run: node scripts/gen-llms-txt.mjs --check
 
       - name: Lint
         run: pnpm -r lint

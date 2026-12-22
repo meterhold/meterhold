@@ -461,10 +461,12 @@ npx meterhold audit --region us-east-1
 - `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
 - `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
 
-## Architecture Decision Records (ADRs)
+## Documentation & Architecture Decision Records
 
-- [ADR-0001: In-VPC Two-Phase DynamoDB Ledger, Zero Prompt Custody & Reconciling GAAP Semantics](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md)
-- [ADR-0002: Polyglot Monorepo Python SDK, Hardened Provider Wrappers & Checkpointed `RunTranche` Sub-Leasing](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md)
+- **[Documentation Hub & Integration Flowchart](./docs/README.md)**
+- **User Guides:** [Python 3.11+ SDK & FastAPI / Provider Wrappers](./docs/guides/python-sdk.md) · [`RunTranche` Sub-Leasing & DynamoDB Streams](./docs/guides/run-tranche-and-streams.md) · [Raw HTTP & `curl --aws-sigv4` Cookbook](./docs/guides/http-cookbook.md) · [Troubleshooting & Failure-Mode Truth Table](./docs/guides/troubleshooting.md)
+- **Operations, Security & Data Model:** [Security Review & Least-Privilege IAM](./docs/SECURITY_REVIEW.md) · [Single-Table DynamoDB Data Model](./docs/DATA_MODEL.md) · [Release Runbook](./docs/RELEASE_RUNBOOK.md) · [Runnable Examples](./examples/README.md)
+- **ADRs & Contracts:** [ADR-0001 (In-VPC Two-Phase DynamoDB Ledger)](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md) · [ADR-0002 (Polyglot Python SDK & `RunTranche`)](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md) · [OpenAPI 3.1](./openapi.yaml) · [CHANGELOG](./CHANGELOG.md) · [CONTRIBUTING](./CONTRIBUTING.md) · [llms.txt](./llms.txt) / [llms-full.txt](./llms-full.txt)
 
 ## License and trademarks
 

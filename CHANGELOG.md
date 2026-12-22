@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to **MeterHold** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+---
+
+## [0.5.0] — 2026-12-22
+
+> **Upgrade notes (`v0.4.0` → `v0.5.0`):** **Zero DynamoDB schema changes and zero Terraform changes required.** `RunTranche` operates over `v0.4.0`'s existing `kind: "action"` (`actionName: "meterhold.tranche"`) and `LedgerRecord.receiptSummary` fields, so `v0.5.0` SDKs are 100% backward-compatible with deployed `v0.4.0` control planes.
+
+### Added
+- **Zero-Dependency Python 3.11+ SDK (`packages/python`, PyPI `meterhold`):**
+  - `dependencies = []`, PEP 639 `license = "MIT"`, `[build-system].requires = ["setuptools>=77.0.0"]`, PEP 561 `py.typed`, and optional `meterhold[async]` (`httpx`) & `meterhold[aws]` (`botocore`) extras.
+  - Thread-safe stdlib `KeepAliveHttpPool` (`http.client`) with single-retry stale-socket recovery including OpenSSL 3.x `ssl.SSLEOFError` and `ssl.SSLZeroReturnError`.
+  - Pure-Python AWS SigV4 signer matching `spec/sigv4-vectors.json` byte-for-byte + SSRF-hardened 5-step AWS credential discovery (explicit -> env -> allowlisted ECS/Fargate metadata -> cached `botocore` session).
+  - Exact RFC 8785 UTF-16BE `hash_step`, W3C `baggage` helpers, `O(1)` `1,600`-token multimodal base64 estimation, and context-managed sync/async leases & clients.
+- **1-Line Structural Python Provider Wrappers (`meterhold.integrations`) & `meterhold_context`:**
+  - Non-mutating proxies `wrap_openai`, `wrap_async_openai`, `wrap_anthropic`, `wrap_async_anthropic`, and `wrap_bedrock` (`chat.completions`, `responses`, `beta.chat.completions.parse`, `.stream()`, `messages`, `converse`, `converse_stream`).
+  - Automatic Anthropic `message_start` + `message_delta` usage merging, terminal stream-helper interception (`.get_final_message()`, `.get_final_text()`, `.get_final_completion()`, `.get_final_response()`, `.until_done()`), partial-stream disconnect billing (`GeneratorExit` / `.close()`), and nested `meterhold_context` + `RunTranche` composition.
+- **Checkpointed Single-Flight `RunTranche` Sub-Leasing (`@meterhold/sdk` & Python `meterhold`):**
+  - Sub-millisecond (`~0.005 ms`) in-memory sub-leasing with single-flight lock serialization (Promise queue in TS; sans-I/O `_TrancheCore` + `threading.Lock` / `asyncio.Lock` in Python), `>= 50%` burn / `>= 60%` TTL opportunistic checkpoints (tolerant of transient mid-run `503`s while keeping `checkpoint()` and `close()` strict), age-flush `maxRefills` exemption, unscoped salvage-block isolation, `asTransport()`, and bounded `meterhold.tranche.v1` `receiptSummary` JSON.
+- **Polyglot Contract Harness, CI & Docs:**
+  - Multi-target `scripts/sync-rate-cards.mjs` (`@meterhold/core`, `@meterhold/sdk`, `packages/python`), `spec/sigv4-vectors.json`, `scripts/test-polyglot-contract.mjs` (`pnpm run test:polyglot`), Python `3.11`/`3.12` CI matrix, tag-gated PyPI OIDC Trusted Publishing (`publish-pypi`), ADRs (`docs/adr/0001` & `0002`), user guides (`docs/guides/`), `docs/SECURITY_REVIEW.md`, `docs/DATA_MODEL.md`, `docs/RELEASE_RUNBOOK.md`, and runnable `examples/`.
+
+### Fixed
+- Guarded `WrapStreamOptions` (`packages/sdk/src/wrap-stream.ts`) and Python `wrap_iterator` / `wrap_async_iterator` (`packages/python/src/meterhold/lease.py`) against `NaN` / `Infinity` / negative chunk & input estimates.
+- Added strict TypeScript `RunTranche` `rootRunId` / `maxRootRunMicroUsd` validation and `Math.ceil` cap normalization matching Python.
+
+---
+
+## [0.4.0] — 2026-12-21
+
+### Added
+- Single-sourced `spec/default-rate-card.json` + `scripts/sync-rate-cards.mjs` with total-context `>200K` scaling (`input + cacheRead + cacheWrite`) across both input (`2.0x`) and output (`1.5x`) multipliers.
+- 100% reconciling GAAP `costCategory` (`"COGS" | "R_AND_D" | "EVAL"`) + `unclassifiedSpentMicroUsd` tracking on `/v1/tenants/{tenantId}/status`.
+- Configurable `leaseTtlSeconds` (`60..900s`, default `900s`) and late-settlement audit (`settledAfterExpiry: true`) without dropping spend or corrupting `reservedMicroUsd`.
+- `THROTTLED` tenant fast-tier fallback admission + `tenantStatus` on `POST /v1/reserve` responses.
+- Opt-in `TRUST_BAGGAGE_HEADERS=false` default (post-auth W3C `baggage` validation; never hydrates `tenantId`), mandatory `x-amz-content-sha256` SigV4 signing, and contract-tested `openapi.yaml` (`3.1.0`).
+- Terraform `enable_ledger_stream` (`table_stream_arn`), `trust_baggage_headers`, and `scripts/check-terraform-sync.mjs`.
+- Constant-memory zero-network `npx meterhold replay` CLI for Normalized, LiteLLM, and AWS Bedrock JSONL/CSV logs + `meterhold status --sigv4`.
+
+---
+
+## [0.3.1] — 2026-12-18
+
+### Added
+- Paid-tool `kind: "action"` holds with RFC 8785 JCS canonical `dedupeKey` deduplication and `x402` quote helpers.
+- 3-turn identical-retry and ping-pong loop detector with `salvage-final-answer` single-shot rescue.
+- Read-only editor MCP server (`meterhold mcp`, `--allow-write` off by default) and `meterhold init --cursor --claude`.
+- Initial npm publish (`@meterhold/core`, `@meterhold/aws`, `@meterhold/sdk`, `meterhold`) and live AWS `smoke:live` harness.
