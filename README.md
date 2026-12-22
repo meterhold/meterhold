@@ -1,4 +1,4 @@
-# MeterHold
+# MeterHold™
 
 **In-account B2B AI gross-margin, per-tenant credit holds, and agent cost circuit breakers on AWS DynamoDB.**
 
