@@ -6,6 +6,7 @@ import {
   IDENTIFIER_PATTERN,
   InMemoryBudgetRepository,
   PERIOD_PATTERN,
+  capMapKey,
   periodOf,
   resolveReserveBaggage,
   type RateCard,
@@ -15,22 +16,37 @@ import {
 
 export interface DevServer {
   port: number;
+  repo: InMemoryBudgetRepository;
   close: () => Promise<void>;
 }
 
-export async function startDevServer(options: {
+export interface DevServerOptions {
   port?: number;
   hardCapMicroUsd?: number;
+  defaultHardCapMicroUsd?: number;
+  softWarnPct?: number;
+  tenantCaps?: Record<string, TenantCapSeed>;
   rateCard?: RateCard;
   dir?: string;
   trustBaggageHeaders?: boolean;
-} = {}): Promise<DevServer> {
+  autoThrottleOnSoftWarn?: boolean;
+}
+
+export async function startDevServer(options: DevServerOptions = {}): Promise<DevServer> {
   const config = await loadDevConfig(options.dir ?? process.cwd());
   const trustBaggageHeaders = options.trustBaggageHeaders === true;
+  const autoThrottleOnSoftWarn = options.autoThrottleOnSoftWarn === true;
+  const resolvedTenantCaps = options.tenantCaps ?? config.tenantCaps;
+  const resolvedSoftWarnPct = options.softWarnPct ?? config.softWarnPct;
   const repo = new InMemoryBudgetRepository({
-    defaultHardCapMicroUsd: options.hardCapMicroUsd ?? config.defaultHardCapMicroUsd ?? 500_000_000,
+    defaultHardCapMicroUsd:
+      options.defaultHardCapMicroUsd ??
+      options.hardCapMicroUsd ??
+      config.defaultHardCapMicroUsd ??
+      500_000_000,
     rateCard: options.rateCard ?? config.rateCard ?? DEFAULT_RATE_CARD,
-    ...(config.tenantCaps ? { tenantCaps: config.tenantCaps } : {}),
+    ...(resolvedSoftWarnPct !== undefined ? { softWarnPct: resolvedSoftWarnPct } : {}),
+    ...(resolvedTenantCaps ? { tenantCaps: resolvedTenantCaps } : {}),
     ids: {
       newReservationId: () => `res_dev_${crypto.randomUUID().replaceAll("-", "")}`,
     },
@@ -46,6 +62,7 @@ export async function startDevServer(options: {
         url,
         baggageHeader,
         trustBaggageHeaders,
+        autoThrottleOnSoftWarn,
         () => readBody(req),
       );
       send(res, outcome.status, outcome.body);
@@ -60,6 +77,7 @@ export async function startDevServer(options: {
   if (!address || typeof address === "string") throw new Error("dev server did not bind a port");
   return {
     port: address.port,
+    repo,
     close: () =>
       new Promise((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
@@ -73,6 +91,7 @@ async function routeDev(
   url: URL,
   baggageHeader: string | undefined,
   trustBaggageHeaders: boolean,
+  autoThrottleOnSoftWarn: boolean,
   read: () => Promise<string>,
 ): Promise<{ status: number; body: unknown }> {
   if (method === "GET" && url.pathname === "/health") {
@@ -94,7 +113,14 @@ async function routeDev(
     return { status: status.httpStatus, body: status.body };
   }
   if (method === "POST" && (url.pathname === "/v1/reserve" || url.pathname === "/v1/settle")) {
-    return writeDev(repo, url.pathname, await read(), baggageHeader, trustBaggageHeaders);
+    return writeDev(
+      repo,
+      url.pathname,
+      await read(),
+      baggageHeader,
+      trustBaggageHeaders,
+      autoThrottleOnSoftWarn,
+    );
   }
   return { status: 404, body: { error: "NOT_FOUND" } };
 }
@@ -105,6 +131,7 @@ async function writeDev(
   raw: string,
   baggageHeader: string | undefined,
   trustBaggageHeaders: boolean,
+  autoThrottleOnSoftWarn: boolean,
 ): Promise<{ status: number; body: unknown }> {
   const parsed: unknown = raw.length > 0 ? (JSON.parse(raw) as unknown) : {};
   if (pathname === "/v1/reserve") {
@@ -113,7 +140,23 @@ async function writeDev(
       return { status: 400, body: { error: "VALIDATION_ERROR", message: resolved.issue } };
     }
     const result = await repo.reserve(resolved.body);
-    return { status: result.httpStatus, body: result.ok ? publicReserve(result) : result.body };
+    if (!result.ok) {
+      return { status: result.httpStatus, body: result.body };
+    }
+    let effectiveResult: ReserveSuccess = result;
+    if (
+      autoThrottleOnSoftWarn &&
+      result.events.some((ev) => ev.detailType === "BudgetThresholdReached")
+    ) {
+      const cap = repo.debugState().caps.get(capMapKey(result.tenantId, result.period));
+      if (cap && cap.status === "ACTIVE") {
+        cap.status = "THROTTLED";
+      }
+      if (cap?.status === "THROTTLED") {
+        effectiveResult = { ...result, tenantStatus: "THROTTLED" };
+      }
+    }
+    return { status: result.httpStatus, body: publicReserve(effectiveResult) };
   }
   const settled = await repo.settle(parsed);
   const body = settled.ok
@@ -149,6 +192,7 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
 
 async function loadDevConfig(dir: string): Promise<{
   defaultHardCapMicroUsd?: number;
+  softWarnPct?: number;
   rateCard?: RateCard;
   tenantCaps?: Record<string, TenantCapSeed>;
 }> {
@@ -156,6 +200,7 @@ async function loadDevConfig(dir: string): Promise<{
     const raw = await readFile(path.join(dir, "meterhold.config.json"), "utf8");
     const parsed = JSON.parse(raw) as {
       defaultHardCapMicroUsd?: unknown;
+      softWarnPct?: unknown;
       rateCard?: RateCard;
       tenants?: Record<string, TenantCapSeed>;
     };
@@ -163,6 +208,7 @@ async function loadDevConfig(dir: string): Promise<{
       ...(typeof parsed.defaultHardCapMicroUsd === "number"
         ? { defaultHardCapMicroUsd: parsed.defaultHardCapMicroUsd }
         : {}),
+      ...(typeof parsed.softWarnPct === "number" ? { softWarnPct: parsed.softWarnPct } : {}),
       ...(parsed.rateCard ? { rateCard: parsed.rateCard } : {}),
       ...(parsed.tenants ? { tenantCaps: parsed.tenants } : {}),
     };
