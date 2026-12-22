@@ -126,9 +126,10 @@ def normalize_usage_dict(usage: Mapping[str, Any] | None, **kwargs: Any) -> dict
         if wire_key is None or isinstance(raw_val, bool):
             continue
         if isinstance(raw_val, int):
-            normalized[wire_key] = raw_val
-        elif isinstance(raw_val, float) and math.isfinite(raw_val):
-            normalized[wire_key] = int(raw_val)
+            if raw_val >= 0:
+                normalized[wire_key] = raw_val
+        elif isinstance(raw_val, float) and math.isfinite(raw_val) and raw_val >= 0:
+            normalized[wire_key] = math.ceil(raw_val)
     return normalized
 
 

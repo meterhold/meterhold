@@ -87,10 +87,16 @@ class KeepAliveHttpPool:
         headers: Mapping[str, str] | None = None,
         body: bytes | str | None = None,
         timeout_s: float = 3.0,
+        idempotent: bool | None = None,
     ) -> HttpResponse:
-        """Send an HTTP/HTTPS request, reusing idle sockets and retrying once on stale EOF/reset."""
+        """Send an HTTP/HTTPS request, reusing idle sockets and retrying idempotent calls once on stale EOF/reset."""
         origin, target = self._parse_url(url)
         body_bytes = body.encode("utf-8") if isinstance(body, str) else body
+        effective_idempotent = (
+            method.upper() in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE")
+            if idempotent is None
+            else bool(idempotent)
+        )
 
         req_headers: dict[str, str] = {}
         has_connection_header = False
@@ -107,7 +113,7 @@ class KeepAliveHttpPool:
             return self._send_once(origin, conn, method, target, body_bytes, req_headers)
         except _STALE_SOCKET_ERRORS as exc:
             self._safe_close(conn)
-            if not reused:
+            if not reused or not effective_idempotent:
                 raise self._map_transport_error(exc) from exc
         except (TimeoutError, socket.timeout, OSError, http.client.HTTPException) as exc:
             self._safe_close(conn)

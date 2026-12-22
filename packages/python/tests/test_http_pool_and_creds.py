@@ -180,15 +180,128 @@ class TestKeepAliveHttpPool(unittest.TestCase):
 
         server, base_url = _start_test_server(self, handler)
         with KeepAliveHttpPool(max_idle_per_origin=4) as pool:
-            first = pool.request("POST", f"{base_url}/v1/reserve", body=b"{}")
+            first = pool.request("POST", f"{base_url}/v1/settle", body=b"{}", idempotent=True)
             self.assertEqual(json.loads(first.body.decode("utf-8"))["attempt"], 1)
 
-            # Second call checks out the idle socket, hits DROP on attempt 2, and retries once on fresh socket (attempt 3).
-            second = pool.request("POST", f"{base_url}/v1/reserve", body=b"{}")
+            # Second idempotent call checks out the idle socket, hits DROP on attempt 2, and retries once on fresh socket (attempt 3).
+            second = pool.request("POST", f"{base_url}/v1/settle", body=b"{}", idempotent=True)
             self.assertEqual(json.loads(second.body.decode("utf-8"))["attempt"], 3)
 
         self.assertEqual(attempt, 3)
         self.assertEqual(server.accepted_count, 2)
+
+    def test_non_idempotent_post_does_not_retry_stale_socket_and_client_retry_policy(self) -> None:
+        # 1. Default GET retries stale reused socket once, while default POST (non-idempotent) and idempotent=False do NOT retry.
+        attempt = 0
+
+        def get_drop_handler(_req: BaseHTTPRequestHandler, _body: bytes) -> tuple[int, dict[str, str], bytes] | str:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 2:
+                return "DROP"
+            return 200, {"Content-Type": "application/json"}, json.dumps({"attempt": attempt}).encode("utf-8")
+
+        get_server, get_url = _start_test_server(self, get_drop_handler)
+        with KeepAliveHttpPool(max_idle_per_origin=4) as pool:
+            r1 = pool.request("GET", f"{get_url}/v1/tenants/acme/status")
+            self.assertEqual(json.loads(r1.body.decode("utf-8"))["attempt"], 1)
+            r2 = pool.request("GET", f"{get_url}/v1/tenants/acme/status")
+            self.assertEqual(json.loads(r2.body.decode("utf-8"))["attempt"], 3)
+        self.assertEqual(attempt, 3)
+        self.assertEqual(get_server.accepted_count, 2)
+
+        for explicit_flag in (None, False):
+            with self.subTest(idempotent=explicit_flag):
+                post_attempt = 0
+
+                def post_drop_handler(_req: BaseHTTPRequestHandler, _body: bytes) -> tuple[int, dict[str, str], bytes] | str:
+                    nonlocal post_attempt
+                    post_attempt += 1
+                    if post_attempt == 2:
+                        return "DROP"
+                    return 200, {"Content-Type": "application/json"}, b'{"ok":true}'
+
+                post_server, post_url = _start_test_server(self, post_drop_handler)
+                with KeepAliveHttpPool(max_idle_per_origin=4) as pool:
+                    first = pool.request("POST", f"{post_url}/v1/reserve", body=b"{}")
+                    self.assertEqual(first.status, 200)
+                    with self.assertRaises(MeterHoldUnavailableError):
+                        pool.request("POST", f"{post_url}/v1/reserve", body=b"{}", idempotent=explicit_flag)
+                self.assertEqual(post_attempt, 2)
+                self.assertEqual(post_server.accepted_count, 1)
+
+        # 2. MeterHoldClient.reserve() with idempotency_key retries stale socket; reserve() without idempotency_key does NOT; settle() retries.
+        reserve_payload = json.dumps(
+            {
+                "reservationId": "res_retry_1",
+                "tenantId": "acme",
+                "period": "2026-12",
+                "requestedModel": "gpt-5.2",
+                "approvedModel": "gpt-5.2",
+                "estMicroUsd": 1000,
+                "downgraded": False,
+                "expiresAt": "2026-12-22T15:05:00.000Z",
+                "idempotent": False,
+            }
+        ).encode("utf-8")
+        settle_payload = json.dumps(
+            {
+                "status": "SETTLED",
+                "idempotent": False,
+                "receipt": {
+                    "reservationId": "res_retry_1",
+                    "tenantId": "acme",
+                    "period": "2026-12",
+                    "requestedModel": "gpt-5.2",
+                    "approvedModel": "gpt-5.2",
+                    "actualMicroUsd": 500,
+                    "settledAt": "2026-12-22T15:01:00.000Z",
+                },
+            }
+        ).encode("utf-8")
+
+        # 2a. reserve() WITHOUT idempotency_key must NOT retry stale reused socket
+        no_idem_attempt = 0
+
+        def no_idem_handler(req: BaseHTTPRequestHandler, _body: bytes) -> tuple[int, dict[str, str], bytes] | str:
+            nonlocal no_idem_attempt
+            no_idem_attempt += 1
+            if no_idem_attempt == 2:
+                return "DROP"
+            return 200, {"Content-Type": "application/json"}, reserve_payload
+
+        _srv_a, url_a = _start_test_server(self, no_idem_handler)
+        with MeterHoldClient(url_a) as client:
+            client.reserve(tenant_id="acme", model="gpt-5.2", max_output_tokens=64)
+            with self.assertRaises(MeterHoldUnavailableError):
+                client.reserve(tenant_id="acme", model="gpt-5.2", max_output_tokens=64)
+        self.assertEqual(no_idem_attempt, 2)
+
+        # 2b. reserve() WITH idempotency_key retries stale reused socket once, and settle() retries stale reused socket once
+        idem_attempt = 0
+
+        def idem_handler(req: BaseHTTPRequestHandler, _body: bytes) -> tuple[int, dict[str, str], bytes] | str:
+            nonlocal idem_attempt
+            idem_attempt += 1
+            if idem_attempt in (2, 4):
+                return "DROP"
+            if req.path == "/v1/settle":
+                return 200, {"Content-Type": "application/json"}, settle_payload
+            return 200, {"Content-Type": "application/json"}, reserve_payload
+
+        _srv_b, url_b = _start_test_server(self, idem_handler)
+        with MeterHoldClient(url_b) as client:
+            client.reserve(tenant_id="acme", model="gpt-5.2", max_output_tokens=64)  # attempt 1 (seeds idle socket)
+            res = client.reserve(
+                tenant_id="acme",
+                model="gpt-5.2",
+                max_output_tokens=64,
+                idempotency_key="idem-safe-retry",
+            )  # attempt 2 DROP -> retries on fresh socket attempt 3
+            self.assertEqual(res.reservation_id, "res_retry_1")
+            rec = client.settle(reservation_id="res_retry_1", input_tokens=10, output_tokens=5)  # attempt 4 DROP -> retries attempt 5
+            self.assertEqual(rec.actual_micro_usd, 500)
+        self.assertEqual(idem_attempt, 5)
 
     def test_does_not_retry_when_fresh_socket_drops_immediately(self) -> None:
         attempt = 0
@@ -274,7 +387,7 @@ class TestKeepAliveHttpPool(unittest.TestCase):
 
                 from types import SimpleNamespace
 
-                # 1. Reused socket fails on its 2nd request -> retries once on fresh connection and succeeds!
+                # 1. Reused socket fails on its 2nd idempotent request -> retries once on fresh connection and succeeds!
                 with KeepAliveHttpPool(max_idle_per_origin=2) as pool:
                     def _create_reused(_origin: Any, _timeout_s: float) -> Any:
                         conn = FakeHttpsConn(fail_on_call=2 if len(created_conns) == 0 else None)
@@ -282,9 +395,9 @@ class TestKeepAliveHttpPool(unittest.TestCase):
                         return conn
 
                     with patch.object(pool, "_create_connection", side_effect=_create_reused):
-                        r1 = pool.request("POST", "https://gate.example/v1/reserve", body=b"{}")
+                        r1 = pool.request("POST", "https://gate.example/v1/settle", body=b"{}", idempotent=True)
                         self.assertEqual(r1.status, 200)
-                        r2 = pool.request("POST", "https://gate.example/v1/reserve", body=b"{}")
+                        r2 = pool.request("POST", "https://gate.example/v1/settle", body=b"{}", idempotent=True)
                         self.assertEqual(r2.status, 200)
 
                 self.assertEqual(len(created_conns), 2)
@@ -470,6 +583,48 @@ class TestAwsCredentialChain(unittest.TestCase):
         self.assertEqual(creds.access_key_id, "ASIA_ECS")
         self.assertEqual(captured_urls, ["http://169.254.170.2/v2/credentials/task-role-1"])
         self.assertEqual(captured_headers[0].get("Authorization"), "ecs-secret-token")
+
+    def test_container_credentials_default_five_minute_ttl_when_expiration_missing_or_empty(self) -> None:
+        for exp_field in (None, ""):
+            with self.subTest(expiration=exp_field):
+                now_box = [datetime(2026, 12, 21, 15, 0, 0, tzinfo=timezone.utc)]
+                fetch_count = 0
+
+                def handler(_req: BaseHTTPRequestHandler, _body: bytes) -> tuple[int, dict[str, str], bytes]:
+                    nonlocal fetch_count
+                    fetch_count += 1
+                    payload: dict[str, Any] = {
+                        "AccessKeyId": f"ASIA_NOEXP_{fetch_count}",
+                        "SecretAccessKey": f"SECRET_{fetch_count}",
+                        "Token": f"TOK_{fetch_count}",
+                    }
+                    if exp_field is not None:
+                        payload["Expiration"] = exp_field
+                    return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8")
+
+                _server, base_url = _start_test_server(self, handler)
+                with KeepAliveHttpPool() as pool:
+                    provider = resolve_aws_credentials_provider(
+                        None,
+                        environ={"AWS_CONTAINER_CREDENTIALS_FULL_URI": f"{base_url}/v1/credentials"},
+                        http_pool=pool,
+                        clock=lambda: now_box[0],
+                    )
+                    c1 = provider()
+                    self.assertEqual(c1.access_key_id, "ASIA_NOEXP_1")
+                    self.assertEqual(fetch_count, 1)
+
+                    # Still cached at t + 299s (< 5-minute default TTL)
+                    now_box[0] = now_box[0] + timedelta(seconds=299)
+                    c2 = provider()
+                    self.assertEqual(c2.access_key_id, "ASIA_NOEXP_1")
+                    self.assertEqual(fetch_count, 1)
+
+                    # Refreshes at t + 300s
+                    now_box[0] = now_box[0] + timedelta(seconds=1)
+                    c3 = provider()
+                    self.assertEqual(c3.access_key_id, "ASIA_NOEXP_2")
+                    self.assertEqual(fetch_count, 2)
 
     def test_cached_botocore_session_reused_across_requests_with_rotating_frozen_creds(self) -> None:
         session_creations = 0

@@ -71,9 +71,12 @@ def salvage_reserve_body(
     else:
         model = req_model
 
+    salvage_idem = error.body.get("salvageIdempotencyKey")
     raw_idem = wire_req.get("idempotencyKey")
     idempotency_key: str | None = None
-    if isinstance(raw_idem, str):
+    if isinstance(salvage_idem, str) and len(salvage_idem) > 0:
+        idempotency_key = salvage_idem
+    elif isinstance(raw_idem, str):
         max_prefix = _IDEMPOTENCY_LIMIT - len(_SALVAGE_SUFFIX)
         idempotency_key = f"{raw_idem[:max_prefix]}{_SALVAGE_SUFFIX}"
 
@@ -421,7 +424,7 @@ class MeterHoldClient:
         path = f"/v1/tenants/{encoded_tenant}/status"
         if period is not None:
             path = f"{path}?{urllib.parse.urlencode({'period': period})}"
-        payload = self._http_json("GET", path, body=None)
+        payload = self._http_json("GET", path, body=None, idempotent=True)
         return TenantStatusResponse(payload)
 
     def reserve(
@@ -454,7 +457,14 @@ class MeterHoldClient:
             raw = self._invoke_object_transport(lambda: reserve_fn(transport_body))
             return ReserveResponse(raw)
 
-        payload = self._http_json("POST", "/v1/reserve", body=wire_body, extra_headers=headers)
+        payload = self._http_json(
+            "POST",
+            "/v1/reserve",
+            body=wire_body,
+            extra_headers=headers,
+            idempotent=isinstance(wire_body.get("idempotencyKey"), str)
+            and len(wire_body["idempotencyKey"]) > 0,
+        )
         return ReserveResponse(payload)
 
     def settle(self, body: Mapping[str, Any] | None = None, /, **kwargs: Any) -> SettlementReceipt:
@@ -476,7 +486,7 @@ class MeterHoldClient:
             receipt_obj = raw["receipt"] if isinstance(raw.get("receipt"), Mapping) else raw
             return SettlementReceipt(receipt_obj)
 
-        payload = self._http_json("POST", "/v1/settle", body=wire_body)
+        payload = self._http_json("POST", "/v1/settle", body=wire_body, idempotent=True)
         receipt_data = payload["receipt"] if isinstance(payload.get("receipt"), Mapping) else payload
         return SettlementReceipt(receipt_data)
 
@@ -577,16 +587,16 @@ class MeterHoldClient:
 
         try:
             result = fn(view)
-            output, usage = _extract_cap_fn_output_and_usage(result)
-            receipt = view.lease.settle(usage)
-            view.receipt = receipt
-            return CapResult(output=output, receipt=receipt)
         except BaseException:
             try:
                 view.lease.cancel()
             except Exception:
                 pass
             raise
+        output, usage = _extract_cap_fn_output_and_usage(result)
+        receipt = view.lease.settle(usage)
+        view.receipt = receipt
+        return CapResult(output=output, receipt=receipt)
 
     def open_tranche(
         self,
@@ -647,23 +657,6 @@ class MeterHoldClient:
 
         try:
             value = callback()
-            charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
-            settle_body: dict[str, Any] = {
-                "reservationId": reserved["reservationId"],
-                "actualMicroUsd": charged,
-                "outcome": "COMPLETED",
-            }
-            if receipt_summary is not None:
-                settle_body["receiptSummary"] = receipt_summary
-            receipt = self.settle(settle_body)
-            return HoldActionResult(
-                {
-                    "decision": "HELD",
-                    "value": value,
-                    "receipt": receipt,
-                    "chargedMicroUsd": charged,
-                }
-            )
         except BaseException:
             outcome = "FAILED_RETRYABLE" if retryable else "CANCELLED"
             try:
@@ -677,6 +670,27 @@ class MeterHoldClient:
             except Exception:
                 pass
             raise
+
+        charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
+        settle_body: dict[str, Any] = {
+            "reservationId": reserved["reservationId"],
+            "actualMicroUsd": charged,
+            "outcome": "COMPLETED",
+        }
+        if receipt_summary is not None:
+            settle_body["receiptSummary"] = receipt_summary
+        try:
+            receipt = self.settle(settle_body)
+        except MeterHoldUnavailableError:
+            receipt = self.settle(settle_body)
+        return HoldActionResult(
+            {
+                "decision": "HELD",
+                "value": value,
+                "receipt": receipt,
+                "chargedMicroUsd": charged,
+            }
+        )
 
     def _reserved_view(
         self,
@@ -811,6 +825,7 @@ class MeterHoldClient:
         *,
         body: Mapping[str, Any] | None,
         extra_headers: Mapping[str, str] | None = None,
+        idempotent: bool | None = None,
     ) -> dict[str, Any]:
         url, req_headers, serialized = self._prepare_signed_request(
             method, path, body, extra_headers=extra_headers
@@ -835,6 +850,7 @@ class MeterHoldClient:
             headers=req_headers,
             body=serialized.encode("utf-8") if serialized is not None else None,
             timeout_s=self._timeout_s,
+            idempotent=idempotent,
         )
         return _parse_json_response(resp.status, resp.body)
 
@@ -1102,16 +1118,16 @@ class AsyncMeterHoldClient:
         try:
             maybe_coro = fn(view)
             result = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
-            output, usage = _extract_cap_fn_output_and_usage(result)
-            receipt = await view.lease.settle(usage)
-            view.receipt = receipt
-            return CapResult(output=output, receipt=receipt)
         except BaseException:
             try:
                 await view.lease.cancel()
             except Exception:
                 pass
             raise
+        output, usage = _extract_cap_fn_output_and_usage(result)
+        receipt = await view.lease.settle(usage)
+        view.receipt = receipt
+        return CapResult(output=output, receipt=receipt)
 
     async def ahold_action(
         self,
@@ -1152,23 +1168,6 @@ class AsyncMeterHoldClient:
         try:
             maybe_coro = callback()
             value: T = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
-            charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
-            settle_body: dict[str, Any] = {
-                "reservationId": reserved["reservationId"],
-                "actualMicroUsd": charged,
-                "outcome": "COMPLETED",
-            }
-            if receipt_summary is not None:
-                settle_body["receiptSummary"] = receipt_summary
-            receipt = await self.settle(settle_body)
-            return HoldActionResult(
-                {
-                    "decision": "HELD",
-                    "value": value,
-                    "receipt": receipt,
-                    "chargedMicroUsd": charged,
-                }
-            )
         except BaseException:
             outcome = "FAILED_RETRYABLE" if retryable else "CANCELLED"
             try:
@@ -1182,6 +1181,27 @@ class AsyncMeterHoldClient:
             except Exception:
                 pass
             raise
+
+        charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
+        settle_body: dict[str, Any] = {
+            "reservationId": reserved["reservationId"],
+            "actualMicroUsd": charged,
+            "outcome": "COMPLETED",
+        }
+        if receipt_summary is not None:
+            settle_body["receiptSummary"] = receipt_summary
+        try:
+            receipt = await self.settle(settle_body)
+        except MeterHoldUnavailableError:
+            receipt = await self.settle(settle_body)
+        return HoldActionResult(
+            {
+                "decision": "HELD",
+                "value": value,
+                "receipt": receipt,
+                "chargedMicroUsd": charged,
+            }
+        )
 
     hold_action = ahold_action
 

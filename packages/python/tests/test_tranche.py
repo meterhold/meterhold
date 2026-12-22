@@ -540,14 +540,41 @@ class TestRunTrancheSync(unittest.TestCase):
             self.assertEqual(unk_err.exception.status, 400)
             self.assertEqual(len(backend.reserves), 0)
 
-            # Unknown model WITH est_micro_usd reserves, but settling without actual_micro_usd raises
-            # UNKNOWN_MODEL *after* releasing in-flight hold state so capacity does not leak!
-            view = tranche.open_governed_lease(model="mystery-99b", est_micro_usd=90_000, max_output_tokens=100)
+            # Unknown model WITH est_micro_usd reserves; token-only settle raises 400 UNKNOWN_MODEL
+            # WITHOUT releasing the sub-lease so close() raises TRANCHE_BUSY and retrying with actualMicroUsd succeeds!
+            transport_client = MeterHoldClient(transport=tranche.as_transport())
+            reserved_unk = transport_client.reserve(
+                tenant_id="acme",
+                model="mystery-99b",
+                est_micro_usd=90_000,
+                max_output_tokens=100,
+            )
             with self.assertRaises(MeterHoldDeniedError) as settle_unk:
-                view.lease.settle(input_tokens=100, output_tokens=50)
+                transport_client.settle(
+                    reservation_id=reserved_unk.reservation_id,
+                    outcome="COMPLETED",
+                    input_tokens=100,
+                    output_tokens=50,
+                )
             self.assertEqual(settle_unk.exception.code, "UNKNOWN_MODEL")
+            self.assertEqual(settle_unk.exception.status, 400)
 
-            # Prove the 90_000 in-flight hold was released: another 80_000 step within the 100_000 cap succeeds!
+            # Sub-lease remains open -> close() MUST fail with 409 TRANCHE_BUSY without settling block
+            with self.assertRaises(MeterHoldDeniedError) as busy_err:
+                tranche.close()
+            self.assertEqual(busy_err.exception.code, "TRANCHE_BUSY")
+            self.assertEqual(busy_err.exception.status, 409)
+            self.assertEqual(busy_err.exception.body.get("inFlightSteps"), 1)
+            self.assertEqual(len(backend.settles), 0)
+
+            # Retrying settle with explicit actual_micro_usd succeeds and records the spend!
+            unk_receipt = transport_client.settle(
+                reservation_id=reserved_unk.reservation_id,
+                outcome="COMPLETED",
+                actual_micro_usd=4_000,
+            )
+            self.assertEqual(unk_receipt.actual_micro_usd, 4_000)
+
             res = tranche.with_step(
                 {"model": "client-custom", "est_micro_usd": 80_000},
                 lambda _v: {"output": "ok", "input_tokens": 1_000, "output_tokens": 500},
@@ -561,7 +588,7 @@ class TestRunTrancheSync(unittest.TestCase):
             self.assertEqual(res2.output, "ok2")
 
         self.assertEqual(len(tranche.receipts), 1)
-        self.assertEqual(tranche.receipts[0].actual_micro_usd, 3_000)
+        self.assertEqual(tranche.receipts[0].actual_micro_usd, 7_000)
 
     def test_budget_exceeded_block_shrink_retry_and_throttled_or_tight_cap_downgrade(self) -> None:
         # Tenant has only 80_000 micro-USD left (< default 250_000 tranche block), and status is THROTTLED
@@ -1048,6 +1075,279 @@ class TestRunTrancheSync(unittest.TestCase):
                 },
             )
 
+    def test_close_during_in_flight_step_raises_tranche_busy_and_subsequent_settle_after_close_raises_closed(
+        self,
+    ) -> None:
+        backend = FakeLedgerBackend()
+        client = MeterHoldClient(transport=backend)
+        tranche = client.open_tranche(
+            tenant_id="acme",
+            run_id="r-busy-sync",
+            run_hard_cap_micro_usd=50_000,
+            tranche_micro_usd=50_000,
+            max_unflushed_micro_usd=50_000,
+        )
+
+        step_entered = threading.Event()
+        release_step = threading.Event()
+        step_result: dict[str, Any] = {}
+
+        def _worker() -> None:
+            def _fn(_view: Any) -> dict[str, Any]:
+                step_entered.set()
+                release_step.wait(timeout=5.0)
+                return {"output": "sync-real-work", "actual_micro_usd": 7_500}
+
+            step_result["res"] = tranche.with_step(
+                {"model": "gpt-5.2", "est_micro_usd": 10_000, "max_output_tokens": 200},
+                _fn,
+            )
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        self.assertTrue(step_entered.wait(timeout=5.0))
+
+        # close() while step is in flight MUST raise 409 TRANCHE_BUSY without settling open blocks or marking closing
+        with self.assertRaises(MeterHoldDeniedError) as busy_ctx:
+            tranche.close()
+        self.assertEqual(busy_ctx.exception.code, "TRANCHE_BUSY")
+        self.assertEqual(busy_ctx.exception.status, 409)
+        self.assertEqual(
+            busy_ctx.exception.body,
+            {
+                "error": "TRANCHE_BUSY",
+                "tenantId": "acme",
+                "runId": "r-busy-sync",
+                "inFlightSteps": 1,
+            },
+        )
+        self.assertEqual(len(backend.settles), 0)
+
+        # Let step finish; close() now succeeds and records real spend
+        release_step.set()
+        t.join(timeout=5.0)
+        self.assertEqual(step_result["res"].output, "sync-real-work")
+
+        receipts = tranche.close()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].actual_micro_usd, 7_500)
+        self.assertEqual(backend.tenant_spent["acme"], 7_500)
+
+        # Settling a non-cached reservation after close() raises 409 TRANCHE_CLOSED
+        transport_client = MeterHoldClient(transport=tranche.as_transport())
+        with self.assertRaises(MeterHoldDeniedError) as closed_settle_ctx:
+            transport_client.settle(reservation_id="tranche_sub_999", outcome="COMPLETED", actual_micro_usd=100)
+        self.assertEqual(closed_settle_ctx.exception.code, "TRANCHE_CLOSED")
+        self.assertEqual(closed_settle_ctx.exception.status, 409)
+
+    def test_nonce_correlated_transport_salvage_ticket_cannot_be_stolen_by_unrelated_small_reserve(self) -> None:
+        backend = FakeLedgerBackend()
+        client = MeterHoldClient(transport=backend)
+        fp = hash_step("loop_tool", {"q": "repeat"})
+
+        tranche = client.open_tranche(
+            tenant_id="acme",
+            run_id="r-salvage-nonce",
+            run_hard_cap_micro_usd=500_000,
+        )
+        transport = tranche.as_transport()
+        tranche_client = MeterHoldClient(transport=transport)
+
+        # Seed 2 identical fingerprints so 3rd triggers LOOP_DETECTED
+        for _ in range(2):
+            tranche_client.with_cap(
+                {"tenant_id": "acme", "model": "gpt-5.2", "step_fingerprint": fp, "max_output_tokens": 128},
+                lambda _v: {"output": "ok", "input_tokens": 100, "output_tokens": 20},
+            )
+
+        # Trigger loop denial via transport.reserve (simulating MeterHoldClient's first reserve attempt)
+        denial = transport.reserve(
+            {
+                "tenantId": "acme",
+                "model": "gpt-5.2",
+                "stepFingerprint": fp,
+                "maxOutputTokens": 2048,
+                "onLoopOrRunCap": "salvage-final-answer",
+            }
+        )
+        self.assertFalse(denial["ok"])
+        self.assertEqual(denial["code"], "LOOP_DETECTED")
+        salvage_key = denial["body"].get("salvageIdempotencyKey")
+        self.assertIsInstance(salvage_key, str)
+        self.assertTrue(salvage_key.startswith("mh_salvage_"))
+
+        # Unrelated small call WITHOUT that exact idempotencyKey MUST NOT steal the salvage ticket!
+        unrelated = transport.reserve(
+            {
+                "tenantId": "acme",
+                "model": "gpt-5.2-mini",
+                "maxOutputTokens": 256,
+            }
+        )
+        self.assertTrue(unrelated["ok"])
+        self.assertFalse(unrelated["value"]["downgraded"])
+        transport.settle(
+            {
+                "reservationId": unrelated["value"]["reservationId"],
+                "outcome": "COMPLETED",
+                "inputTokens": 50,
+                "outputTokens": 10,
+            }
+        )
+
+        # Unrelated small call WITH a different idempotencyKey also MUST NOT steal the salvage ticket!
+        wrong_key = transport.reserve(
+            {
+                "tenantId": "acme",
+                "model": "gpt-5.2-mini",
+                "maxOutputTokens": 256,
+                "idempotencyKey": "not-the-salvage-nonce",
+            }
+        )
+        self.assertTrue(wrong_key["ok"])
+        self.assertFalse(wrong_key["value"]["downgraded"])
+        transport.settle(
+            {
+                "reservationId": wrong_key["value"]["reservationId"],
+                "outcome": "COMPLETED",
+                "inputTokens": 50,
+                "outputTokens": 10,
+            }
+        )
+
+        # Now the genuine salvage retry carrying the exact salvageIdempotencyKey consumes the ticket!
+        genuine = transport.reserve(
+            {
+                "tenantId": "acme",
+                "model": "gpt-5.2-mini",
+                "maxOutputTokens": 512,
+                "idempotencyKey": salvage_key,
+            }
+        )
+        self.assertTrue(genuine["ok"])
+        self.assertTrue(genuine["value"]["downgraded"])
+        transport.settle(
+            {
+                "reservationId": genuine["value"]["reservationId"],
+                "outcome": "COMPLETED",
+                "inputTokens": 100,
+                "outputTokens": 40,
+            }
+        )
+
+        tranche.close()
+        summary = json.loads(backend.settles[-1]["receiptSummary"])
+        self.assertTrue(summary["salvaged"])
+
+    def test_omitted_usage_charges_est_micro_usd_fractional_tokens_ceil_and_no_cancel_after_step_succeeds(
+        self,
+    ) -> None:
+        backend = FakeLedgerBackend()
+        client = MeterHoldClient(transport=backend)
+
+        with client.tranche(
+            tenant_id="acme",
+            run_id="r-omitted-and-ceil",
+            run_hard_cap_micro_usd=200_000,
+            tranche_micro_usd=200_000,
+        ) as tranche:
+            # 1. Omitted usage on LLM step charges reserved est_micro_usd
+            omitted = tranche.with_step(
+                {"model": "gpt-5.2", "est_micro_usd": 5_000, "max_output_tokens": 200},
+                lambda _v: {"output": "no-usage"},
+            )
+            self.assertEqual(omitted.receipt.actual_micro_usd, 5_000)
+
+            # 2. Explicit zero tokens bills 0
+            zero_tok = tranche.with_step(
+                {"model": "gpt-5.2", "est_micro_usd": 5_000, "max_output_tokens": 200},
+                lambda _v: {"output": "zero-tok", "input_tokens": 0, "output_tokens": 0},
+            )
+            self.assertEqual(zero_tok.receipt.actual_micro_usd, 0)
+
+            # 3. Explicit actual_micro_usd=0 bills 0
+            zero_actual = tranche.with_step(
+                {"model": "gpt-5.2", "est_micro_usd": 5_000, "max_output_tokens": 200},
+                lambda _v: {"output": "zero-actual", "actual_micro_usd": 0},
+            )
+            self.assertEqual(zero_actual.receipt.actual_micro_usd, 0)
+
+            # 4. Fractional tokens are ceiled (10.1 -> 11) rather than truncated
+            ceil_step = tranche.with_step(
+                {"model": "gpt-5.2", "estimated_input_tokens": 10.1, "max_output_tokens": 20.1},
+                lambda _v: {"output": "ceil", "input_tokens": 10.1, "output_tokens": 20.1},
+            )
+            expected_ceil_cost = _quote_from_default_card("gpt-5.2", input_tokens=11, output_tokens=21)
+            self.assertEqual(ceil_step.receipt.actual_micro_usd, expected_ceil_cost)
+
+        self.assertEqual(backend.tenant_spent["acme"], 5_000 + expected_ceil_cost)
+
+        # 5. with_step and hold_action NEVER issue CANCELLED when fn() succeeds and settle() fails
+        step_backend = FakeLedgerBackend()
+        step_client = MeterHoldClient(transport=step_backend)
+        step_tranche = step_client.open_tranche(
+            tenant_id="acme",
+            run_id="r-step-no-cancel",
+            run_hard_cap_micro_usd=50_000,
+        )
+        captured_sub_id = ""
+
+        def _capture_id(v: Any) -> dict[str, Any]:
+            nonlocal captured_sub_id
+            captured_sub_id = v.reservation_id
+            return {"output": "completed", "input_tokens": 100, "output_tokens": 50}
+
+        with self.assertRaises(MeterHoldDeniedError) as step_unk:
+            step_tranche.with_step(
+                {"model": "unlisted-model-v1", "est_micro_usd": 5_000, "max_output_tokens": 100},
+                _capture_id,
+            )
+        self.assertEqual(step_unk.exception.code, "UNKNOWN_MODEL")
+        # Sub-lease was NOT cancelled (still open -> close() raises TRANCHE_BUSY!)
+        with self.assertRaises(MeterHoldDeniedError) as busy_after_step:
+            step_tranche.close()
+        self.assertEqual(busy_after_step.exception.code, "TRANCHE_BUSY")
+        # Retry explicit settle and close cleanly
+        MeterHoldClient(transport=step_tranche.as_transport()).settle(
+            reservation_id=captured_sub_id,
+            outcome="COMPLETED",
+            actual_micro_usd=4_200,
+        )
+        self.assertEqual(step_tranche.close()[0].actual_micro_usd, 4_200)
+
+        # 6. hold_action: fn() succeeds, opportunistic checkpoint settle fails with 400 VALIDATION_ERROR -> NEVER sends CANCELLED!
+        action_backend = FakeLedgerBackend()
+        action_settles: list[dict[str, Any]] = []
+        fail_first = True
+
+        class FailFirstActionSettle:
+            def reserve(self, body: dict[str, Any]) -> dict[str, Any]:
+                return action_backend.reserve(body)
+
+            def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                nonlocal fail_first
+                action_settles.append(dict(body))
+                if fail_first:
+                    fail_first = False
+                    return {"ok": False, "code": "VALIDATION_ERROR", "status": 400, "body": {"error": "VALIDATION_ERROR"}}
+                return action_backend.settle(body)
+
+        act_tranche = MeterHoldClient(transport=FailFirstActionSettle()).open_tranche(
+            tenant_id="acme",
+            run_id="r-act-no-cancel",
+            run_hard_cap_micro_usd=50_000,
+            tranche_micro_usd=20_000,
+            max_unflushed_micro_usd=5_000,
+        )
+        with self.assertRaises(MeterHoldDeniedError) as act_err:
+            act_tranche.hold_action(
+                {"action": "exa.search", "est_micro_usd": 8_000, "actual_micro_usd": 7_000},
+                lambda: "paid",
+            )
+        self.assertEqual(act_err.exception.code, "VALIDATION_ERROR")
+        self.assertEqual([s["outcome"] for s in action_settles], ["COMPLETED"])
+        self.assertEqual(act_tranche.close()[0].actual_micro_usd, 7_000)
+
 
 class TestAsyncRunTranche(unittest.IsolatedAsyncioTestCase):
     async def test_async_gather_single_flight_reserve_concurrent_io_and_as_async_transport(self) -> None:
@@ -1207,6 +1507,81 @@ class TestAsyncRunTranche(unittest.IsolatedAsyncioTestCase):
         areceipts = await atranche.aclose()
         self.assertEqual(len(areceipts), 1)
         self.assertEqual(areceipts[0].actual_micro_usd, 25_000)
+
+    async def test_async_aclose_during_in_flight_step_raises_tranche_busy_and_no_cancel_after_success(
+        self,
+    ) -> None:
+        backend = FakeLedgerBackend()
+        async_client = AsyncMeterHoldClient(async_transport=backend.async_transport())
+        atranche = await async_client.aopen_tranche(
+            tenant_id="acme",
+            run_id="r-busy-async",
+            run_hard_cap_micro_usd=50_000,
+            tranche_micro_usd=50_000,
+            max_unflushed_micro_usd=50_000,
+        )
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_step(_view: Any) -> dict[str, Any]:
+            entered.set()
+            await release.wait()
+            return {"output": "async-real-work", "actual_micro_usd": 6_400}
+
+        task = asyncio.create_task(
+            atranche.with_step(
+                {"model": "gpt-5.2", "est_micro_usd": 10_000, "max_output_tokens": 200},
+                _slow_step,
+            )
+        )
+        await entered.wait()
+
+        with self.assertRaises(MeterHoldDeniedError) as busy_ctx:
+            await atranche.aclose()
+        self.assertEqual(busy_ctx.exception.code, "TRANCHE_BUSY")
+        self.assertEqual(busy_ctx.exception.status, 409)
+        self.assertEqual(busy_ctx.exception.body.get("inFlightSteps"), 1)
+        self.assertEqual(len(backend.settles), 0)
+
+        release.set()
+        step_res = await task
+        self.assertEqual(step_res.output, "async-real-work")
+
+        receipts = await atranche.aclose()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].actual_micro_usd, 6_400)
+        self.assertEqual(backend.tenant_spent["acme"], 6_400)
+
+        # Async with_step does not cancel when settle throws UNKNOWN_MODEL
+        unk_backend = FakeLedgerBackend()
+        unk_tranche = await AsyncMeterHoldClient(async_transport=unk_backend.async_transport()).aopen_tranche(
+            tenant_id="acme",
+            run_id="r-async-no-cancel",
+            run_hard_cap_micro_usd=50_000,
+        )
+        captured_id = ""
+
+        async def _fn_unk(v: Any) -> dict[str, Any]:
+            nonlocal captured_id
+            captured_id = v.reservation_id
+            return {"output": "done", "input_tokens": 100, "output_tokens": 20}
+
+        with self.assertRaises(MeterHoldDeniedError) as unk_ctx:
+            await unk_tranche.with_step(
+                {"model": "unlisted-async-model", "est_micro_usd": 5_000, "max_output_tokens": 100},
+                _fn_unk,
+            )
+        self.assertEqual(unk_ctx.exception.code, "UNKNOWN_MODEL")
+        with self.assertRaises(MeterHoldDeniedError) as still_busy:
+            await unk_tranche.aclose()
+        self.assertEqual(still_busy.exception.code, "TRANCHE_BUSY")
+        await AsyncMeterHoldClient(async_transport=unk_tranche.as_async_transport()).settle(
+            reservation_id=captured_id,
+            outcome="COMPLETED",
+            actual_micro_usd=3_100,
+        )
+        self.assertEqual((await unk_tranche.aclose())[0].actual_micro_usd, 3_100)
 
 
 if __name__ == "__main__":

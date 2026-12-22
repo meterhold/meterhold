@@ -181,7 +181,7 @@ class _WrappedBedrockRuntime(_AttributeProxy):
             wrapped_resp["stream"] = _ManagedSyncStream(resp["stream"], view.lease, tracker)
             return wrapped_resp
 
-        view.lease.settle({})
+        view.lease.settle({"inputTokens": gov.estimated_input_tokens})
         return resp
 
 

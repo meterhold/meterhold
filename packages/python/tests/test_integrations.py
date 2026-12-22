@@ -1615,11 +1615,45 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         self.assertIsNone(last_br_call["toolConfig"])
         self.assertEqual(last_br_call["inferenceConfig"], {"maxTokens": 512, "temperature": 0.2})
 
+        # Non-stream fallback on Bedrock converse_stream settles with estimated_input_tokens instead of {}
+        class NonStreamBedrock:
+            def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+                return {"unexpected": True}
+
+        fallback_backend = RecordingGateBackend()
+        fallback_br = wrap_bedrock(NonStreamBedrock(), MeterHoldClient(transport=fallback_backend), tenant_id="acme")
+        fallback_msgs = [{"role": "user", "content": [{"text": "fallback input tokens"}]}]
+        non_stream_resp = fallback_br.converse_stream(modelId="amazon.nova-pro", messages=fallback_msgs)
+        self.assertEqual(non_stream_resp, {"unexpected": True})
+        self.assertEqual(
+            fallback_backend.settles[-1],
+            {
+                "reservationId": "res_1",
+                "outcome": "COMPLETED",
+                "inputTokens": estimate_tokens([fallback_msgs]),
+            },
+        )
+
     def test_partial_stream_disconnect_and_mid_stream_error_policies(self) -> None:
         gate_backend = RecordingGateBackend()
         mh = MeterHoldClient(transport=gate_backend)
 
-        # Case 1: Error BEFORE any content chunk is yielded (even after metadata-only message_start!) -> CANCELLED
+        # Case 1a: Pre-first-event error (zero events, zero observed usage) -> CANCELLED ($0)
+        raw_anth_err_zero = FakeSyncAnthropic(
+            stream_factory=lambda _c: FakeSyncStream([], error_after=0)
+        )
+        anth_zero = wrap_anthropic(raw_anth_err_zero, mh, tenant_id="acme")
+        with self.assertRaises(ConnectionError):
+            list(
+                anth_zero.messages.create(
+                    model="claude-sonnet-4-5",
+                    messages=[{"role": "user", "content": "fail before any event"}],
+                    stream=True,
+                )
+            )
+        self.assertEqual(gate_backend.settles[-1], {"reservationId": "res_1", "outcome": "CANCELLED"})
+
+        # Case 1b: Error AFTER Anthropic message_start (observed input_tokens, zero text deltas) -> COMPLETED with inputTokens & outputTokens=0
         raw_anth_err_early = FakeSyncAnthropic(
             stream_factory=lambda _c: FakeSyncStream(
                 [
@@ -1636,11 +1670,14 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
             list(
                 anth_early.messages.create(
                     model="claude-sonnet-4-5",
-                    messages=[{"role": "user", "content": "fail before content"}],
+                    messages=[{"role": "user", "content": "fail after message_start"}],
                     stream=True,
                 )
             )
-        self.assertEqual(gate_backend.settles[-1], {"reservationId": "res_1", "outcome": "CANCELLED"})
+        self.assertEqual(
+            gate_backend.settles[-1],
+            {"reservationId": "res_2", "outcome": "COMPLETED", "inputTokens": 100, "outputTokens": 0},
+        )
 
         # Case 2: Mid-stream error AFTER >= 1 content chunk yielded -> COMPLETED with partial usage
         raw_anth_err_mid = FakeSyncAnthropic(
@@ -1677,7 +1714,7 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         self.assertEqual(
             gate_backend.settles[-1],
             {
-                "reservationId": "res_2",
+                "reservationId": "res_3",
                 "outcome": "COMPLETED",
                 "inputTokens": 120,
                 "cacheReadTokens": 40,
@@ -1705,7 +1742,7 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         self.assertEqual(
             gate_backend.settles[-1],
             {
-                "reservationId": "res_3",
+                "reservationId": "res_4",
                 "outcome": "COMPLETED",
                 "inputTokens": expected_est_in,
                 "outputTokens": math.ceil(10 / 4),
@@ -1732,7 +1769,7 @@ class TestContextAndProviderWrappersSync(unittest.TestCase):
         self.assertEqual(
             gate_backend.settles[-1],
             {
-                "reservationId": "res_4",
+                "reservationId": "res_5",
                 "outcome": "COMPLETED",
                 "inputTokens": estimate_tokens([br_msgs]),
                 "outputTokens": 3,

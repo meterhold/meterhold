@@ -659,6 +659,7 @@ class _InFlightSubLease:
 
 @dataclass(frozen=True)
 class _PendingTransportSalvageTicket:
+    salvage_idempotency_key: str
     allow: bool
     trigger_error: MeterHoldDeniedError
     original_requested_model: str
@@ -739,6 +740,7 @@ class _TrancheCore:
         self._downgraded_steps = 0
         self._salvaged = False
         self._salvage_attempted = False
+        self._salvage_nonce = 0
         self._pending_transport_salvages: list[_PendingTransportSalvageTicket] = []
         self._closing = False
 
@@ -768,6 +770,17 @@ class _TrancheCore:
         yield from self._flush_eligible_open_blocks()
 
     def close(self) -> Generator[_IoCmd, Any, list[SettlementReceipt]]:
+        if self._in_flight_steps > 0:
+            raise MeterHoldDeniedError(
+                "TRANCHE_BUSY",
+                409,
+                {
+                    "error": "TRANCHE_BUSY",
+                    "tenantId": self.config.tenant_id,
+                    "runId": self.config.run_id,
+                    "inFlightSteps": self._in_flight_steps,
+                },
+            )
         self._closing = True
         unsettled = [b for b in self._blocks if not b.settled]
         if unsettled:
@@ -801,54 +814,55 @@ class _TrancheCore:
 
         request = normalize_wire_dict(raw_request)
 
-        if not allow_inline_salvage and self._pending_transport_salvages:
-            max_out_val = request.get("maxOutputTokens", 513)
-            is_salvage_retry_shape = (
-                "onLoopOrRunCap" not in request
-                and "stepFingerprint" not in request
-                and "runId" not in request
-                and (_is_finite_number(max_out_val) and int(max_out_val) <= 512)
-            )
-            if is_salvage_retry_shape:
-                requested_salvage_model = str(request.get("model") or "")
-                match_idx = next(
-                    (
-                        i
-                        for i, t in enumerate(self._pending_transport_salvages)
-                        if t.expected_salvage_model == requested_salvage_model
+        req_idem_key = request.get("idempotencyKey")
+        if (
+            not allow_inline_salvage
+            and self._pending_transport_salvages
+            and isinstance(req_idem_key, str)
+            and len(req_idem_key) > 0
+        ):
+            requested_salvage_model = str(request.get("model") or "")
+            match_idx = next(
+                (
+                    i
+                    for i, t in enumerate(self._pending_transport_salvages)
+                    if t.salvage_idempotency_key == req_idem_key
+                    and (
+                        t.expected_salvage_model == requested_salvage_model
                         or t.original_requested_model == requested_salvage_model
-                    ),
-                    -1,
+                    )
+                ),
+                -1,
+            )
+            if match_idx >= 0:
+                ticket = self._pending_transport_salvages.pop(match_idx)
+                if not ticket.allow:
+                    raise ticket.trigger_error
+                salvage_model = ticket.expected_salvage_model
+                max_tok_raw = (
+                    request["maxOutputTokens"]
+                    if "maxOutputTokens" in request
+                    else request.get("maxTokens", 512)
                 )
-                if match_idx >= 0:
-                    ticket = self._pending_transport_salvages.pop(match_idx)
-                    if not ticket.allow:
-                        raise ticket.trigger_error
-                    salvage_model = ticket.expected_salvage_model
-                    max_tok_raw = (
-                        request["maxOutputTokens"]
-                        if "maxOutputTokens" in request
-                        else request.get("maxTokens", 512)
+                tokens = _SdkTokenCounts(
+                    input=_finite_non_neg_int(request.get("estimatedInputTokens")) or 0,
+                    output=_finite_non_neg_int(max_tok_raw) or 0,
+                    cache_read=_finite_non_neg_int(request.get("cacheReadTokens")) or 0,
+                    cache_write=_finite_non_neg_int(request.get("cacheWriteTokens")) or 0,
+                    reasoning=_finite_non_neg_int(request.get("reasoningTokens")) or 0,
+                )
+                entry = lookup_sdk_rate(self._rate_card, salvage_model)
+                fb = None if entry is None else _ResolvedFallback(model=salvage_model, entry=entry)
+                return (
+                    yield from self._acquire_salvage_sub_lease(
+                        request,
+                        ticket.original_requested_model,
+                        entry,
+                        fb,
+                        tokens,
+                        ticket.trigger_error,
                     )
-                    tokens = _SdkTokenCounts(
-                        input=int(request.get("estimatedInputTokens", 0)),
-                        output=int(max_tok_raw),
-                        cache_read=int(request.get("cacheReadTokens", 0)),
-                        cache_write=int(request.get("cacheWriteTokens", 0)),
-                        reasoning=int(request.get("reasoningTokens", 0)),
-                    )
-                    entry = lookup_sdk_rate(self._rate_card, salvage_model)
-                    fb = None if entry is None else _ResolvedFallback(model=salvage_model, entry=entry)
-                    return (
-                        yield from self._acquire_salvage_sub_lease(
-                            request,
-                            ticket.original_requested_model,
-                            entry,
-                            fb,
-                            tokens,
-                            ticket.trigger_error,
-                        )
-                    )
+                )
 
         req_tenant = request.get("tenantId")
         if req_tenant is not None and req_tenant != "" and req_tenant != self.config.tenant_id:
@@ -969,11 +983,11 @@ class _TrancheCore:
             else request.get("maxTokens", DEFAULT_TRANCHE_MAX_OUTPUT_TOKENS)
         )
         tokens = _SdkTokenCounts(
-            input=int(request.get("estimatedInputTokens", 0)),
-            output=int(max_out_raw),
-            cache_read=int(request.get("cacheReadTokens", 0)),
-            cache_write=int(request.get("cacheWriteTokens", 0)),
-            reasoning=int(request.get("reasoningTokens", 0)),
+            input=_finite_non_neg_int(request.get("estimatedInputTokens")) or 0,
+            output=_finite_non_neg_int(max_out_raw) or 0,
+            cache_read=_finite_non_neg_int(request.get("cacheReadTokens")) or 0,
+            cache_write=_finite_non_neg_int(request.get("cacheWriteTokens")) or 0,
+            reasoning=_finite_non_neg_int(request.get("reasoningTokens")) or 0,
         )
 
         primary_est_micro_usd, primary_entry = quote_primary_llm_micro_usd(
@@ -1171,13 +1185,21 @@ class _TrancheCore:
                     or (entry_fb if isinstance(entry_fb, str) and entry_fb else None)
                     or requested_model
                 )
+                self._salvage_nonce += 1
+                salvage_idempotency_key = f"mh_salvage_{self._salvage_nonce}_{self.config.run_id}"[:128]
                 self._pending_transport_salvages.append(
                     _PendingTransportSalvageTicket(
+                        salvage_idempotency_key=salvage_idempotency_key,
                         allow=allow,
                         trigger_error=denial_error,
                         original_requested_model=requested_model,
                         expected_salvage_model=expected_salvage,
                     )
+                )
+                raise MeterHoldDeniedError(
+                    denial_error.code,
+                    denial_error.status,
+                    {**denial_error.body, "salvageIdempotencyKey": salvage_idempotency_key},
                 )
         raise denial_error
 
@@ -1205,9 +1227,10 @@ class _TrancheCore:
             if "maxOutputTokens" in request
             else request.get("maxTokens", 512)
         )
+        salvage_max_out = _finite_non_neg_int(max_out_raw)
         salvage_tokens = _SdkTokenCounts(
             input=tokens.input,
-            output=min(int(max_out_raw), 512),
+            output=min(salvage_max_out if salvage_max_out is not None else 512, 512),
             cache_read=tokens.cache_read,
             cache_write=tokens.cache_write,
             reasoning=min(tokens.reasoning, 512),
@@ -1347,6 +1370,18 @@ class _TrancheCore:
         if cached is not None:
             return cached
 
+        if self._closing:
+            raise MeterHoldDeniedError(
+                "TRANCHE_CLOSED",
+                409,
+                {
+                    "error": "TRANCHE_CLOSED",
+                    "tenantId": self.config.tenant_id,
+                    "runId": self.config.run_id,
+                    "reservationId": sub_reservation_id,
+                },
+            )
+
         sub = self._in_flight_sub_leases.get(sub_reservation_id)
         if sub is None:
             raise MeterHoldDeniedError(
@@ -1354,22 +1389,6 @@ class _TrancheCore:
                 404,
                 {"error": "RESERVATION_NOT_FOUND", "reservationId": sub_reservation_id},
             )
-
-        # Release in-flight hold state BEFORE pricing so UNKNOWN_MODEL cannot leak holds.
-        del self._in_flight_sub_leases[sub_reservation_id]
-        self._in_flight_steps = max(0, self._in_flight_steps - 1)
-        if not sub.uses_unscoped_capacity or sub.scoped_hold_micro_usd > 0:
-            self._in_flight_scoped_steps = max(0, self._in_flight_scoped_steps - 1)
-        if sub.uses_unscoped_capacity:
-            self._in_flight_unscoped_steps = max(0, self._in_flight_unscoped_steps - 1)
-        self._in_flight_scoped_reserved_micro_usd = max(
-            0,
-            self._in_flight_scoped_reserved_micro_usd - sub.scoped_hold_micro_usd,
-        )
-        self._in_flight_unscoped_reserved_micro_usd = max(
-            0,
-            self._in_flight_unscoped_reserved_micro_usd - sub.unscoped_hold_micro_usd,
-        )
 
         body = normalize_wire_dict(raw_body)
         raw_outcome = body.get("outcome")
@@ -1392,6 +1411,15 @@ class _TrancheCore:
                 actual_micro_usd = explicit_actual
             elif sub.kind == "action":
                 actual_micro_usd = sub.est_micro_usd
+            elif (
+                "actualMicroUsd" not in body
+                and "inputTokens" not in body
+                and "outputTokens" not in body
+                and "cacheReadTokens" not in body
+                and "cacheWriteTokens" not in body
+                and "reasoningTokens" not in body
+            ):
+                actual_micro_usd = sub.est_micro_usd
             else:
                 entry = lookup_sdk_rate(self._rate_card, sub.approved_model)
                 if entry is None:
@@ -1411,6 +1439,23 @@ class _TrancheCore:
                     entry,
                 )
 
+        # Release in-flight hold state only after pricing succeeds so UNKNOWN_MODEL leaves the sub-lease open and retryable.
+        del self._in_flight_sub_leases[sub_reservation_id]
+        self._in_flight_steps = max(0, self._in_flight_steps - 1)
+        if not sub.uses_unscoped_capacity or sub.scoped_hold_micro_usd > 0:
+            self._in_flight_scoped_steps = max(0, self._in_flight_scoped_steps - 1)
+        if sub.uses_unscoped_capacity:
+            self._in_flight_unscoped_steps = max(0, self._in_flight_unscoped_steps - 1)
+        self._in_flight_scoped_reserved_micro_usd = max(
+            0,
+            self._in_flight_scoped_reserved_micro_usd - sub.scoped_hold_micro_usd,
+        )
+        self._in_flight_unscoped_reserved_micro_usd = max(
+            0,
+            self._in_flight_unscoped_reserved_micro_usd - sub.unscoped_hold_micro_usd,
+        )
+
+        if outcome == "COMPLETED":
             self._steps_completed += 1
             if sub.approved_model != sub.requested_model:
                 self._downgraded_steps += 1

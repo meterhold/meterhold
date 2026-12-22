@@ -101,7 +101,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Run Python SDK unit tests
-        run: PYTHONPATH=packages/python/src python -m unittest discover -s packages/python/tests -v
+        run: PYTHONPATH=packages/python/src python -W error::ResourceWarning -m unittest discover -s packages/python/tests -v
 
       - name: Build Python sdist and wheel
         run: python -m pip install --upgrade build setuptools && python -m build packages/python

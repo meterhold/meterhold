@@ -25,7 +25,8 @@ class TestSigV4SpecVectors(unittest.TestCase):
         doc = _load_vectors()
         self.assertEqual(doc["version"], 1)
         vectors = doc["vectors"]
-        self.assertEqual(len(vectors), 4)
+        self.assertEqual(len(vectors), 5)
+        self.assertIn("lambda-url-post-header-whitespace-collapse", [v["name"] for v in vectors])
 
         for vector in vectors:
             with self.subTest(vector=vector["name"]):

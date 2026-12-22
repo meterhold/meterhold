@@ -341,16 +341,16 @@ class RunTranche:
         view = self.open_governed_lease(request)
         try:
             result = fn(view)
-            output, usage = _extract_step_output_and_usage(result)
-            receipt = view.lease.settle(usage)
-            view.receipt = receipt
-            return CapResult(output=output, receipt=receipt)
         except BaseException:
             try:
                 view.lease.cancel()
             except Exception:
                 pass
             raise
+        output, usage = _extract_step_output_and_usage(result)
+        receipt = view.lease.settle(usage)
+        view.receipt = receipt
+        return CapResult(output=output, receipt=receipt)
 
     with_cap = with_step
 
@@ -382,23 +382,6 @@ class RunTranche:
 
         try:
             value = callback()
-            charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
-            receipt = self._settle_sub_lease_locked(
-                reg.reservation_id,
-                {
-                    "reservationId": reg.reservation_id,
-                    "outcome": "COMPLETED",
-                    "actualMicroUsd": charged,
-                },
-            )
-            return HoldActionResult(
-                {
-                    "decision": "HELD",
-                    "value": value,
-                    "receipt": receipt,
-                    "chargedMicroUsd": charged,
-                }
-            )
         except BaseException:
             outcome = "FAILED_RETRYABLE" if retryable else "CANCELLED"
             try:
@@ -413,6 +396,24 @@ class RunTranche:
             except Exception:
                 pass
             raise
+
+        charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
+        receipt = self._settle_sub_lease_locked(
+            reg.reservation_id,
+            {
+                "reservationId": reg.reservation_id,
+                "outcome": "COMPLETED",
+                "actualMicroUsd": charged,
+            },
+        )
+        return HoldActionResult(
+            {
+                "decision": "HELD",
+                "value": value,
+                "receipt": receipt,
+                "chargedMicroUsd": charged,
+            }
+        )
 
     def checkpoint(self) -> None:
         """Flush eligible open tranche blocks without closing the tranche."""
@@ -623,16 +624,16 @@ class AsyncRunTranche:
         try:
             maybe_coro = fn(view)
             result = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
-            output, usage = _extract_step_output_and_usage(result)
-            receipt = await view.lease.settle(usage)
-            view.receipt = receipt
-            return CapResult(output=output, receipt=receipt)
         except BaseException:
             try:
                 await view.lease.cancel()
             except Exception:
                 pass
             raise
+        output, usage = _extract_step_output_and_usage(result)
+        receipt = await view.lease.settle(usage)
+        view.receipt = receipt
+        return CapResult(output=output, receipt=receipt)
 
     with_cap = with_step
 
@@ -665,23 +666,6 @@ class AsyncRunTranche:
         try:
             maybe_coro = callback()
             value: T = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
-            charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
-            receipt = await self._settle_sub_lease_locked(
-                reg.reservation_id,
-                {
-                    "reservationId": reg.reservation_id,
-                    "outcome": "COMPLETED",
-                    "actualMicroUsd": charged,
-                },
-            )
-            return HoldActionResult(
-                {
-                    "decision": "HELD",
-                    "value": value,
-                    "receipt": receipt,
-                    "chargedMicroUsd": charged,
-                }
-            )
         except BaseException:
             outcome = "FAILED_RETRYABLE" if retryable else "CANCELLED"
             try:
@@ -696,6 +680,24 @@ class AsyncRunTranche:
             except Exception:
                 pass
             raise
+
+        charged = actual_micro_usd if actual_micro_usd is not None else est_micro_usd
+        receipt = await self._settle_sub_lease_locked(
+            reg.reservation_id,
+            {
+                "reservationId": reg.reservation_id,
+                "outcome": "COMPLETED",
+                "actualMicroUsd": charged,
+            },
+        )
+        return HoldActionResult(
+            {
+                "decision": "HELD",
+                "value": value,
+                "receipt": receipt,
+                "chargedMicroUsd": charged,
+            }
+        )
 
     hold_action = ahold_action
 

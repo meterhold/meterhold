@@ -34,9 +34,11 @@ from meterhold import (
     hash_step,
     is_loop_or_run_cap,
     parse_meterhold_baggage,
+    salvage_reserve_body,
     wrap_async_iterator,
     wrap_iterator,
 )
+from meterhold.types import normalize_usage_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PY_PACKAGE_ROOT = REPO_ROOT / "packages" / "python"
@@ -284,14 +286,24 @@ class TestLeasesAndIteratorWrappers(unittest.TestCase):
         self.assertEqual(actions[0]["cacheReadTokens"], 25)
         self.assertEqual(actions[0]["outputTokens"], 3)  # ceil(9 / 4)
 
-        # 2. Default settle_partial_on_abort=False cancels on early consumer close
+        # 2. Default settle_partial_on_abort=True settles partial COMPLETED on early consumer close after >= 1 chunk
         actions.clear()
-        it = wrap_iterator(make_lease(), iter(["abcd", "efgh"]))
+        it = wrap_iterator(make_lease(), iter(["abcd", "efgh"]), estimated_input_tokens=10.1)  # type: ignore[arg-type]
         self.assertEqual(next(it), "abcd")
         it.close()  # type: ignore[attr-defined]
+        self.assertEqual(
+            actions,
+            [{"reservationId": "res_stream", "outcome": "COMPLETED", "inputTokens": 11, "outputTokens": 1}],
+        )
+
+        # 2b. Explicit settle_partial_on_abort=False cancels on early consumer close
+        actions.clear()
+        it_cancel = wrap_iterator(make_lease(), iter(["abcd", "efgh"]), settle_partial_on_abort=False)
+        self.assertEqual(next(it_cancel), "abcd")
+        it_cancel.close()  # type: ignore[attr-defined]
         self.assertEqual(actions, [{"reservationId": "res_stream", "outcome": "CANCELLED"}])
 
-        # 3. settle_partial_on_abort=True BEFORE any chunk yielded -> CANCELLED
+        # 3. Default settle_partial_on_abort=True BEFORE any chunk yielded -> CANCELLED
         actions.clear()
 
         def fail_immediately() -> Iterator[str]:
@@ -303,7 +315,6 @@ class TestLeasesAndIteratorWrappers(unittest.TestCase):
                 wrap_iterator(
                     make_lease(),
                     fail_immediately(),
-                    settle_partial_on_abort=True,
                     estimated_input_tokens=250,
                 )
             )
@@ -314,7 +325,6 @@ class TestLeasesAndIteratorWrappers(unittest.TestCase):
         it2 = wrap_iterator(
             make_lease(),
             iter(["12345", "67890"]),
-            settle_partial_on_abort=True,
             estimated_input_tokens=180,
         )
         self.assertEqual(next(it2), "12345")
@@ -323,6 +333,65 @@ class TestLeasesAndIteratorWrappers(unittest.TestCase):
         self.assertEqual(actions[0]["outcome"], "COMPLETED")
         self.assertEqual(actions[0]["inputTokens"], 180)
         self.assertEqual(actions[0]["outputTokens"], 2)  # ceil(5 / 4)
+
+    def test_normalize_usage_ceils_floats_drops_negatives_and_lease_retries_after_unavailable(self) -> None:
+        self.assertEqual(
+            normalize_usage_dict(
+                {
+                    "input_tokens": 10.1,
+                    "output_tokens": -5,
+                    "cache_read_tokens": -0.2,
+                    "cache_write_tokens": 0.0,
+                    "reasoning_tokens": 3.01,
+                    "actual_micro_usd": 99.2,
+                }
+            ),
+            {
+                "inputTokens": 11,
+                "cacheWriteTokens": 0,
+                "reasoningTokens": 4,
+                "actualMicroUsd": 100,
+            },
+        )
+
+        # Transient MeterHoldUnavailableError keeps ReservationLease open so callers can retry settle()
+        attempts = 0
+
+        def flaky_settle(body: dict[str, Any]) -> dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise MeterHoldUnavailableError("UNAVAILABLE", 503, {"error": "UNAVAILABLE"})
+            return _receipt_payload(actualMicroUsd=int(body.get("actualMicroUsd", 1200)))
+
+        lease = ReservationLease("res_flaky", "gpt-5.2", False, flaky_settle)
+        with self.assertRaises(MeterHoldUnavailableError):
+            lease.settle(actual_micro_usd=4200)
+        self.assertFalse(lease.is_settled)
+
+        receipt = lease.settle(actual_micro_usd=4200)
+        self.assertEqual(receipt.actual_micro_usd, 4200)
+        self.assertTrue(lease.is_settled)
+        self.assertEqual(attempts, 2)
+        # Subsequent settle returns cached receipt without hitting backend again
+        self.assertEqual(lease.settle(actual_micro_usd=9999).actual_micro_usd, 4200)
+        self.assertEqual(attempts, 2)
+
+        # salvage_reserve_body honors error.body["salvageIdempotencyKey"] when present
+        nonce_err = MeterHoldDeniedError(
+            "LOOP_DETECTED",
+            429,
+            {
+                "error": "LOOP_DETECTED",
+                "suggestedRescueModel": "gpt-5.2-mini",
+                "salvageIdempotencyKey": "mh_salvage_1_run-x",
+            },
+        )
+        salvage_body = salvage_reserve_body(
+            {"tenant_id": "acme", "model": "gpt-5.2", "max_output_tokens": 1024, "idempotency_key": "orig"},
+            nonce_err,
+        )
+        self.assertEqual(salvage_body["idempotencyKey"], "mh_salvage_1_run-x")
 
 
 class TestSyncMeterHoldClient(unittest.TestCase):
@@ -699,6 +768,88 @@ class TestSyncMeterHoldClient(unittest.TestCase):
             )
         self.assertEqual(calls[-1]["outcome"], "FAILED_RETRYABLE")
 
+    def test_hold_action_and_with_cap_never_cancel_or_degrade_after_callback_succeeds(self) -> None:
+        # 1. hold_action retries transient 503 on settle(COMPLETED) once and succeeds without CANCELLED
+        outcomes_retry: list[str] = []
+        settle_calls_retry = 0
+
+        class RetryOnceTransport:
+            def reserve(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _reserve_payload()}
+
+            def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                nonlocal settle_calls_retry
+                settle_calls_retry += 1
+                outcomes_retry.append(str(body.get("outcome")))
+                if settle_calls_retry == 1:
+                    return {"ok": False, "code": "UNAVAILABLE", "status": 503, "body": {"error": "UNAVAILABLE"}}
+                return {"ok": True, "value": _receipt_payload(actualMicroUsd=5_000)}
+
+        client_retry = MeterHoldClient(transport=RetryOnceTransport())
+        cb_runs = 0
+
+        def _paid_action() -> str:
+            nonlocal cb_runs
+            cb_runs += 1
+            return "charged-once"
+
+        held = client_retry.hold_action(
+            {"tenant_id": "acme", "run_id": "r1", "action": "exa.search", "est_micro_usd": 5_000},
+            _paid_action,
+        )
+        self.assertEqual(held.value, "charged-once")
+        self.assertEqual(cb_runs, 1)
+        self.assertEqual(outcomes_retry, ["COMPLETED", "COMPLETED"])
+
+        # 2. hold_action when both settle(COMPLETED) attempts fail with 503 re-raises and NEVER sends CANCELLED
+        outcomes_fail: list[str] = []
+
+        class AlwaysFailSettleTransport:
+            def reserve(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _reserve_payload()}
+
+            def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                outcomes_fail.append(str(body.get("outcome")))
+                return {"ok": False, "code": "UNAVAILABLE", "status": 503, "body": {"error": "UNAVAILABLE"}}
+
+        client_fail = MeterHoldClient(transport=AlwaysFailSettleTransport(), on_unavailable="fail-open")
+        with self.assertRaises(MeterHoldUnavailableError):
+            client_fail.hold_action(
+                {"tenant_id": "acme", "run_id": "r1", "action": "exa.search", "est_micro_usd": 5_000},
+                lambda: "completed-side-effect",
+            )
+        self.assertEqual(outcomes_fail, ["COMPLETED", "COMPLETED"])
+
+        # 3. with_cap when fn() succeeds and settle(COMPLETED) raises 503 does NOT cancel and does NOT degrade/re-run fn()
+        cap_outcomes: list[str] = []
+        cap_fn_calls = 0
+
+        class FailCapSettleTransport:
+            def reserve(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _reserve_payload()}
+
+            def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                cap_outcomes.append(str(body.get("outcome")))
+                return {"ok": False, "code": "UNAVAILABLE", "status": 503, "body": {"error": "UNAVAILABLE"}}
+
+        degrading_cap_client = MeterHoldClient(
+            transport=FailCapSettleTransport(),
+            on_unavailable="fail-open",
+        )
+
+        def _cap_fn(_view: Any) -> dict[str, Any]:
+            nonlocal cap_fn_calls
+            cap_fn_calls += 1
+            return {"output": "llm-done", "input_tokens": 20, "output_tokens": 10}
+
+        with self.assertRaises(MeterHoldUnavailableError):
+            degrading_cap_client.with_cap(
+                {"tenant_id": "acme", "model": "gpt-5.2", "max_output_tokens": 64},
+                _cap_fn,
+            )
+        self.assertEqual(cap_fn_calls, 1)
+        self.assertEqual(cap_outcomes, ["COMPLETED"])
+
 
 class TestAsyncMeterHoldClient(unittest.IsolatedAsyncioTestCase):
     async def test_raises_config_error_mentioning_meterhold_async_extra_when_httpx_missing(self) -> None:
@@ -946,6 +1097,112 @@ class TestAsyncMeterHoldClient(unittest.IsolatedAsyncioTestCase):
                 async_actions[-1],
                 {"reservationId": "res_nan_async", "outcome": "COMPLETED", "outputTokens": 1},
             )
+
+    async def test_async_lease_retry_default_partial_stream_and_no_cancel_after_callback_succeeds(self) -> None:
+        # 1. AsyncReservationLease remains open and retryable after transient MeterHoldUnavailableError
+        attempts = 0
+
+        async def flaky_async_settle(body: dict[str, Any]) -> dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise MeterHoldUnavailableError("UNAVAILABLE", 503, {"error": "UNAVAILABLE"})
+            return _receipt_payload(actualMicroUsd=int(body.get("actualMicroUsd", 1200)))
+
+        alease = AsyncReservationLease("res_async_flaky", "gpt-5.2", False, flaky_async_settle)
+        with self.assertRaises(MeterHoldUnavailableError):
+            await alease.settle(actual_micro_usd=3300)
+        self.assertFalse(alease.is_settled)
+        rec = await alease.settle(actual_micro_usd=3300)
+        self.assertEqual(rec.actual_micro_usd, 3300)
+        self.assertTrue(alease.is_settled)
+        self.assertEqual(attempts, 2)
+
+        # 2. wrap_async_iterator defaults to settle_partial_on_abort=True (COMPLETED after >=1 chunk, CANCELLED if 0 chunks or False)
+        async_actions: list[dict[str, Any]] = []
+
+        async def record_settle(body: dict[str, Any]) -> dict[str, Any]:
+            async_actions.append(body)
+            return _receipt_payload()
+
+        async def two_chunks() -> AsyncIterator[str]:
+            yield "12345"
+            yield "67890"
+
+        agen_default = wrap_async_iterator(
+            AsyncReservationLease("res_def", "gpt-5.2", False, record_settle),
+            two_chunks(),
+            estimated_input_tokens=40.2,  # type: ignore[arg-type]
+        )
+        self.assertEqual(await anext(agen_default), "12345")
+        await agen_default.aclose()  # type: ignore[attr-defined]
+        self.assertEqual(
+            async_actions[-1],
+            {"reservationId": "res_def", "outcome": "COMPLETED", "inputTokens": 41, "outputTokens": 2},
+        )
+
+        agen_opt_out = wrap_async_iterator(
+            AsyncReservationLease("res_optout", "gpt-5.2", False, record_settle),
+            two_chunks(),
+            settle_partial_on_abort=False,
+        )
+        self.assertEqual(await anext(agen_opt_out), "12345")
+        await agen_opt_out.aclose()  # type: ignore[attr-defined]
+        self.assertEqual(async_actions[-1], {"reservationId": "res_optout", "outcome": "CANCELLED"})
+
+        # 3. Async ahold_action retries transient 503 settle once and NEVER sends CANCELLED; with_cap NEVER cancels or re-runs fn()
+        ahold_outcomes: list[str] = []
+
+        class AsyncFlakyActionTransport:
+            def __init__(self, fail_times: int) -> None:
+                self.fail_times = fail_times
+                self.calls = 0
+
+            async def reserve(self, _body: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "value": _reserve_payload()}
+
+            async def settle(self, body: dict[str, Any]) -> dict[str, Any]:
+                self.calls += 1
+                ahold_outcomes.append(str(body.get("outcome")))
+                if self.calls <= self.fail_times:
+                    return {"ok": False, "code": "UNAVAILABLE", "status": 503, "body": {"error": "UNAVAILABLE"}}
+                return {"ok": True, "value": _receipt_payload(actualMicroUsd=2_000)}
+
+        async_retry_client = AsyncMeterHoldClient(async_transport=AsyncFlakyActionTransport(fail_times=1))
+        held = await async_retry_client.ahold_action(
+            {"tenant_id": "acme", "run_id": "r1", "action": "exa.search", "est_micro_usd": 2_000},
+            lambda: asyncio.sleep(0, result="async-ok"),
+        )
+        self.assertEqual(held.value, "async-ok")
+        self.assertEqual(ahold_outcomes, ["COMPLETED", "COMPLETED"])
+
+        ahold_outcomes.clear()
+        async_fail_client = AsyncMeterHoldClient(
+            async_transport=AsyncFlakyActionTransport(fail_times=5),
+            on_unavailable="fail-open",
+        )
+        with self.assertRaises(MeterHoldUnavailableError):
+            await async_fail_client.ahold_action(
+                {"tenant_id": "acme", "run_id": "r1", "action": "exa.search", "est_micro_usd": 2_000},
+                lambda: asyncio.sleep(0, result="async-side-effect"),
+            )
+        self.assertEqual(ahold_outcomes, ["COMPLETED", "COMPLETED"])
+
+        ahold_outcomes.clear()
+        fn_runs = 0
+
+        async def _async_cap_fn(_view: Any) -> dict[str, Any]:
+            nonlocal fn_runs
+            fn_runs += 1
+            return {"output": "async-llm-done", "input_tokens": 10, "output_tokens": 5}
+
+        with self.assertRaises(MeterHoldUnavailableError):
+            await async_fail_client.with_cap(
+                {"tenant_id": "acme", "model": "gpt-5.2", "max_output_tokens": 64},
+                _async_cap_fn,
+            )
+        self.assertEqual(fn_runs, 1)
+        self.assertEqual(ahold_outcomes, ["COMPLETED"])
 
 
 if __name__ == "__main__":

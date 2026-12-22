@@ -297,13 +297,13 @@ class _ProviderStreamTracker:
         return {"outcome": "COMPLETED"}
 
     def build_abort_or_error_action(self) -> dict[str, Any]:
-        if not self.settle_partial_on_abort or not self.has_content:
+        if not self.settle_partial_on_abort or (not self.has_content and not self.observed_usage):
             return {"outcome": "CANCELLED"}
         usage = dict(self.observed_usage)
         if "inputTokens" not in usage:
             usage["inputTokens"] = self.estimated_input_tokens
         if "outputTokens" not in usage:
-            usage["outputTokens"] = max(1, math.ceil(self.chars / 4))
+            usage["outputTokens"] = max(1, math.ceil(self.chars / 4)) if self.has_content else 0
         return {"outcome": "COMPLETED", "usage": usage}
 
 

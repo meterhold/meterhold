@@ -9,6 +9,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, I
 from types import TracebackType
 from typing import Any, Literal, Protocol, TypeVar
 
+from .errors import MeterHoldUnavailableError
 from .types import (
     ActiveTenantStatusLiteral,
     SettlementReceipt,
@@ -148,6 +149,8 @@ class ReservationLease:
                 self._receipt = receipt
                 self._state = "done"
                 return receipt
+            except MeterHoldUnavailableError:
+                raise
             except BaseException as exc:
                 self._error = exc
                 self._state = "done"
@@ -257,6 +260,13 @@ class AsyncReservationLease:
             self._state = "done"
             future.set_result(receipt)
             return receipt
+        except MeterHoldUnavailableError as exc:
+            self._state = "open"
+            self._inflight = None
+            future.set_exception(exc)
+            # Mark exception retrieved so unawaited callers do not emit loop warnings
+            future.exception()
+            raise
         except BaseException as exc:
             self._state = "done"
             future.set_exception(exc)
@@ -304,7 +314,7 @@ class _StreamUsageTracker:
         self.has_merged = False
         self.settle_partial_on_abort = settle_partial_on_abort
         self.estimated_input_tokens: int | None = (
-            int(estimated_input_tokens)
+            math.ceil(estimated_input_tokens)
             if isinstance(estimated_input_tokens, (int, float))
             and not isinstance(estimated_input_tokens, bool)
             and math.isfinite(estimated_input_tokens)
@@ -388,7 +398,7 @@ def wrap_iterator(
     source: Iterable[T],
     *,
     usage: Mapping[str, Any] | None = None,
-    settle_partial_on_abort: bool = False,
+    settle_partial_on_abort: bool = True,
     estimated_input_tokens: int | None = None,
     usage_extractor: Callable[[T], Mapping[str, Any] | None] | None = None,
     estimate_chunk_output_chars: Callable[[T], int] | None = None,
@@ -432,7 +442,7 @@ async def wrap_async_iterator(
     source: AsyncIterable[T],
     *,
     usage: Mapping[str, Any] | None = None,
-    settle_partial_on_abort: bool = False,
+    settle_partial_on_abort: bool = True,
     estimated_input_tokens: int | None = None,
     usage_extractor: Callable[[T], Mapping[str, Any] | None] | None = None,
     estimate_chunk_output_chars: Callable[[T], int] | None = None,

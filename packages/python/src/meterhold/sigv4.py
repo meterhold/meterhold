@@ -23,6 +23,7 @@ AwsServiceLiteral = Literal["lambda", "execute-api"]
 _LAMBDA_URL_HOST_RE = re.compile(r"\.lambda-url\.([a-z0-9-]+)\.on\.aws$")
 _EXECUTE_API_HOST_RE = re.compile(r"\.execute-api\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$")
 _BAD_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
+_MULTI_SPACE_RE = re.compile(r"[ \t]+")
 
 ALLOWED_CONTAINER_CREDENTIAL_HOSTS: frozenset[str] = frozenset(
     {
@@ -92,7 +93,7 @@ def sign_aws_request(
     normalized_headers: dict[str, str] = {}
     if headers:
         for name, value in headers.items():
-            normalized_headers[name.lower()] = value.strip()
+            normalized_headers[name.lower()] = _MULTI_SPACE_RE.sub(" ", value.strip())
 
     normalized_headers["host"] = _format_host_header(parsed)
     normalized_headers["x-amz-date"] = amz_date
@@ -351,10 +352,11 @@ def _create_container_credentials_provider(
                     message="Container credentials response missing AccessKeyId or SecretAccessKey",
                 )
 
-            next_refresh: datetime | None = None
             if isinstance(expiration_raw, str) and expiration_raw.strip():
                 exp_dt = _resolve_utc_datetime(expiration_raw)
-                next_refresh = exp_dt - timedelta(seconds=60)
+                next_refresh: datetime | None = exp_dt - timedelta(seconds=60)
+            else:
+                next_refresh = now + timedelta(seconds=300)
 
             resolved = AwsCredentials(
                 access_key_id=access_key,
