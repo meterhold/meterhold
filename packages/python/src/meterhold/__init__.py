@@ -6,6 +6,7 @@ from ._default_rate_card import DEFAULT_RATE_CARD, RATE_CARD_AS_OF
 from ._http_pool import HttpResponse, KeepAliveHttpPool
 from .baggage import MeterHoldBaggage, format_meterhold_baggage, parse_meterhold_baggage
 from .client import AsyncMeterHoldClient, MeterHoldClient, salvage_reserve_body
+from .context import get_meterhold_context, meterhold_context
 from .errors import (
     MeterHoldConfigError,
     MeterHoldDeniedError,
@@ -14,6 +15,13 @@ from .errors import (
     is_loop_or_run_cap,
 )
 from .hash_step import hash_step
+from .integrations import (
+    wrap_anthropic,
+    wrap_async_anthropic,
+    wrap_async_openai,
+    wrap_bedrock,
+    wrap_openai,
+)
 from .lease import (
     AsyncReservationLease,
     ReservationLease,
@@ -31,6 +39,16 @@ from .tokens import (
     MEDIA_BLOCK_ESTIMATED_TOKENS,
     estimate_tokens,
     estimate_tokens_from_text,
+)
+from .tranche import (
+    AsyncRunTranche,
+    AsyncTrancheTransport,
+    RunTranche,
+    TrancheConfig,
+    TrancheModelStats,
+    TrancheSummaryV1,
+    TrancheTransport,
+    serialize_tranche_summary,
 )
 from .types import (
     ActiveTenantStatusLiteral,
@@ -58,6 +76,8 @@ __all__ = [
     "ActiveTenantStatusLiteral",
     "AsyncMeterHoldClient",
     "AsyncReservationLease",
+    "AsyncRunTranche",
+    "AsyncTrancheTransport",
     "AwsCredentials",
     "CapResult",
     "CostCategory",
@@ -75,22 +95,35 @@ __all__ = [
     "MeterHoldUnavailableError",
     "ReservationLease",
     "ReserveResponse",
+    "RunTranche",
     "SettlementReceipt",
     "TenantStatusLiteral",
     "TenantStatusResponse",
+    "TrancheConfig",
+    "TrancheModelStats",
+    "TrancheSummaryV1",
+    "TrancheTransport",
     "UnavailablePolicy",
     "Usage",
     "__version__",
     "estimate_tokens",
     "estimate_tokens_from_text",
     "format_meterhold_baggage",
+    "get_meterhold_context",
     "hash_step",
     "infer_aws_endpoint_target",
     "is_loop_or_run_cap",
+    "meterhold_context",
     "parse_meterhold_baggage",
     "resolve_aws_credentials_provider",
     "salvage_reserve_body",
+    "serialize_tranche_summary",
     "sign_aws_request",
+    "wrap_anthropic",
+    "wrap_async_anthropic",
     "wrap_async_iterator",
+    "wrap_async_openai",
+    "wrap_bedrock",
     "wrap_iterator",
+    "wrap_openai",
 ]

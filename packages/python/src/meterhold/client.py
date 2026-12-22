@@ -19,6 +19,7 @@ from .errors import (
     is_loop_or_run_cap,
 )
 from .lease import AsyncReservationLease, ReservationLease
+from .tranche import AsyncRunTranche, RunTranche, TrancheConfig
 from .sigv4 import (
     AwsCredentials,
     infer_aws_endpoint_target,
@@ -445,7 +446,12 @@ class MeterHoldClient:
                 raise MeterHoldConfigError(
                     "Configured transport does not implement 'reserve' and no HTTP endpoint/pool is active"
                 )
-            raw = self._invoke_object_transport(lambda: reserve_fn(wire_body))
+            transport_body = (
+                normalize_wire_dict(combined)
+                if getattr(self._transport, "_accepts_cap_options", False)
+                else wire_body
+            )
+            raw = self._invoke_object_transport(lambda: reserve_fn(transport_body))
             return ReserveResponse(raw)
 
         payload = self._http_json("POST", "/v1/reserve", body=wire_body, extra_headers=headers)
@@ -581,6 +587,27 @@ class MeterHoldClient:
             except Exception:
                 pass
             raise
+
+    def open_tranche(
+        self,
+        config: TrancheConfig | Mapping[str, Any] | None = None,
+        /,
+        **kwargs: Any,
+    ) -> RunTranche:
+        """Open a thread-safe RunTranche amortizing multi-step agent runs into block holds."""
+        return RunTranche(self, config, self.rate_card, **kwargs)
+
+    @contextmanager
+    def tranche(
+        self,
+        config: TrancheConfig | Mapping[str, Any] | None = None,
+        /,
+        **kwargs: Any,
+    ) -> Iterator[RunTranche]:
+        """Context manager opening a RunTranche and settling all remaining blocks on exit."""
+        run_tranche = self.open_tranche(config, **kwargs)
+        with run_tranche:
+            yield run_tranche
 
     def hold_action(
         self,
@@ -936,7 +963,12 @@ class AsyncMeterHoldClient:
                 raise MeterHoldConfigError(
                     "Configured async_transport does not implement 'reserve' and no HTTP endpoint/client is active"
                 )
-            raw = await self._invoke_object_transport(lambda: reserve_fn(wire_body))
+            transport_body = (
+                normalize_wire_dict(combined)
+                if getattr(self._async_transport, "_accepts_cap_options", False)
+                else wire_body
+            )
+            raw = await self._invoke_object_transport(lambda: reserve_fn(transport_body))
             return ReserveResponse(raw)
 
         payload = await self._http_json("POST", "/v1/reserve", body=wire_body, extra_headers=headers)
@@ -1152,6 +1184,31 @@ class AsyncMeterHoldClient:
             raise
 
     hold_action = ahold_action
+
+    async def aopen_tranche(
+        self,
+        config: TrancheConfig | Mapping[str, Any] | None = None,
+        /,
+        **kwargs: Any,
+    ) -> AsyncRunTranche:
+        """Open a single-flight AsyncRunTranche amortizing multi-step async agent runs."""
+        return AsyncRunTranche(self, config, self.rate_card, **kwargs)
+
+    open_tranche = aopen_tranche
+
+    @asynccontextmanager
+    async def atranche(
+        self,
+        config: TrancheConfig | Mapping[str, Any] | None = None,
+        /,
+        **kwargs: Any,
+    ) -> AsyncIterator[AsyncRunTranche]:
+        """Async context manager opening an AsyncRunTranche and settling remaining blocks on exit."""
+        run_tranche = await self.aopen_tranche(config, **kwargs)
+        async with run_tranche:
+            yield run_tranche
+
+    tranche = atranche
 
     async def _reserved_view(
         self,
