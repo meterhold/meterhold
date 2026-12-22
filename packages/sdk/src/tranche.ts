@@ -100,6 +100,7 @@ interface InFlightSubLease {
   estMicroUsd: number;
   scopedHoldMicroUsd: number;
   unscopedHoldMicroUsd: number;
+  usesUnscopedCapacity: boolean;
   downgraded: boolean;
   isSalvageTurn: boolean;
   expiresAt: string;
@@ -547,6 +548,7 @@ export class RunTranche implements AsyncDisposable {
       estMicroUsd,
       scopedHoldMicroUsd: estMicroUsd,
       unscopedHoldMicroUsd: 0,
+      usesUnscopedCapacity: false,
       downgraded: false,
       isSalvageTurn: false,
     });
@@ -630,18 +632,20 @@ export class RunTranche implements AsyncDisposable {
       estMicroUsd = fallbackEstMicroUsd;
       downgraded = true;
     } else if (
-      primaryEstMicroUsd > remainingRunHeadroom &&
+      Math.max(1, primaryEstMicroUsd) > remainingRunHeadroom &&
       fallback !== undefined &&
       fallbackEstMicroUsd !== undefined &&
-      fallbackEstMicroUsd <= remainingRunHeadroom
+      Math.max(1, fallbackEstMicroUsd) <= remainingRunHeadroom
     ) {
       approvedModel = fallback.model;
       estMicroUsd = fallbackEstMicroUsd;
       downgraded = true;
     }
 
-    if (estMicroUsd > remainingRunHeadroom) {
-      const runError = this.#runBudgetExceededError(estMicroUsd, suggestedRescueModel);
+    const effectiveHoldMicroUsd = Math.max(1, estMicroUsd);
+
+    if (effectiveHoldMicroUsd > remainingRunHeadroom) {
+      const runError = this.#runBudgetExceededError(effectiveHoldMicroUsd, suggestedRescueModel);
       return this.#routeLlmLoopOrRunCapDenial(
         request,
         allowInlineSalvage,
@@ -654,7 +658,7 @@ export class RunTranche implements AsyncDisposable {
     }
 
     try {
-      await this.#ensureOpenBlockCapacity(estMicroUsd, true);
+      await this.#ensureOpenBlockCapacity(effectiveHoldMicroUsd, true);
     } catch (capacityError) {
       if (
         capacityError instanceof MeterHoldDeniedError &&
@@ -680,8 +684,9 @@ export class RunTranche implements AsyncDisposable {
       fallback !== undefined &&
       fallbackEstMicroUsd !== undefined
     ) {
-      if (fallbackEstMicroUsd > remainingRunHeadroom) {
-        const runError = this.#runBudgetExceededError(fallbackEstMicroUsd, suggestedRescueModel);
+      const effectiveFallbackHold = Math.max(1, fallbackEstMicroUsd);
+      if (effectiveFallbackHold > remainingRunHeadroom) {
+        const runError = this.#runBudgetExceededError(effectiveFallbackHold, suggestedRescueModel);
         return this.#routeLlmLoopOrRunCapDenial(
           request,
           allowInlineSalvage,
@@ -692,9 +697,9 @@ export class RunTranche implements AsyncDisposable {
           runError,
         );
       }
-      if (fallbackEstMicroUsd > estMicroUsd) {
+      if (effectiveFallbackHold > effectiveHoldMicroUsd) {
         try {
-          await this.#ensureOpenBlockCapacity(fallbackEstMicroUsd, true);
+          await this.#ensureOpenBlockCapacity(effectiveFallbackHold, true);
         } catch (capacityError) {
           if (
             capacityError instanceof MeterHoldDeniedError &&
@@ -730,8 +735,9 @@ export class RunTranche implements AsyncDisposable {
       requestedModel,
       approvedModel,
       estMicroUsd,
-      scopedHoldMicroUsd: estMicroUsd,
+      scopedHoldMicroUsd: Math.max(1, estMicroUsd),
       unscopedHoldMicroUsd: 0,
+      usesUnscopedCapacity: false,
       downgraded,
       isSalvageTurn: false,
     });
@@ -811,37 +817,42 @@ export class RunTranche implements AsyncDisposable {
       throw triggerError;
     }
 
+    const effectiveSalvageHold = Math.max(1, salvageEstMicroUsd);
     const remainingRunHeadroom = this.#remainingLocalRunHeadroom();
     let scopedHoldMicroUsd = 0;
     let unscopedHoldMicroUsd = 0;
+    let usesUnscopedCapacity = false;
 
     const assignUnscopedOrMixedSalvage = async (): Promise<void> => {
       const usableOpenScoped = this.#hasUnsettledBlock(true)
         ? Math.max(0, Math.min(remainingRunHeadroom, this.#netOpenAvailable(true)))
         : 0;
-      scopedHoldMicroUsd = Math.min(salvageEstMicroUsd, usableOpenScoped);
-      unscopedHoldMicroUsd = salvageEstMicroUsd - scopedHoldMicroUsd;
+      scopedHoldMicroUsd = Math.min(effectiveSalvageHold, usableOpenScoped);
+      unscopedHoldMicroUsd = effectiveSalvageHold - scopedHoldMicroUsd;
       if (unscopedHoldMicroUsd > 0) {
-        await this.#ensureOpenBlockCapacity(Math.max(1, unscopedHoldMicroUsd), false);
+        usesUnscopedCapacity = true;
+        await this.#ensureOpenBlockCapacity(unscopedHoldMicroUsd, false);
       }
     };
 
     try {
       if (
         this.#hasUnsettledBlock(true) &&
-        this.#netOpenAvailable(true) >= salvageEstMicroUsd &&
-        salvageEstMicroUsd <= remainingRunHeadroom
+        this.#netOpenAvailable(true) >= effectiveSalvageHold &&
+        effectiveSalvageHold <= remainingRunHeadroom
       ) {
-        scopedHoldMicroUsd = salvageEstMicroUsd;
+        scopedHoldMicroUsd = effectiveSalvageHold;
         unscopedHoldMicroUsd = 0;
+        usesUnscopedCapacity = false;
       } else if (
         triggerError.code !== "RUN_BUDGET_EXCEEDED" &&
-        salvageEstMicroUsd <= remainingRunHeadroom
+        effectiveSalvageHold <= remainingRunHeadroom
       ) {
         try {
-          await this.#ensureOpenBlockCapacity(salvageEstMicroUsd, true);
-          scopedHoldMicroUsd = salvageEstMicroUsd;
+          await this.#ensureOpenBlockCapacity(effectiveSalvageHold, true);
+          scopedHoldMicroUsd = effectiveSalvageHold;
           unscopedHoldMicroUsd = 0;
+          usesUnscopedCapacity = false;
         } catch (scopedError) {
           if (
             scopedError instanceof MeterHoldDeniedError &&
@@ -873,6 +884,7 @@ export class RunTranche implements AsyncDisposable {
       estMicroUsd: salvageEstMicroUsd,
       scopedHoldMicroUsd,
       unscopedHoldMicroUsd,
+      usesUnscopedCapacity,
       downgraded: true,
       isSalvageTurn: true,
     });
@@ -885,6 +897,7 @@ export class RunTranche implements AsyncDisposable {
     estMicroUsd: number;
     scopedHoldMicroUsd: number;
     unscopedHoldMicroUsd: number;
+    usesUnscopedCapacity: boolean;
     downgraded: boolean;
     isSalvageTurn: boolean;
   }): LeaseView {
@@ -899,16 +912,17 @@ export class RunTranche implements AsyncDisposable {
       estMicroUsd: input.estMicroUsd,
       scopedHoldMicroUsd: input.scopedHoldMicroUsd,
       unscopedHoldMicroUsd: input.unscopedHoldMicroUsd,
+      usesUnscopedCapacity: input.usesUnscopedCapacity,
       downgraded: input.downgraded,
       isSalvageTurn: input.isSalvageTurn,
       expiresAt,
     };
     this.#inFlightSubLeases.set(subReservationId, subLease);
     this.#inFlightSteps += 1;
-    if (input.scopedHoldMicroUsd > 0 || input.unscopedHoldMicroUsd === 0) {
+    if (!input.usesUnscopedCapacity || input.scopedHoldMicroUsd > 0) {
       this.#inFlightScopedSteps += 1;
     }
-    if (input.unscopedHoldMicroUsd > 0) {
+    if (input.usesUnscopedCapacity) {
       this.#inFlightUnscopedSteps += 1;
     }
     this.#inFlightScopedReservedMicroUsd += input.scopedHoldMicroUsd;
@@ -955,10 +969,10 @@ export class RunTranche implements AsyncDisposable {
     // Release in-flight hold state immediately before settlement calculation so errors cannot leak holds.
     this.#inFlightSubLeases.delete(subReservationId);
     this.#inFlightSteps = Math.max(0, this.#inFlightSteps - 1);
-    if (subLease.scopedHoldMicroUsd > 0 || subLease.unscopedHoldMicroUsd === 0) {
+    if (!subLease.usesUnscopedCapacity || subLease.scopedHoldMicroUsd > 0) {
       this.#inFlightScopedSteps = Math.max(0, this.#inFlightScopedSteps - 1);
     }
-    if (subLease.unscopedHoldMicroUsd > 0) {
+    if (subLease.usesUnscopedCapacity) {
       this.#inFlightUnscopedSteps = Math.max(0, this.#inFlightUnscopedSteps - 1);
     }
     this.#inFlightScopedReservedMicroUsd = Math.max(
@@ -1035,7 +1049,7 @@ export class RunTranche implements AsyncDisposable {
         };
       }
 
-      if (subLease.unscopedHoldMicroUsd === 0) {
+      if (!subLease.usesUnscopedCapacity) {
         this.#totalScopedActualMicroUsd += actualMicroUsd;
         this.#unallocatedScopedActualMicroUsd += actualMicroUsd;
         this.#allocatePendingActualsWithinReserved(true);
@@ -1078,12 +1092,13 @@ export class RunTranche implements AsyncDisposable {
     requiredEstMicroUsd: number,
     includeRunScope: boolean,
   ): Promise<void> {
+    const effectiveRequired = Math.max(1, requiredEstMicroUsd);
     const netOpenAvailable = this.#netOpenAvailable(includeRunScope);
-    if (this.#hasUnsettledBlock(includeRunScope) && netOpenAvailable >= requiredEstMicroUsd) {
+    if (this.#hasUnsettledBlock(includeRunScope) && netOpenAvailable >= effectiveRequired) {
       return;
     }
 
-    const neededDelta = Math.max(1, requiredEstMicroUsd - netOpenAvailable);
+    const neededDelta = Math.max(1, effectiveRequired - netOpenAvailable);
     const isInitialBlock = !this.#hasOpenedInitialBlock;
     if (
       !isInitialBlock &&
@@ -1328,6 +1343,7 @@ export class RunTranche implements AsyncDisposable {
   ): Promise<SettlementReceipt> {
     const agedWithUnspentHeadroom =
       grantAgeCredit &&
+      block.includesRunScope &&
       this.#clock() - block.openedAtMs >= this.#ageFlushThresholdMs &&
       block.allocatedActualMicroUsd < block.reservedMicroUsd;
 

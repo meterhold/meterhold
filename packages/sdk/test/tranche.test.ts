@@ -1586,6 +1586,94 @@ describe("RunTranche", () => {
       });
     });
 
+    it("reserves at least 1 microUsd unscoped and reconciles actual spend when salvageEstMicroUsd === 0", async () => {
+      // Sub-case A: shared rootRunId backend 429 RUN_BUDGET_EXCEEDED with maxOutputTokens: 0 and omitted estimatedInputTokens
+      const { repo, client, history } = createRepoHarness();
+      const sibling = await repo.reserve({
+        tenantId: "acme",
+        kind: "action",
+        actionName: "sibling.work",
+        estMicroUsd: 11_950,
+        maxOutputTokens: 0,
+        runId: "sibling-zero-est",
+        runHardCapMicroUsd: 20_000,
+        rootRunId: "shared-root-zero-est",
+        maxRootRunMicroUsd: 12_000,
+      });
+      expect(sibling.ok).toBe(true);
+
+      const tranche = await client.openTranche({
+        tenantId: "acme",
+        runId: "child-zero-est",
+        runHardCapMicroUsd: 100_000,
+        trancheMicroUsd: 50_000,
+        maxUnflushedMicroUsd: 50_000,
+        rootRunId: "shared-root-zero-est",
+        maxRootRunMicroUsd: 12_000,
+      });
+
+      // Primary passes explicit estMicroUsd=25_000, maxOutputTokens=0, no estimatedInputTokens => salvageEstMicroUsd on gpt-5.2-mini is 0!
+      const salvaged = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estMicroUsd: 25_000,
+          maxOutputTokens: 0,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.isSalvageTurn).toBe(true);
+          expect(view.approvedModel).toBe("gpt-5.2-mini");
+          return { output: "zero-est-salvaged", inputTokens: 1_000, outputTokens: 100 };
+        },
+      );
+      expect(salvaged.output).toBe("zero-est-salvaged");
+      // Must reserve 1 microUsd unscoped on /v1/reserve instead of skipping /v1/reserve!
+      expect(history.reserves).toHaveLength(2);
+      expect(history.reserves[1]?.estMicroUsd).toBe(1);
+      expect(history.reserves[1]?.runId).toBeUndefined();
+      expect(history.reserves[1]?.rootRunId).toBeUndefined();
+
+      const receipts = await tranche.close();
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.actualMicroUsd).toBe(210);
+      expect(history.settles).toHaveLength(1);
+      expect(history.settles[0]?.actualMicroUsd).toBe(210);
+      const summary = JSON.parse(String(history.settles[0]?.receiptSummary)) as TrancheSummaryV1;
+      expect(summary.salvaged).toBe(true);
+      expect(summary.stepsCompleted).toBe(1);
+      expect(summary.downgradedSteps).toBe(1);
+
+      // Sub-case B: exhausted open scoped block (0 headroom left) + maxRefills: 0 must NOT bypass maxRefills when salvageEstMicroUsd === 0
+      const capHarness = createRepoHarness();
+      const capTranche = await capHarness.client.openTranche({
+        tenantId: "acme",
+        runId: "run-zero-est-maxrefills",
+        runHardCapMicroUsd: 5_000,
+        trancheMicroUsd: 5_000,
+        maxUnflushedMicroUsd: 10_000,
+        maxRefills: 0,
+      });
+      await capTranche.withStep(
+        { model: "gpt-5.2-mini", estMicroUsd: 5_000, maxOutputTokens: 100 },
+        async () => ({ output: "exhaust", actualMicroUsd: 5_000 }),
+      );
+      await expect(
+        capTranche.withStep(
+          {
+            model: "gpt-5.2",
+            estMicroUsd: 25_000,
+            maxOutputTokens: 0,
+            onLoopOrRunCap: "salvage-final-answer",
+          },
+          async () => ({ output: "must-not-bypass-maxrefills" }),
+        ),
+      ).rejects.toMatchObject({
+        code: "RUN_BUDGET_EXCEEDED",
+        status: 429,
+      });
+      await capTranche.close();
+    });
+
     it("releases in-flight hold state when settlement calculation throws UNKNOWN_MODEL", async () => {
       const { client, history } = createRepoHarness();
       const tranche = await client.openTranche({
