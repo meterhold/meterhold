@@ -121,7 +121,7 @@ Every wrapped provider call resolves governance deterministically from lowest to
 | `wrap_bedrock` | `converse`, `converse_stream` (sync `boto3`) | Extracts `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens` from response/stream metadata, settles partial text on early stream close, strips `toolConfig` and caps `inferenceConfig.maxTokens=512` on salvage. *(Async callers wrap sync `boto3` via `asyncio.to_thread` or call `AsyncMeterHoldClient.acap`.)* |
 
 - **Multimodal safety:** Base64 data URIs (`data:image/...;base64,...`) and raw binary image/document blocks are estimated at a flat **`1,600` tokens per media block** in `O(1)` without copying multi-megabyte strings, preventing false `>200K` long-context denials.
-- **Disconnect policy:** Closing a stream (`break`, `GeneratorExit`, `.close()`) after `>= 1` text delta settles `COMPLETED` with `estimated_input_tokens + max(1, ceil(output_chars / 4))`. Upstream errors before the first chunk settle `CANCELLED` (`0` micro-USD).
+- **Disconnect policy:** Closing a stream (`break`, `GeneratorExit`, `.close()`) or hitting a mid-stream error after `>= 1` text delta or observed input/cache usage (such as Anthropic `message_start`) settles `COMPLETED` with observed/estimated usage (`estimated_input_tokens + max(1, ceil(output_chars / 4))` when text deltas were emitted). Upstream errors before any chunk or usage metadata settle `CANCELLED` (`0` micro-USD).
 
 ## 5. Verify Locally in 30 Seconds (Zero AWS Required)
 

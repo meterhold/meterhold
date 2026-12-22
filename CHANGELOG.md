@@ -25,8 +25,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Multi-target `scripts/sync-rate-cards.mjs` (`@meterhold/core`, `@meterhold/sdk`, `packages/python`), `spec/sigv4-vectors.json`, `scripts/test-polyglot-contract.mjs` (`pnpm run test:polyglot`), Python `3.11`/`3.12` CI matrix, tag-gated PyPI OIDC Trusted Publishing (`publish-pypi`), ADRs (`docs/adr/0001` & `0002`), user guides (`docs/guides/`), `docs/SECURITY_REVIEW.md`, `docs/DATA_MODEL.md`, `docs/RELEASE_RUNBOOK.md`, and runnable `examples/`.
 
 ### Fixed
-- Guarded `WrapStreamOptions` (`packages/sdk/src/wrap-stream.ts`) and Python `wrap_iterator` / `wrap_async_iterator` (`packages/python/src/meterhold/lease.py`) against `NaN` / `Infinity` / negative chunk & input estimates.
-- Added strict TypeScript `RunTranche` `rootRunId` / `maxRootRunMicroUsd` validation and `Math.ceil` cap normalization matching Python.
+- Guarded `RunTranche.close()` / `aclose()` against in-flight steps (`409 TRANCHE_BUSY`), correlated transport salvage tickets via one-time nonces (`salvageIdempotencyKey`), kept `UNKNOWN_MODEL` sub-leases retryable with explicit `actualMicroUsd`, charged reserved estimate when a completed LLM step omits all usage fields, and prevented post-callback `settle(COMPLETED)` failures from voiding completed work to `$0`.
+- Defaulted partial-stream disconnect billing (`settlePartialOnAbort` / `settle_partial_on_abort`) to `true` across TypeScript `wrapStream` / `wrapAsyncIterable`, Vercel AI `meterholdMiddleware`, Python `wrap_iterator` / `wrap_async_iterator`, and observed-usage stream aborts (e.g., Anthropic `message_start`).
+- Restricted Python `KeepAliveHttpPool` stale-socket retries strictly to idempotent requests (`GET`, `POST /v1/settle`, `POST /v1/reserve` with `idempotencyKey`), kept Python leases retryable on transient `MeterHoldUnavailableError`, collapsed sequential spaces/tabs in TS & Python AWS SigV4 header canonicalization (`spec/sigv4-vectors.json`), added 5-minute default container-credential TTL when `Expiration` is omitted, and enforced nonnegative ceiling token normalization across TS and Python.
 
 ---
 
