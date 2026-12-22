@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "lambda-url-post-with-session-token",
+      "description": "Lambda Function URL POST /v1/reserve with JSON body, trimmed custom headers, and STS sessionToken",
+      "method": "POST",
+      "url": "https://abc123xyz.lambda-url.us-west-2.on.aws/v1/reserve",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-MeterHold-Key": "  mh-shared-secret  "
+      },
+      "body": "{\"tenantId\":\"acme\",\"model\":\"gpt-5.2\",\"maxOutputTokens\":256,\"estimatedInputTokens\":512}",
+      "now": "2026-12-21T15:04:05.000Z",
+      "region": "us-west-2",
+      "service": "lambda",
+      "credentials": {
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sessionToken": "AQoDYXdzEJr1234567890EXAMPLETOKEN"
+      },
+      "expectedService": "lambda",
+      "expectedRegion": "us-west-2",
+      "expectedHeaders": {
+        "content-type": "application/json",
+        "x-meterhold-key": "mh-shared-secret",
+        "host": "abc123xyz.lambda-url.us-west-2.on.aws",
+        "x-amz-date": "20261221T150405Z",
+        "x-amz-content-sha256": "47f12b59fc0ed8668de73069bd2490305bf9ac838c9c13f89ad826fc89717aaf",
+        "x-amz-security-token": "AQoDYXdzEJr1234567890EXAMPLETOKEN",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261221/us-west-2/lambda/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-meterhold-key, Signature=c27cf8be009507e9b30a76e518811b4793d2569f5f81576e73bd16b812e6ff47"
+      }
+    },
+    {
+      "name": "apigw-get-sorted-query-rfc3986-and-encoded-path",
+      "description": "API Gateway GET with empty body, unsorted query params, RFC 3986 !()*' characters, and pre-encoded %2D path normalization",
+      "method": "GET",
+      "url": "https://api99.execute-api.eu-west-1.amazonaws.com/v1/tenants/acme%2Dcorp/status?period=2026-12&filter=a%20b!()*'",
+      "headers": {},
+      "body": "",
+      "now": "2026-12-21T15:04:05.000Z",
+      "region": "eu-west-1",
+      "service": "execute-api",
+      "credentials": {
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      },
+      "expectedService": "execute-api",
+      "expectedRegion": "eu-west-1",
+      "expectedHeaders": {
+        "host": "api99.execute-api.eu-west-1.amazonaws.com",
+        "x-amz-date": "20261221T150405Z",
+        "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261221/eu-west-1/execute-api/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=07c1dca72b460d84dfbd8a976c1c34a9bf780f971342dff1836beb9c8da7154a"
+      }
+    },
+    {
+      "name": "custom-domain-post-explicit-region",
+      "description": "Custom domain POST /v1/settle omitting inferred region and signing with explicit us-east-1 execute-api target",
+      "method": "POST",
+      "url": "https://meterhold.internal.example.com/v1/settle",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"reservationId\":\"res_01\",\"outcome\":\"COMPLETED\",\"inputTokens\":512,\"outputTokens\":128}",
+      "now": "2026-12-21T15:04:05.000Z",
+      "region": "us-east-1",
+      "service": "execute-api",
+      "credentials": {
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+      },
+      "expectedService": "execute-api",
+      "expectedRegion": null,
+      "expectedHeaders": {
+        "content-type": "application/json",
+        "host": "meterhold.internal.example.com",
+        "x-amz-date": "20261221T150405Z",
+        "x-amz-content-sha256": "2a9b85601760b50c0dee458a356dd800816325b27f261d1ef31ff998113be575",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261221/us-east-1/execute-api/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=1ec81f36571e3985bb83e2ebe06e90a45df986d2329b7475c6eb58c165b42098"
+      }
+    },
+    {
+      "name": "unicode-utf8-body-sha256",
+      "description": "Lambda Function URL POST with multi-byte UTF-8 JSON body verifying UTF-8 byte hashing in x-amz-content-sha256",
+      "method": "POST",
+      "url": "https://abc123xyz.lambda-url.ap-northeast-1.on.aws/v1/reserve",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": "{\"tenantId\":\"acme\",\"note\":\"café — €100\"}",
+      "now": "2026-12-21T15:04:05.000Z",
+      "region": "ap-northeast-1",
+      "service": "lambda",
+      "credentials": {
+        "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sessionToken": "FwoGZXIvYXdzEBYaDEXAMPLEUTF8TOKEN=="
+      },
+      "expectedService": "lambda",
+      "expectedRegion": "ap-northeast-1",
+      "expectedHeaders": {
+        "content-type": "application/json; charset=utf-8",
+        "host": "abc123xyz.lambda-url.ap-northeast-1.on.aws",
+        "x-amz-date": "20261221T150405Z",
+        "x-amz-content-sha256": "8df3afc674c9b72d8e8c837a17b30837b21b40f39fb7e3b7abeeda176ecd473a",
+        "x-amz-security-token": "FwoGZXIvYXdzEBYaDEXAMPLEUTF8TOKEN==",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261221/ap-northeast-1/lambda/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=a94266638bbbab6f8561615bafa14d20b0146003b0d3d94a3632bd22990fdb75"
+      }
+    }
+  ]
+}

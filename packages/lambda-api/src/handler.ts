@@ -8,7 +8,7 @@ import {
 } from "@meterhold/core";
 import { header, route, type HttpEvent } from "./router.js";
 
-export const SERVICE_VERSION = "0.4.0";
+export const SERVICE_VERSION = "0.5.0";
 
 export interface HandlerResponse {
   statusCode: number;

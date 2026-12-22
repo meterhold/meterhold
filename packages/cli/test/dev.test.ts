@@ -101,7 +101,7 @@ describe("meterhold dev", () => {
     }
   });
 
-  it("reports v0.4.0 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
+  it("reports v0.5.0 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
     const trusted = await startDevServer({
       port: 0,
       hardCapMicroUsd: 10_000_000,
@@ -117,7 +117,7 @@ describe("meterhold dev", () => {
       expect(await health.json()).toEqual({
         ok: true,
         service: "meterhold",
-        version: "0.4.0",
+        version: "0.5.0",
       });
 
       const baggage = "meterhold-tenant=acme, meterhold-root-run=wf-root-1, meterhold-root-cap=500";

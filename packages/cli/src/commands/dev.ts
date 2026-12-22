@@ -76,7 +76,7 @@ async function routeDev(
   read: () => Promise<string>,
 ): Promise<{ status: number; body: unknown }> {
   if (method === "GET" && url.pathname === "/health") {
-    return { status: 200, body: { ok: true, service: "meterhold", version: "0.4.0" } };
+    return { status: 200, body: { ok: true, service: "meterhold", version: "0.5.0" } };
   }
   const statusMatch = /^\/v1\/tenants\/([^/]+)\/status$/.exec(url.pathname);
   const encodedTenant = statusMatch?.[1];

@@ -25,3 +25,9 @@ export { wrapAsyncIterable, wrapStream, type StreamFinalizer, type WrapStreamOpt
 export { withCap, type CapRequest, type CapSuccess, type CapFnResult, type LeaseView, type LoopPolicy } from "./with-cap.js";
 export { formatMeterHoldBaggage, parseMeterHoldBaggage, type MeterHoldBaggage } from "./baggage.js";
 export { salvageReserveBody } from "./salvage.js";
+export {
+  DEFAULT_RATE_CARD,
+  RATE_CARD_AS_OF,
+  type SdkRateCard,
+  type SdkRateCardEntry,
+} from "./default-rate-card.generated.js";
