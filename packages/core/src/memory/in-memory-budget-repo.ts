@@ -23,6 +23,7 @@ export interface InMemoryBudgetOptions {
   tenantCaps?: Record<string, TenantCapSeed>;
   breachAlertCooldownSeconds?: number;
   softWarnPct?: number;
+  autoThrottleOnSoftWarn?: boolean;
   defaultRunHardCapMicroUsd?: number;
 }
 
@@ -108,6 +109,7 @@ export class InMemoryBudgetRepository implements BudgetRepositoryPort {
       rateCard: this.options.rateCard ?? DEFAULT_RATE_CARD,
       breachAlertCooldownSeconds: this.options.breachAlertCooldownSeconds ?? 300,
       softWarnPct: this.options.softWarnPct ?? 80,
+      autoThrottleOnSoftWarn: this.options.autoThrottleOnSoftWarn ?? false,
       now: (this.options.clock ?? systemClock).now(),
       newReservationId: () => this.ids.newReservationId(),
     };

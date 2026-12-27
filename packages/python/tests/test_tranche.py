@@ -22,6 +22,7 @@ from meterhold import (
     TrancheConfig,
     hash_step,
 )
+from meterhold._tranche_core import lookup_sdk_rate, merge_sdk_rate_cards
 from meterhold.tranche import serialize_tranche_summary
 
 
@@ -300,6 +301,66 @@ class FakeLedgerBackend:
 
 
 class TestRunTrancheSync(unittest.TestCase):
+    def test_lookup_sdk_rate_normalizes_bedrock_and_date_suffixes_and_respects_overrides(
+        self,
+    ) -> None:
+        for model in (
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "o3-mini",
+            "o4-mini",
+            "claude-3-7-sonnet",
+            "anthropic.claude-3-7-sonnet",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            "us.amazon.nova-pro-v1:0",
+            "gpt-4o-2024-11-20",
+            "gpt-4.1-2025-04-14",
+            "claude-sonnet-4-5-20250929",
+            "claude-3-7-sonnet-20250219",
+        ):
+            self.assertIsNotNone(lookup_sdk_rate(DEFAULT_RATE_CARD, model), f"expected match for {model}")
+
+        self.assertEqual(
+            lookup_sdk_rate(DEFAULT_RATE_CARD, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
+        )
+        self.assertEqual(
+            lookup_sdk_rate(DEFAULT_RATE_CARD, "gpt-4o-2024-11-20"),
+            DEFAULT_RATE_CARD["gpt-4o"],
+        )
+        self.assertEqual(
+            lookup_sdk_rate(DEFAULT_RATE_CARD, "claude-3-7-sonnet-20250219"),
+            DEFAULT_RATE_CARD["claude-3-7-sonnet"],
+        )
+
+        custom_entry = {
+            **DEFAULT_RATE_CARD["claude-sonnet-4-5"],
+            "inputMicroUsdPer1M": 9_999_999,
+        }
+        custom_versioned = {
+            **DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
+            "inputMicroUsdPer1M": 7_777_777,
+        }
+        merged = merge_sdk_rate_cards(
+            {
+                "claude-sonnet-4-5-20250929": custom_entry,
+                "anthropic.claude-sonnet-4-5-20250929-v1:0": custom_versioned,
+            }
+        )
+        self.assertEqual(lookup_sdk_rate(merged, "claude-sonnet-4-5-20250929"), custom_entry)
+        self.assertEqual(
+            lookup_sdk_rate(merged, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            custom_versioned,
+        )
+        self.assertIsNone(lookup_sdk_rate(merged, "us.unknown.model-20260101-v1:0"))
+        for forbidden in ("constructor", "__proto__", "prototype", "us.constructor-20260101-v1:0"):
+            self.assertIsNone(lookup_sdk_rate(merged, forbidden))
+
     def test_five_heterogeneous_steps_collapse_into_one_reserve_and_one_settle(self) -> None:
         backend = FakeLedgerBackend()
         client = MeterHoldClient(transport=backend)

@@ -1,10 +1,14 @@
 import { epochSeconds, periodOf } from "../ports/clock.js";
 import type { ReserveRequest, SettleRequest } from "./schemas.js";
 import { boundReceiptSummary, judgeDedupe, type DedupeRecord } from "./dedupe-key.js";
-import { applySettle, capMapKey, type EngineConfig, type MemoryDb } from "./state-machine.js";
+import { capMapKey, expireOpenReservation, type EngineConfig, type MemoryDb } from "./state-machine.js";
 import type { ReserveResult, SettlementReceipt } from "./types.js";
 
 export { boundReceiptSummary } from "./dedupe-key.js";
+
+export function dedupeMapKey(tenantId: string, dedupeKey: string): string {
+  return `${tenantId}#${dedupeKey}`;
+}
 
 function addPrevented(db: MemoryDb, tenantId: string, period: string, amount: number): void {
   const cap = db.caps.get(capMapKey(tenantId, period));
@@ -13,28 +17,18 @@ function addPrevented(db: MemoryDb, tenantId: string, period: string, amount: nu
 }
 
 function releaseExpired(db: MemoryDb, record: DedupeRecord, config: EngineConfig): boolean {
+  const nowEpoch = epochSeconds(config.now);
   if (record.reservationId) {
     const reservation = db.reservations.get(record.reservationId);
-    if (reservation && (reservation.status === "OPEN" || reservation.status === "EXPIRED")) {
-      const settled = applySettle(
-        db,
-        {
-          reservationId: record.reservationId,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          reasoningTokens: 0,
-          outcome: "CANCELLED",
-        },
-        config,
-      );
-      if (!settled.ok) return false;
+    if (reservation && reservation.status === "OPEN") {
+      if (!expireOpenReservation(db, reservation, nowEpoch, config.now.toISOString())) {
+        return false;
+      }
     }
   }
   record.status = "RELEASED";
-  record.ttl = epochSeconds(config.now) + 60;
-  db.dedupes.set(record.dedupeKey, record);
+  record.ttl = nowEpoch + 60;
+  db.dedupes.set(dedupeMapKey(record.tenantId, record.dedupeKey), record);
   return true;
 }
 
@@ -64,7 +58,10 @@ export function gateActionDedupe(db: MemoryDb, prepared: ReserveRequest, config:
   if (prepared.dedupeKey === undefined) return undefined;
   const nowEpoch = epochSeconds(config.now);
   const period = periodOf(config.now);
-  const verdict = judgeDedupe(db.dedupes.get(prepared.dedupeKey), nowEpoch);
+  const verdict = judgeDedupe(
+    db.dedupes.get(dedupeMapKey(prepared.tenantId, prepared.dedupeKey)),
+    nowEpoch,
+  );
   if (verdict.kind === "conflict") {
     return {
       ok: false,
@@ -100,7 +97,7 @@ export function armInFlight(db: MemoryDb, prepared: ReserveRequest, reservationI
     holdMicroUsd: prepared.estMicroUsd ?? 0,
     receiptTtlSeconds: receiptTtl,
   };
-  db.dedupes.set(prepared.dedupeKey, record);
+  db.dedupes.set(dedupeMapKey(prepared.tenantId, prepared.dedupeKey), record);
   const reservation = db.reservations.get(reservationId);
   if (!reservation) return;
   reservation.dedupeKey = prepared.dedupeKey;
@@ -108,10 +105,10 @@ export function armInFlight(db: MemoryDb, prepared: ReserveRequest, reservationI
 }
 
 export function syncSettledDedupe(db: MemoryDb, request: SettleRequest, receipt: SettlementReceipt, now: Date): void {
-  const key = db.reservations.get(request.reservationId)?.dedupeKey;
-  if (key === undefined) return;
-  const record = db.dedupes.get(key);
-  if (!record) return;
+  const reservation = db.reservations.get(request.reservationId);
+  if (!reservation?.dedupeKey) return;
+  const record = db.dedupes.get(dedupeMapKey(reservation.tenantId, reservation.dedupeKey));
+  if (!record || record.reservationId !== request.reservationId) return;
   const nowEpoch = epochSeconds(now);
   if (request.outcome !== "COMPLETED") {
     record.status = "RELEASED";

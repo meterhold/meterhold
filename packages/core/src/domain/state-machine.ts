@@ -58,6 +58,7 @@ export interface EngineConfig {
   rateCard: RateCard;
   breachAlertCooldownSeconds: number;
   softWarnPct: number;
+  autoThrottleOnSoftWarn?: boolean;
   now: Date;
   newReservationId: () => string;
 }
@@ -462,13 +463,24 @@ function breachEvent(cap: CapRecord, requestedMicroUsd: number): DomainEvent {
   };
 }
 
-function finishCommit(cap: CapRecord, reservationId: string, db: MemoryDb, nowEpoch: number): ReserveSuccess {
+function finishCommit(
+  cap: CapRecord,
+  reservationId: string,
+  db: MemoryDb,
+  nowEpoch: number,
+  autoThrottleOnSoftWarn = false,
+): ReserveSuccess {
   const reservation = db.reservations.get(reservationId);
   if (!reservation) {
     throw new Error("reservation missing after commit");
   }
   const events: DomainEvent[] = [];
-  if (claimSoftWarn(cap, nowEpoch)) events.push(softWarnEvent(cap));
+  if (claimSoftWarn(cap, nowEpoch)) {
+    events.push(softWarnEvent(cap));
+    if (autoThrottleOnSoftWarn && cap.status === "ACTIVE") {
+      cap.status = "THROTTLED";
+    }
+  }
   return successFrom(reservation, false, events, cap);
 }
 
@@ -537,16 +549,15 @@ function rootDenied(prepared: ReserveRequest, est: number, db: MemoryDb): Reserv
   );
 }
 
-export function reclaimReservation(
+export function expireOpenReservation(
   db: MemoryDb,
-  reservationId: string,
+  res: ReservationRecord,
   nowEpoch: number,
   nowIso: string,
-): "reclaimed" | "raced" {
-  const res = db.reservations.get(reservationId);
-  if (res?.status !== "OPEN" || res.expiresAtEpoch > nowEpoch) return "raced";
+): boolean {
+  if (res.status !== "OPEN") return false;
   const cap = db.caps.get(capMapKey(res.tenantId, res.period));
-  if (!cap || cap.reservedMicroUsd < res.estMicroUsd) return "raced";
+  if (!cap || cap.reservedMicroUsd < res.estMicroUsd) return false;
   res.status = "EXPIRED";
   res.ttl = nowEpoch + 604_800;
   cap.reservedMicroUsd -= res.estMicroUsd;
@@ -559,7 +570,25 @@ export function reclaimReservation(
       run.headroomMicroUsd = (run.headroomMicroUsd ?? 0) + res.estMicroUsd;
     }
   }
-  return "reclaimed";
+  if (res.rootRunId && res.rootRunId !== res.runId) {
+    const rootRun = db.runs.get(runMapKey(res.tenantId, res.rootRunId));
+    if (rootRun && rootRun.reservedMicroUsd >= res.estMicroUsd) {
+      rootRun.reservedMicroUsd -= res.estMicroUsd;
+      rootRun.headroomMicroUsd = (rootRun.headroomMicroUsd ?? 0) + res.estMicroUsd;
+    }
+  }
+  return true;
+}
+
+export function reclaimReservation(
+  db: MemoryDb,
+  reservationId: string,
+  nowEpoch: number,
+  nowIso: string,
+): "reclaimed" | "raced" {
+  const res = db.reservations.get(reservationId);
+  if (res?.status !== "OPEN" || res.expiresAtEpoch > nowEpoch) return "raced";
+  return expireOpenReservation(db, res, nowEpoch, nowIso) ? "reclaimed" : "raced";
 }
 
 export function reclaimExpired(
@@ -625,9 +654,10 @@ function fallbackReserve(
     primary: number;
     prepared: ReserveRequest;
     nowEpoch: number;
+    autoThrottleOnSoftWarn: boolean;
   },
 ): ReserveResult | undefined {
-  const { commitBase, cap, seed, card, primary, prepared, nowEpoch } = input;
+  const { commitBase, cap, seed, card, primary, prepared, nowEpoch, autoThrottleOnSoftWarn } = input;
   if (prepared.kind === "action") return undefined;
   const fallbackModel = suggestRescue(cap, seed, card, prepared.model);
   if (!fallbackModel || fallbackModel === prepared.model) return undefined;
@@ -640,7 +670,9 @@ function fallbackReserve(
     est: fallbackEst,
     allowThrottled: true,
   });
-  if (fallbackAttempt.ok) return finishCommit(fallbackAttempt.cap, commitBase.reservationId, db, nowEpoch);
+  if (fallbackAttempt.ok) {
+    return finishCommit(fallbackAttempt.cap, commitBase.reservationId, db, nowEpoch, autoThrottleOnSoftWarn);
+  }
   if (fallbackAttempt.reason === "dup") {
     return resolveDuplicate(db, commitBase.reservationId, commitBase.fingerprint, prepared.tenantId);
   }
@@ -736,14 +768,22 @@ export function applyReserve(
     softWarnPct: config.softWarnPct,
   };
 
+  const autoThrottleOnSoftWarn = config.autoThrottleOnSoftWarn ?? false;
   const primaryAttempt = attemptCommit(db, commitBase);
-  if (primaryAttempt.ok) return finishCommit(primaryAttempt.cap, reservationId, db, nowEpoch);
+  if (primaryAttempt.ok) {
+    return finishCommit(primaryAttempt.cap, reservationId, db, nowEpoch, autoThrottleOnSoftWarn);
+  }
   if (primaryAttempt.reason === "dup") return resolveDuplicate(db, reservationId, fingerprint, prepared.tenantId);
-  if (primaryAttempt.reason === "run") return runDenied(prepared, primary, db);
-  if (primaryAttempt.reason === "root") return rootDenied(prepared, primary, db);
-  if (reclaimAndRetry(db, prepared, config, period, nowEpoch, retried)) {
+  if (
+    (primaryAttempt.reason === "cap" ||
+      primaryAttempt.reason === "run" ||
+      primaryAttempt.reason === "root") &&
+    reclaimAndRetry(db, prepared, config, period, nowEpoch, retried)
+  ) {
     return applyReserve(db, prepared, config, true);
   }
+  if (primaryAttempt.reason === "run") return runDenied(prepared, primary, db);
+  if (primaryAttempt.reason === "root") return rootDenied(prepared, primary, db);
 
   const cap = db.caps.get(capMapKey(prepared.tenantId, period));
   if (!cap && seed.hardCap <= 0) {
@@ -759,6 +799,7 @@ export function applyReserve(
       primary,
       prepared,
       nowEpoch,
+      autoThrottleOnSoftWarn,
     }) ??
     budgetExceeded(
       db,

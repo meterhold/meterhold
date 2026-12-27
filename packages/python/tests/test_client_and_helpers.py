@@ -142,6 +142,19 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(parse_meterhold_baggage("meterhold-tenant=%ZZ, meterhold-root-cap=-5"), {})
         self.assertEqual(parse_meterhold_baggage(None), {})
 
+    def test_baggage_raises_attribute_error_for_unknown_attributes_while_allowing_known_optional_fields(
+        self,
+    ) -> None:
+        parsed = parse_meterhold_baggage("meterhold-tenant=acme")
+        self.assertEqual(parsed.tenant_id, "acme")
+        self.assertEqual(parsed.tenantId, "acme")
+        self.assertIsNone(parsed.root_run_id)
+        self.assertIsNone(parsed.rootRunId)
+        self.assertIsNone(parsed.max_root_run_micro_usd)
+        self.assertIsNone(parsed.maxRootRunMicroUsd)
+        with self.assertRaises(AttributeError):
+            _ = parsed.nonexistent_field
+
     def test_hash_step_cross_language_jcs_parity(self) -> None:
         # Exact reference SHA-256 digests verified against @meterhold/sdk/src/hash-step.ts
         self.assertEqual(
@@ -212,6 +225,15 @@ class TestHelpers(unittest.TestCase):
             {"document": {"format": "pdf", "name": "spec", "source": {"bytes": b"abcdef"}}},
         )
         self.assertEqual(estimate_tokens(anthropic_and_bedrock), 4 * 1600)
+
+    def test_estimate_tokens_caps_uppercase_inline_base64_past_1024_bytes(self) -> None:
+        prompt = ("x" * 2048) + " DATA:image/png;BASE64," + ("A" * 100_000)
+        estimated = estimate_tokens(prompt)
+        self.assertLess(estimated, 3_000)
+        self.assertEqual(
+            estimated,
+            estimate_tokens_from_text(("x" * 2048) + " ") + MEDIA_BLOCK_ESTIMATED_TOKENS,
+        )
 
     def test_error_hierarchy_and_is_loop_or_run_cap(self) -> None:
         loop_err = MeterHoldDeniedError("LOOP_DETECTED", 429, {"pattern": "IDENTICAL_RETRY"})

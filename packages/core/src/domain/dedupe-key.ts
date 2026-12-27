@@ -44,7 +44,14 @@ export function dedupeKeyFor(input: {
   stepKey?: string;
 }): string {
   const scope = input.mode === "step" ? (input.stepKey ?? "") : "run";
-  const material = [input.tenantId, input.rootRunId, input.toolVendor ?? "custom", input.toolName, input.argsSha256, scope].join(":");
+  const material = JSON.stringify([
+    input.tenantId,
+    input.rootRunId,
+    input.toolVendor ?? "custom",
+    input.toolName,
+    input.argsSha256,
+    scope,
+  ]);
   return sha256Hex(material);
 }
 
