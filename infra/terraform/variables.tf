@@ -127,3 +127,23 @@ variable "trust_baggage_headers" {
   type        = bool
   default     = false
 }
+
+variable "auto_throttle_on_soft_warn" {
+  description = "Automatically transition ACTIVE monthly caps to THROTTLED (forcing fast-tier model fallback) when spend crosses soft_warn_pct."
+  type        = bool
+  default     = false
+}
+
+variable "lambda_s3_bucket" {
+  description = "Optional S3 bucket containing a pre-uploaded MeterHold Lambda zip for air-gapped deploys. Must be paired with lambda_s3_key."
+  type        = string
+  default     = null
+  nullable    = true
+}
+
+variable "lambda_s3_key" {
+  description = "Optional S3 object key of a pre-uploaded MeterHold Lambda zip for air-gapped deploys. Must be paired with lambda_s3_bucket."
+  type        = string
+  default     = null
+  nullable    = true
+}

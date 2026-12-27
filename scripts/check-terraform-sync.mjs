@@ -88,7 +88,11 @@ function validatePrimaryTerraform(primaryDir) {
   }
 
   const variables = parseVariableBlocks(variablesTf, "infra/terraform/variables.tf");
-  for (const requiredVar of ["enable_ledger_stream", "trust_baggage_headers"]) {
+  for (const requiredVar of [
+    "enable_ledger_stream",
+    "trust_baggage_headers",
+    "auto_throttle_on_soft_warn",
+  ]) {
     const block = variables.get(requiredVar);
     if (!block) {
       throw new Error(`infra/terraform/variables.tf is missing variable "${requiredVar}"`);
@@ -96,6 +100,30 @@ function validatePrimaryTerraform(primaryDir) {
     if (!/type\s*=\s*bool/.test(block) || !/default\s*=\s*false/.test(block)) {
       throw new Error(`infra/terraform/variables.tf variable "${requiredVar}" must be type = bool with default = false`);
     }
+  }
+
+  for (const nullableStrVar of ["lambda_s3_bucket", "lambda_s3_key"]) {
+    const block = variables.get(nullableStrVar);
+    if (!block) {
+      throw new Error(`infra/terraform/variables.tf is missing variable "${nullableStrVar}"`);
+    }
+    if (
+      !/type\s*=\s*string/.test(block) ||
+      !/default\s*=\s*null/.test(block) ||
+      !/nullable\s*=\s*true/.test(block)
+    ) {
+      throw new Error(
+        `infra/terraform/variables.tf variable "${nullableStrVar}" must be type = string with default = null and nullable = true`,
+      );
+    }
+  }
+
+  const gsi1Match =
+    /global_secondary_index\s*\{[\s\S]*?name\s*=\s*"GSI1"[\s\S]*?non_key_attributes\s*=\s*\[([\s\S]*?)\]/.exec(
+      dynamodbTf,
+    );
+  if (!gsi1Match || !/"rootRunId"/.test(gsi1Match[1])) {
+    throw new Error('infra/terraform/dynamodb.tf GSI1 non_key_attributes must include "rootRunId"');
   }
 
   if (
@@ -111,6 +139,11 @@ function validatePrimaryTerraform(primaryDir) {
   if (envMap.get("TRUST_BAGGAGE_HEADERS") !== 'var.trust_baggage_headers ? "true" : "false"') {
     throw new Error(
       'infra/terraform/lambda.tf must pass TRUST_BAGGAGE_HEADERS = var.trust_baggage_headers ? "true" : "false"',
+    );
+  }
+  if (envMap.get("AUTO_THROTTLE_ON_SOFT_WARN") !== 'var.auto_throttle_on_soft_warn ? "true" : "false"') {
+    throw new Error(
+      'infra/terraform/lambda.tf must pass AUTO_THROTTLE_ON_SOFT_WARN = var.auto_throttle_on_soft_warn ? "true" : "false"',
     );
   }
 

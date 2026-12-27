@@ -70,7 +70,7 @@ describe("lambda handler", () => {
       }),
     );
     expect(health.statusCode).toBe(200);
-    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.5.0" });
+    expect(JSON.parse(health.body)).toMatchObject({ ok: true, service: "meterhold", version: "0.5.1" });
     expect(health.headers["server-timing"]).toMatch(/^meterhold;dur=\d+\.\d$/);
   });
 
@@ -603,7 +603,7 @@ describe("lambda handler", () => {
       expect(rawLine).not.toContain(leakedPrompt);
       expect(JSON.parse(rawLine)).toMatchObject({
         service: "meterhold",
-        version: "0.5.0",
+        version: "0.5.1",
         level: "warn",
         event: "auth_denied",
         statusCode: 401,

@@ -188,7 +188,7 @@ export async function handleMcpMessage(
       id,
       result: {
         protocolVersion: "2024-11-05",
-        serverInfo: { name: "meterhold", version: "0.5.0" },
+        serverInfo: { name: "meterhold", version: "0.5.1" },
         capabilities: { tools: {} },
       },
     };

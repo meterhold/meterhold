@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { audit } from "./commands/audit.js";
 import { handleMcpLine, type McpOperator } from "./mcp.js";
 import { runDemo } from "./commands/demo.js";
-import { startDevServer } from "./commands/dev.js";
+import { startDevServer, type DevServerOptions } from "./commands/dev.js";
 import { init } from "./commands/init.js";
 import { replay, type ReplayOptions, type ReplayReport, type ReplayResult } from "./commands/replay.js";
 import { dynamoOperator } from "./operator.js";
@@ -187,16 +187,23 @@ async function writeInit(values: { dir?: string; cursor?: boolean; claude?: bool
   return 0;
 }
 
+export function buildDevOptions(values: {
+  port?: string;
+  "trust-baggage"?: boolean;
+  "auto-throttle-on-soft-warn"?: boolean;
+}): DevServerOptions {
+  return {
+    port: Number(values.port ?? "8787"),
+    trustBaggageHeaders: values["trust-baggage"] ?? false,
+    ...(values["auto-throttle-on-soft-warn"] ? { autoThrottleOnSoftWarn: true } : {}),
+  };
+}
+
 async function runDev(
   values: { port?: string; "trust-baggage"?: boolean; "auto-throttle-on-soft-warn"?: boolean },
   io: Io,
 ): Promise<number> {
-  const port = Number(values.port ?? "8787");
-  const server = await startDevServer({
-    port,
-    trustBaggageHeaders: values["trust-baggage"] ?? false,
-    autoThrottleOnSoftWarn: values["auto-throttle-on-soft-warn"] ?? false,
-  });
+  const server = await startDevServer(buildDevOptions(values));
   io.stdout(`meterhold dev listening on http://127.0.0.1:${server.port}\n`);
   await new Promise(() => undefined);
   return 0;

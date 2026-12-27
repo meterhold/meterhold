@@ -1,6 +1,7 @@
 data "aws_caller_identity" "current" {}
 
 data "archive_file" "lambda" {
+  count       = var.lambda_s3_bucket == null ? 1 : 0
   type        = "zip"
   source_file = "${path.module}/build/index.mjs"
   output_path = "${path.module}/build/lambda.zip"
@@ -17,8 +18,10 @@ resource "aws_lambda_function" "api" {
   runtime          = "nodejs22.x"
   handler          = "index.handler"
   architectures    = ["arm64"]
-  filename         = data.archive_file.lambda.output_path
-  source_code_hash = data.archive_file.lambda.output_base64sha256
+  filename         = var.lambda_s3_bucket == null ? data.archive_file.lambda[0].output_path : null
+  s3_bucket        = var.lambda_s3_bucket
+  s3_key           = var.lambda_s3_key
+  source_code_hash = var.lambda_s3_bucket == null ? data.archive_file.lambda[0].output_base64sha256 : null
   timeout          = 10
   memory_size      = var.memory_size
 
@@ -35,6 +38,14 @@ resource "aws_lambda_function" "api" {
       RATE_CARD_JSON                  = var.rate_card_json == null ? "" : var.rate_card_json
       TENANT_CAPS_JSON                = var.tenant_caps_json == null ? "" : var.tenant_caps_json
       TRUST_BAGGAGE_HEADERS           = var.trust_baggage_headers ? "true" : "false"
+      AUTO_THROTTLE_ON_SOFT_WARN      = var.auto_throttle_on_soft_warn ? "true" : "false"
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = (var.lambda_s3_bucket == null) == (var.lambda_s3_key == null)
+      error_message = "lambda_s3_bucket and lambda_s3_key must either both be set or both be null."
     }
   }
 

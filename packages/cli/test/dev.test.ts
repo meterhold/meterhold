@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { startDevServer } from "../src/commands/dev.js";
+import { buildDevOptions } from "../src/index.js";
 
 const fingerprint = "a".repeat(16);
 
@@ -103,7 +104,7 @@ describe("meterhold dev", () => {
     }
   });
 
-  it("reports v0.5.0 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
+  it("reports v0.5.1 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
     const trusted = await startDevServer({
       port: 0,
       hardCapMicroUsd: 10_000_000,
@@ -119,7 +120,7 @@ describe("meterhold dev", () => {
       expect(await health.json()).toEqual({
         ok: true,
         service: "meterhold",
-        version: "0.5.0",
+        version: "0.5.1",
       });
 
       const baggage = "meterhold-tenant=acme, meterhold-root-run=wf-root-1, meterhold-root-cap=500";
@@ -267,6 +268,39 @@ describe("meterhold dev", () => {
     } finally {
       await throttledServer.close();
       await defaultServer.close();
+    }
+  });
+
+  it("does not shadow autoThrottleOnSoftWarn: true in meterhold.config.json when --auto-throttle-on-soft-warn CLI flag is omitted", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-dev-cfg-"));
+    await writeFile(
+      path.join(dir, "meterhold.config.json"),
+      JSON.stringify({
+        defaultHardCapMicroUsd: 1_000,
+        softWarnPct: 80,
+        autoThrottleOnSoftWarn: true,
+      }),
+      "utf8",
+    );
+    const cliOpts = buildDevOptions({
+      port: "0",
+      "trust-baggage": false,
+      "auto-throttle-on-soft-warn": false,
+    });
+    expect("autoThrottleOnSoftWarn" in cliOpts).toBe(false);
+    const server = await startDevServer({ ...cliOpts, dir });
+    try {
+      const res = await post(server.port, {
+        tenantId: "acme",
+        kind: "action",
+        actionName: "tool.search",
+        maxOutputTokens: 0,
+        estMicroUsd: 850,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ tenantStatus: "THROTTLED" });
+    } finally {
+      await server.close();
     }
   });
 });

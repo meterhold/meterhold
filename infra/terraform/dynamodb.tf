@@ -38,6 +38,7 @@ resource "aws_dynamodb_table" "cap_table" {
       "estMicroUsd",
       "status",
       "runId",
+      "rootRunId",
     ]
   }
 
