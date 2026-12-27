@@ -65,61 +65,89 @@ export function createSigV4Fetch(options: SigV4FetchOptions): typeof fetch {
   const inner = options.fetchImpl ?? fetch;
   const credentials = bindCredentials(options.credentials);
   return async (input, init) => {
+    const isRequest = typeof Request !== "undefined" && input instanceof Request;
     const url = requestUrl(input);
     const inferred = inferAwsEndpointTarget(url);
     const region = options.region ?? inferred.region ?? process.env.AWS_REGION ?? "us-east-1";
     const service = options.service ?? inferred.service;
-    const rawBody =
-      init?.body !== undefined
-        ? init.body
-        : typeof Request !== "undefined" && input instanceof Request
-          ? input.body
-          : undefined;
-    const body = normalizeRequestBody(rawBody);
-    const headers = headerRecord(init?.headers);
-    const method =
-      init?.method ??
-      (typeof Request !== "undefined" && input instanceof Request ? input.method : undefined) ??
-      "GET";
+    const { bodyToSign, forwardedBody } = await resolveRequestBody(input, init);
+    const headers = {
+      ...(isRequest ? headerRecord(input.headers) : {}),
+      ...headerRecord(init?.headers),
+    };
+    const method = init?.method ?? (isRequest ? input.method : undefined) ?? "GET";
     const signed = signAwsRequest({
       method,
       url,
       headers,
-      body,
+      body: bodyToSign,
       region,
       service,
       credentials: await credentials(),
       now: options.now?.() ?? new Date(),
     });
-    return inner(url, {
+    const nextInit: RequestInit = {
       ...init,
-      ...(init?.method === undefined && typeof Request !== "undefined" && input instanceof Request
-        ? { method }
-        : {}),
+      method,
       headers: signed,
-      body: init?.body,
-    });
+    };
+    if (forwardedBody !== undefined) {
+      nextInit.body = forwardedBody;
+    } else {
+      delete nextInit.body;
+    }
+    return inner(url, nextInit);
   };
 }
 
-function normalizeRequestBody(raw: unknown): string | Uint8Array {
-  if (raw === undefined || raw === null) return "";
-  if (typeof raw === "string") return raw;
+type FetchBody = NonNullable<RequestInit["body"]>;
+
+async function resolveRequestBody(
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+): Promise<{ bodyToSign: string | Uint8Array; forwardedBody: RequestInit["body"] }> {
+  if (init?.body !== undefined) {
+    if (init.body === null) {
+      return { bodyToSign: "", forwardedBody: null };
+    }
+    return normalizeRequestBody(init.body);
+  }
+  if (typeof Request !== "undefined" && input instanceof Request && input.body !== null) {
+    const reqBytes = new Uint8Array(await input.clone().arrayBuffer());
+    return { bodyToSign: reqBytes, forwardedBody: reqBytes };
+  }
+  return { bodyToSign: "", forwardedBody: undefined };
+}
+
+function normalizeRequestBody(raw: FetchBody): { bodyToSign: string | Uint8Array; forwardedBody: FetchBody } {
+  if (typeof raw === "string") {
+    return { bodyToSign: raw, forwardedBody: raw };
+  }
   if (raw instanceof Uint8Array) {
-    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const copy = copyBytes(raw);
+    return { bodyToSign: copy, forwardedBody: copy };
   }
   if (raw instanceof ArrayBuffer) {
-    return new Uint8Array(raw);
+    const copy = copyBytes(new Uint8Array(raw));
+    return { bodyToSign: copy, forwardedBody: copy };
   }
   if (ArrayBuffer.isView(raw)) {
-    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const copy = copyBytes(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    return { bodyToSign: copy, forwardedBody: copy };
   }
   if (typeof URLSearchParams !== "undefined" && raw instanceof URLSearchParams) {
-    return raw.toString();
+    const encoded = raw.toString();
+    return { bodyToSign: encoded, forwardedBody: new URLSearchParams(encoded) };
   }
   throw new TypeError(
     "createSigV4Fetch supports string, Uint8Array, ArrayBuffer, ArrayBufferView, or URLSearchParams bodies",
   );
+}
+
+function copyBytes(view: Uint8Array) {
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  return copy;
 }
 
 function requestUrl(input: Parameters<typeof fetch>[0]): URL {
@@ -132,19 +160,21 @@ function headerRecord(headers: unknown): Record<string, string> {
   if (!headers) return record;
   if (typeof Headers !== "undefined" && headers instanceof Headers) {
     headers.forEach((value, key) => {
-      record[key] = value;
+      record[key.toLowerCase()] = value;
     });
     return record;
   }
   if (Array.isArray(headers)) {
     for (const pair of headers) {
-      if (Array.isArray(pair) && pair.length >= 2) record[String(pair[0])] = String(pair[1]);
+      if (Array.isArray(pair) && pair.length >= 2) {
+        record[String(pair[0]).toLowerCase()] = String(pair[1]);
+      }
     }
     return record;
   }
   if (typeof headers === "object") {
     for (const [key, value] of Object.entries(headers)) {
-      if (typeof value === "string") record[key] = value;
+      if (typeof value === "string") record[key.toLowerCase()] = value;
     }
   }
   return record;

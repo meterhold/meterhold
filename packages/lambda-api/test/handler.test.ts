@@ -1,4 +1,4 @@
-import { InMemoryBudgetRepository, capMapKey } from "@meterhold/core";
+import { InMemoryBudgetRepository, capMapKey, type BudgetRepositoryPort } from "@meterhold/core";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { createHandler, type HandlerLogEntry } from "../src/index.js";
@@ -612,6 +612,341 @@ describe("lambda handler", () => {
     } finally {
       logSpy.mockRestore();
     }
+  });
+
+  it("emits request_rejected on 400/404/413 and internal_error on 500 or thrown exceptions without leaking secrets", async () => {
+    const repo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 1_000_000,
+      rateCard,
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+    });
+    const entries: HandlerLogEntry[] = [];
+    const sharedKey = "top-secret-handler-key";
+    const leakedAuth = "Bearer top-secret-bearer-token";
+    const leakedBaggage = "meterhold-tenant=leaked-baggage-tenant-value";
+    const leakedPrompt = "ultra-sensitive-prompt-payload";
+    const leakedMalformed = "{bad-json-secret-payload";
+    const leakedHugeMarker = "oversized-secret-marker-";
+    const leakedReceipt = "sensitive-receipt-summary-never-log";
+
+    const handler = createHandler({
+      repo,
+      sharedKey,
+      logger: (entry) => {
+        entries.push(entry);
+      },
+    });
+
+    const authHeaders = {
+      "x-meterhold-key": sharedKey,
+      Authorization: leakedAuth,
+    };
+
+    // 1. 413 PAYLOAD_TOO_LARGE
+    const res413 = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { ...authHeaders, baggage: leakedBaggage },
+        body: leakedHugeMarker.repeat(800),
+      }),
+    );
+    expect(res413.statusCode).toBe(413);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 413,
+      error: "PAYLOAD_TOO_LARGE",
+      method: "POST",
+      path: "/v1/reserve",
+    });
+
+    // 2. 400 malformed JSON
+    const resMalformedJson = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { ...authHeaders, baggage: leakedBaggage },
+        body: leakedMalformed,
+      }),
+    );
+    expect(resMalformedJson.statusCode).toBe(400);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 400,
+      error: "VALIDATION_ERROR",
+      method: "POST",
+      path: "/v1/reserve",
+    });
+
+    // 3. 400 invalid status params & 404 unknown route
+    const resBadStatusParam = await handler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/tenants/acme/status",
+        queryStringParameters: { period: "2026/12" },
+        headers: authHeaders,
+      }),
+    );
+    expect(resBadStatusParam.statusCode).toBe(400);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 400,
+      error: "VALIDATION_ERROR",
+      method: "GET",
+      path: "/v1/tenants/acme/status",
+    });
+
+    const res404Route = await handler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/does-not-exist",
+        headers: authHeaders,
+      }),
+    );
+    expect(res404Route.statusCode).toBe(404);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 404,
+      error: "NOT_FOUND",
+      method: "GET",
+      path: "/v1/does-not-exist",
+    });
+
+    // 4. 400 baggage mismatch (logs safe body tenantId, never baggage header value)
+    const resBaggageConflict = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { ...authHeaders, baggage: leakedBaggage },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 10,
+          prompt: leakedPrompt,
+        }),
+      }),
+    );
+    expect(resBaggageConflict.statusCode).toBe(400);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 400,
+      error: "VALIDATION_ERROR",
+      method: "POST",
+      path: "/v1/reserve",
+      tenantId: "acme",
+    });
+
+    // 5. 400 UNKNOWN_MODEL from repo.reserve
+    const resUnknownModel = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: authHeaders,
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "unlisted-model",
+          maxOutputTokens: 8,
+          prompt: leakedPrompt,
+        }),
+      }),
+    );
+    expect(resUnknownModel.statusCode).toBe(400);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 400,
+      error: "UNKNOWN_MODEL",
+      method: "POST",
+      path: "/v1/reserve",
+      tenantId: "acme",
+    });
+
+    // 6. 400 VALIDATION_ERROR from repo.reserve (with unsafe tenantId excluded) & repo.settle
+    const unsafeTenant = "unsafe tenant#secret";
+    const resInvalidReserve = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: authHeaders,
+        body: JSON.stringify({ tenantId: unsafeTenant, prompt: leakedPrompt }),
+      }),
+    );
+    expect(resInvalidReserve.statusCode).toBe(400);
+
+    const resInvalidSettle = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/settle",
+        headers: authHeaders,
+        body: JSON.stringify({
+          reservationId: "res_bad_settle",
+          outcome: "NOT_AN_OUTCOME",
+          receiptSummary: leakedReceipt,
+        }),
+      }),
+    );
+    expect(resInvalidSettle.statusCode).toBe(400);
+    expect(entries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 400,
+      error: "VALIDATION_ERROR",
+      method: "POST",
+      path: "/v1/settle",
+      reservationId: "res_bad_settle",
+    });
+
+    // 7. 400 from repo.getStatus, 500 returned from repo.reserve/settle, and thrown exception caught in createHandler
+    let throwMode = false;
+    const faultEntries: HandlerLogEntry[] = [];
+    const faultRepo: BudgetRepositoryPort = {
+      async getStatus(tenantId) {
+        if (throwMode) throw new Error("DDB status socket timeout");
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "VALIDATION_ERROR",
+          body: { error: "VALIDATION_ERROR", tenantId },
+        };
+      },
+      async reserve() {
+        if (throwMode) throw new Error("DDB reserve unexpected failure");
+        return {
+          ok: false,
+          httpStatus: 500,
+          error: "INTERNAL",
+          body: { error: "INTERNAL" },
+          events: [],
+        };
+      },
+      async settle() {
+        return {
+          ok: false,
+          httpStatus: 500,
+          error: "INTERNAL",
+          body: { error: "INTERNAL", reservationId: "res_500" },
+        };
+      },
+    };
+    const faultHandler = createHandler({
+      repo: faultRepo,
+      sharedKey,
+      logger: (entry) => {
+        faultEntries.push(entry);
+      },
+    });
+
+    const status400 = await faultHandler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/tenants/acme/status",
+        headers: authHeaders,
+      }),
+    );
+    expect(status400.statusCode).toBe(400);
+    expect(faultEntries).toContainEqual({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: 400,
+      error: "VALIDATION_ERROR",
+      method: "GET",
+      path: "/v1/tenants/acme/status",
+      tenantId: "acme",
+    });
+
+    const reserve500 = await faultHandler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: authHeaders,
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 10,
+          prompt: leakedPrompt,
+        }),
+      }),
+    );
+    expect(reserve500.statusCode).toBe(500);
+    expect(faultEntries).toContainEqual({
+      level: "error",
+      event: "internal_error",
+      statusCode: 500,
+      error: "INTERNAL",
+      method: "POST",
+      path: "/v1/reserve",
+      tenantId: "acme",
+    });
+
+    const settle500 = await faultHandler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/settle",
+        headers: authHeaders,
+        body: JSON.stringify({
+          reservationId: "res_500",
+          actualMicroUsd: 10,
+          receiptSummary: leakedReceipt,
+        }),
+      }),
+    );
+    expect(settle500.statusCode).toBe(500);
+    expect(faultEntries).toContainEqual({
+      level: "error",
+      event: "internal_error",
+      statusCode: 500,
+      error: "INTERNAL",
+      method: "POST",
+      path: "/v1/settle",
+      reservationId: "res_500",
+    });
+
+    throwMode = true;
+    const vendorSecretBaggage = "meterhold-tenant=acme,vendor-secret=never-leak-on-500";
+    const thrown500 = await faultHandler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { ...authHeaders, baggage: vendorSecretBaggage },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          prompt: leakedPrompt,
+        }),
+      }),
+    );
+    expect(thrown500.statusCode).toBe(500);
+    expect(JSON.parse(thrown500.body)).toEqual({ error: "INTERNAL" });
+    expect(thrown500.headers["server-timing"]).toMatch(/^meterhold;dur=\d+\.\d$/);
+    expect(faultEntries).toContainEqual({
+      level: "error",
+      event: "internal_error",
+      statusCode: 500,
+      error: "INTERNAL",
+      method: "POST",
+      path: "/v1/reserve",
+      message: "DDB reserve unexpected failure",
+    });
+
+    const serialized = JSON.stringify([...entries, ...faultEntries]);
+    expect(serialized).not.toContain(sharedKey);
+    expect(serialized).not.toContain(leakedAuth);
+    expect(serialized).not.toContain(leakedBaggage);
+    expect(serialized).not.toContain("leaked-baggage-tenant-value");
+    expect(serialized).not.toContain("never-leak-on-500");
+    expect(serialized).not.toContain(leakedPrompt);
+    expect(serialized).not.toContain(leakedMalformed);
+    expect(serialized).not.toContain(leakedHugeMarker);
+    expect(serialized).not.toContain(leakedReceipt);
+    expect(serialized).not.toContain(unsafeTenant);
   });
 });
 

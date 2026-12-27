@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  IDENTIFIER_PATTERN,
+  PERIOD_PATTERN,
   resolveReserveBaggage,
   type BudgetRepositoryPort,
   type DomainEvent,
@@ -61,7 +63,22 @@ function isHealth(event: HttpEvent): boolean {
 export function createHandler(deps: HandlerDeps) {
   return async function handle(event: HttpEvent): Promise<HandlerResponse> {
     const started = performance.now();
-    const response = await dispatch(deps, event);
+    const log = deps.logger ?? defaultLogger;
+    let response: HandlerResponse;
+    try {
+      response = await dispatch(deps, event, log);
+    } catch (err) {
+      log({
+        level: "error",
+        event: "internal_error",
+        statusCode: 500,
+        error: "INTERNAL",
+        method: event.requestContext?.http?.method?.toUpperCase() ?? "",
+        path: event.rawPath ?? "",
+        message: err instanceof Error ? err.message : "unexpected error",
+      });
+      response = json(500, { error: "INTERNAL" });
+    }
     return {
       ...response,
       headers: {
@@ -72,8 +89,13 @@ export function createHandler(deps: HandlerDeps) {
   };
 }
 
-async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerResponse> {
-  const log = deps.logger ?? defaultLogger;
+async function dispatch(
+  deps: HandlerDeps,
+  event: HttpEvent,
+  log: (entry: HandlerLogEntry) => void,
+): Promise<HandlerResponse> {
+  const method = event.requestContext?.http?.method?.toUpperCase() ?? "";
+  const path = event.rawPath ?? "";
   if (!isHealth(event) && deps.sharedKey) {
     const presented = header(event, "x-meterhold-key");
     if (!presented || !sharedKeysMatch(presented, deps.sharedKey)) {
@@ -82,21 +104,55 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
         event: "auth_denied",
         statusCode: 401,
         error: "UNAUTHORIZED",
-        method: event.requestContext?.http?.method?.toUpperCase() ?? "",
-        path: event.rawPath ?? "",
+        method,
+        path,
         reason: presented ? "invalid_key" : "missing_key",
       });
       return json(401, { error: "UNAUTHORIZED" });
     }
   }
   const routed = route(event);
-  if (routed.kind === "error") return json(routed.status, routed.body);
+  if (routed.kind === "error") {
+    const error = typeof routed.body.error === "string" ? routed.body.error : "VALIDATION_ERROR";
+    log({
+      level: "warn",
+      event: "request_rejected",
+      statusCode: routed.status,
+      error,
+      method,
+      path,
+    });
+    return json(routed.status, routed.body);
+  }
   if (routed.kind === "health") {
     return json(200, { ok: true, service: "meterhold", version: SERVICE_VERSION });
   }
   if (routed.kind === "status") {
     const period = routed.period ?? periodOf(deps.now?.() ?? new Date());
     const status = await deps.repo.getStatus(routed.tenantId, period);
+    if (!status.ok) {
+      if (status.httpStatus === 400) {
+        log({
+          level: "warn",
+          event: "request_rejected",
+          statusCode: 400,
+          error: status.error,
+          method,
+          path,
+          tenantId: routed.tenantId,
+        });
+      } else if (status.httpStatus >= 500) {
+        log({
+          level: "error",
+          event: "internal_error",
+          statusCode: status.httpStatus,
+          error: status.error,
+          method,
+          path,
+          tenantId: routed.tenantId,
+        });
+      }
+    }
     return json(status.httpStatus, status.body);
   }
   if (routed.kind === "reserve") {
@@ -104,14 +160,37 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
       trustBaggageHeaders: deps.trustBaggageHeaders === true,
     });
     if (!baggageResolved.ok) {
+      const tenantId = safeId(routed.body, "tenantId");
+      log({
+        level: "warn",
+        event: "request_rejected",
+        statusCode: 400,
+        error: "VALIDATION_ERROR",
+        method,
+        path,
+        ...(tenantId === undefined ? {} : { tenantId }),
+      });
       return json(400, { error: "VALIDATION_ERROR", message: baggageResolved.issue });
     }
     const result = await deps.repo.reserve(baggageResolved.body);
     await publish(deps.bus, result.events, log);
     if (!result.ok) {
-      if (result.httpStatus === 429) {
-        const tenantId = typeof result.body.tenantId === "string" ? result.body.tenantId : undefined;
-        const period = typeof result.body.period === "string" ? result.body.period : undefined;
+      const tenantId = safeId(result.body, "tenantId") ?? safeId(baggageResolved.body, "tenantId");
+      const period =
+        typeof result.body.period === "string" && PERIOD_PATTERN.test(result.body.period)
+          ? result.body.period
+          : undefined;
+      if (result.httpStatus === 400) {
+        log({
+          level: "warn",
+          event: "request_rejected",
+          statusCode: 400,
+          error: result.error,
+          method,
+          path,
+          ...(tenantId === undefined ? {} : { tenantId }),
+        });
+      } else if (result.httpStatus === 429) {
         log({
           level: "warn",
           event: "budget_denied",
@@ -123,9 +202,12 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
       } else if (result.httpStatus >= 500) {
         log({
           level: "error",
-          event: "reserve_failed",
+          event: "internal_error",
           statusCode: result.httpStatus,
           error: result.error,
+          method,
+          path,
+          ...(tenantId === undefined ? {} : { tenantId }),
         });
       }
       return json(result.httpStatus, result.body);
@@ -134,14 +216,25 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
   }
   const settled = await deps.repo.settle(routed.body);
   if (!settled.ok) {
-    if (settled.httpStatus >= 500) {
-      const reservationId =
-        typeof settled.body.reservationId === "string" ? settled.body.reservationId : undefined;
+    const reservationId = safeId(settled.body, "reservationId") ?? safeId(routed.body, "reservationId");
+    if (settled.httpStatus === 400) {
+      log({
+        level: "warn",
+        event: "request_rejected",
+        statusCode: 400,
+        error: settled.error,
+        method,
+        path,
+        ...(reservationId === undefined ? {} : { reservationId }),
+      });
+    } else if (settled.httpStatus >= 500) {
       log({
         level: "error",
-        event: "settle_failed",
+        event: "internal_error",
         statusCode: settled.httpStatus,
         error: settled.error,
+        method,
+        path,
         ...(reservationId === undefined ? {} : { reservationId }),
       });
     }
@@ -161,6 +254,12 @@ async function dispatch(deps: HandlerDeps, event: HttpEvent): Promise<HandlerRes
     });
   }
   return json(200, { status: settled.status, idempotent: settled.idempotent, receipt: settled.receipt });
+}
+
+function safeId(record: unknown, field: "tenantId" | "reservationId"): string | undefined {
+  if (typeof record !== "object" || record === null || Array.isArray(record)) return undefined;
+  const value = (record as Record<string, unknown>)[field];
+  return typeof value === "string" && IDENTIFIER_PATTERN.test(value) ? value : undefined;
 }
 
 function reservePayload(result: ReserveSuccess): Record<string, unknown> {

@@ -188,4 +188,117 @@ describe("createSigV4Fetch", () => {
     });
     await expect(signed(endpoint, { method: "POST", body: stream })).rejects.toThrow(TypeError);
   });
+
+  it("merges Request headers case-insensitively, signs and forwards Request bodies, snapshots mutable buffers, and still rejects direct ReadableStream init bodies", async () => {
+    const calls: { url: string; init: RequestInit | undefined }[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      return new Response("{}", { status: 200 });
+    };
+    const now = new Date("2026-12-17T00:00:00.000Z");
+    const endpoint = "https://abc.lambda-url.us-west-2.on.aws/v1/reserve";
+    const signed = createSigV4Fetch({
+      credentials,
+      fetchImpl,
+      now: () => now,
+    });
+
+    // 1. Bodyless Request with Request headers + case-insensitive init.headers override
+    const getReq = new Request(endpoint, {
+      headers: {
+        "x-custom": "from-req",
+        "x-override": "old",
+      },
+    });
+    await signed(getReq, {
+      headers: {
+        "X-Override": "new",
+      },
+    });
+
+    const firstCall = calls[0];
+    expect(firstCall?.url).toBe(endpoint);
+    expect(firstCall?.init?.method).toBe("GET");
+    expect(firstCall?.init?.body).toBeUndefined();
+    expect("body" in (firstCall?.init ?? {})).toBe(false);
+
+    const firstRawHeaders = (firstCall?.init?.headers ?? {}) as Record<string, string>;
+    const overrideKeys = Object.keys(firstRawHeaders).filter((k) => k.toLowerCase() === "x-override");
+    expect(overrideKeys).toEqual(["x-override"]);
+    expect(firstRawHeaders["x-override"]).toBe("new");
+    expect(firstRawHeaders["x-custom"]).toBe("from-req");
+
+    const expectedGetSigned = signAwsRequest({
+      method: "GET",
+      url: new URL(endpoint),
+      headers: {
+        "x-custom": "from-req",
+        "x-override": "new",
+      },
+      body: "",
+      region: "us-west-2",
+      service: "lambda",
+      credentials,
+      now,
+    });
+    expect(firstRawHeaders).toEqual(expectedGetSigned);
+
+    // 2. POST Request with JSON body, content-type, and W3C baggage (no init passed)
+    const jsonPayload = '{"tenantId":"acme"}';
+    const postReq = new Request(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        baggage: "meterhold-tenant=acme",
+      },
+      body: jsonPayload,
+    });
+    await signed(postReq);
+
+    expect(postReq.bodyUsed).toBe(false);
+    const secondCall = calls[1];
+    expect(secondCall?.init?.method).toBe("POST");
+    expect(secondCall?.init?.body).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(secondCall?.init?.body as Uint8Array).toString("utf8")).toBe(jsonPayload);
+
+    const secondRawHeaders = (secondCall?.init?.headers ?? {}) as Record<string, string>;
+    const expectedPostHash = createHash("sha256").update(jsonPayload, "utf8").digest("hex");
+    expect(secondRawHeaders["x-amz-content-sha256"]).toBe(expectedPostHash);
+    expect(secondRawHeaders.Authorization).toContain("baggage");
+    expect(secondRawHeaders.Authorization).toContain("content-type");
+
+    const expectedPostSigned = signAwsRequest({
+      method: "POST",
+      url: new URL(endpoint),
+      headers: {
+        "content-type": "application/json",
+        baggage: "meterhold-tenant=acme",
+      },
+      body: new TextEncoder().encode(jsonPayload),
+      region: "us-west-2",
+      service: "lambda",
+      credentials,
+      now,
+    });
+    expect(secondRawHeaders).toEqual(expectedPostSigned);
+
+    // 3. Mutable Uint8Array in init.body is copied before async credential resolution
+    const mutable = new TextEncoder().encode(jsonPayload);
+    const mutatingSigned = createSigV4Fetch({
+      credentials: async () => {
+        mutable[0] = 0x58; // mutate caller buffer mid-flight
+        return credentials;
+      },
+      fetchImpl,
+      now: () => now,
+    });
+    await mutatingSigned(endpoint, { method: "POST", body: mutable });
+    const thirdCall = calls[2];
+    const thirdRawHeaders = (thirdCall?.init?.headers ?? {}) as Record<string, string>;
+    expect(thirdRawHeaders["x-amz-content-sha256"]).toBe(expectedPostHash);
+    expect(Buffer.from(thirdCall?.init?.body as Uint8Array).toString("utf8")).toBe(jsonPayload);
+
+    // 4. Direct ReadableStream in init.body still rejects with TypeError
+    await expect(signed(endpoint, { method: "POST", body: new ReadableStream() })).rejects.toThrow(TypeError);
+  });
 });
