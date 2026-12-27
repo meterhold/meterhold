@@ -1,6 +1,10 @@
-import { TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
-import { conditional, harness } from "./support.js";
+import { DynamoBudgetRepository } from "../src/dynamo-budget-repo.js";
+import { MAX_WARN_CACHE_ENTRIES, WarnProbeCache } from "../src/repo/warn-cache.js";
+import { conditional, harness, pair } from "./support.js";
 
 const reserve = {
   tenantId: "acme",
@@ -112,5 +116,116 @@ describe("soft-warn probe cache", () => {
     now.setUTCMinutes(20);
     await repo.reserve({ ...reserve, tenantId: "emit", idempotencyKey: "emit-2" });
     expect(mock.commandCalls(UpdateCommand)).toHaveLength(1);
+  });
+
+  it("caps WarnProbeCache at 10,000 entries and evicts oldest entry", async () => {
+    expect(MAX_WARN_CACHE_ENTRIES).toBe(10_000);
+
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const boundMock = mockClient(doc);
+    let updateProbes = 0;
+    boundMock.on(UpdateCommand).callsFake(() => {
+      updateProbes += 1;
+      throw failedWith({ lastWarnAlertEpoch: 1_700_000_000 });
+    });
+
+    const cache = new WarnProbeCache();
+    const ctx = {
+      now,
+      period: "2026-12",
+      nowEpoch: Math.floor(now.getTime() / 1000),
+      rateCard: pair,
+      seedCap: 1_000,
+      cooldown: 300,
+      softWarnPct: 80,
+      autoThrottleOnSoftWarn: false,
+    };
+
+    for (let i = 0; i < 10_005; i += 1) {
+      await cache.maybeSoftWarn(doc, "caps", `tenant-${i}`, ctx, 1);
+    }
+    expect(updateProbes).toBe(10_005);
+    expect(cache.size).toBe(10_000);
+
+    // Recent entry tenant-10004 is still cached and does not probe again
+    await cache.maybeSoftWarn(doc, "caps", "tenant-10004", ctx, 1);
+    expect(updateProbes).toBe(10_005);
+
+    // Earliest entry tenant-0 was evicted and re-probes on next call
+    await cache.maybeSoftWarn(doc, "caps", "tenant-0", ctx, 1);
+    expect(updateProbes).toBe(10_006);
+    expect(cache.size).toBe(10_000);
+  });
+
+  it("autoThrottleOnSoftWarn flips status to THROTTLED with #status <> :frozen guard and returns tenantStatus THROTTLED", async () => {
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const throttleMock = mockClient(doc);
+    throttleMock.on(TransactWriteCommand).resolves({});
+    throttleMock.on(UpdateCommand).resolves({
+      Attributes: {
+        hardCapMicroUsd: 1_000,
+        spentMicroUsd: 800,
+        reservedMicroUsd: 20,
+        softWarnPct: 80,
+        status: "THROTTLED",
+      },
+    });
+
+    const throttleRepo = new DynamoBudgetRepository({
+      doc,
+      tableName: "caps",
+      clock: { now: () => now },
+      ids: { newReservationId: () => "res_throttle" },
+      rateCard: pair,
+      defaultHardCapMicroUsd: 1_000,
+      autoThrottleOnSoftWarn: true,
+      sleep: async () => undefined,
+    });
+
+    const throttledRes = await throttleRepo.reserve({ ...reserve, tenantId: "auto-on" });
+    expect(throttledRes.ok).toBe(true);
+    if (!throttledRes.ok) return;
+    expect(throttledRes.tenantStatus).toBe("THROTTLED");
+    expect(throttledRes.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+
+    const warnUpdate = throttleMock.commandCalls(UpdateCommand)[0]?.args[0]?.input;
+    expect(warnUpdate?.ConditionExpression).toContain("#status <> :frozen");
+    expect(warnUpdate?.UpdateExpression).toBe("SET lastWarnAlertEpoch = :now, #status = :throttled");
+    expect(warnUpdate?.ExpressionAttributeNames).toEqual({ "#status": "status" });
+    expect(warnUpdate?.ExpressionAttributeValues).toMatchObject({
+      ":throttled": "THROTTLED",
+      ":frozen": "FROZEN",
+    });
+
+    // When autoThrottleOnSoftWarn is false, omits #status completely and keeps tenantStatus ACTIVE
+    const offMock = mockClient(doc);
+    offMock.on(TransactWriteCommand).resolves({});
+    offMock.on(UpdateCommand).resolves({
+      Attributes: {
+        hardCapMicroUsd: 1_000,
+        spentMicroUsd: 800,
+        reservedMicroUsd: 20,
+        softWarnPct: 80,
+      },
+    });
+    const offRepo = new DynamoBudgetRepository({
+      doc,
+      tableName: "caps",
+      clock: { now: () => now },
+      ids: { newReservationId: () => "res_no_throttle" },
+      rateCard: pair,
+      defaultHardCapMicroUsd: 1_000,
+      autoThrottleOnSoftWarn: false,
+      sleep: async () => undefined,
+    });
+
+    const activeRes = await offRepo.reserve({ ...reserve, tenantId: "auto-off" });
+    expect(activeRes.ok).toBe(true);
+    if (!activeRes.ok) return;
+    expect(activeRes.tenantStatus).toBe("ACTIVE");
+    const offUpdate = offMock.commandCalls(UpdateCommand)[0]?.args[0]?.input;
+    expect(offUpdate?.UpdateExpression).toBe("SET lastWarnAlertEpoch = :now");
+    expect(offUpdate?.ConditionExpression).not.toContain("#status");
+    expect(offUpdate?.ExpressionAttributeNames).toBeUndefined();
   });
 });

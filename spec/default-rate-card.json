@@ -1,5 +1,5 @@
 {
-  "asOf": "2026-12-21",
+  "asOf": "2026-12-27",
   "models": {
     "gpt-5.2": {
       "inputMicroUsdPer1M": 2500000,
@@ -95,6 +95,92 @@
       "cacheReadMicroUsdPer1M": 15000,
       "cacheWriteMicroUsdPer1M": 187500,
       "reasoningMicroUsdPer1M": 600000
+    },
+    "gpt-4o": {
+      "inputMicroUsdPer1M": 2500000,
+      "outputMicroUsdPer1M": 10000000,
+      "cacheReadMicroUsdPer1M": 250000,
+      "cacheWriteMicroUsdPer1M": 3125000,
+      "reasoningMicroUsdPer1M": 10000000,
+      "fallbackModel": "gpt-4o-mini"
+    },
+    "gpt-4o-mini": {
+      "inputMicroUsdPer1M": 150000,
+      "outputMicroUsdPer1M": 600000,
+      "cacheReadMicroUsdPer1M": 15000,
+      "cacheWriteMicroUsdPer1M": 187500,
+      "reasoningMicroUsdPer1M": 600000
+    },
+    "gpt-4.1": {
+      "inputMicroUsdPer1M": 2000000,
+      "outputMicroUsdPer1M": 8000000,
+      "cacheReadMicroUsdPer1M": 200000,
+      "cacheWriteMicroUsdPer1M": 2500000,
+      "reasoningMicroUsdPer1M": 8000000,
+      "fallbackModel": "gpt-4.1-mini"
+    },
+    "gpt-4.1-mini": {
+      "inputMicroUsdPer1M": 400000,
+      "outputMicroUsdPer1M": 1600000,
+      "cacheReadMicroUsdPer1M": 40000,
+      "cacheWriteMicroUsdPer1M": 500000,
+      "reasoningMicroUsdPer1M": 1600000
+    },
+    "o3-mini": {
+      "inputMicroUsdPer1M": 1100000,
+      "outputMicroUsdPer1M": 4400000,
+      "cacheReadMicroUsdPer1M": 110000,
+      "cacheWriteMicroUsdPer1M": 1375000,
+      "reasoningMicroUsdPer1M": 4400000,
+      "fallbackModel": "gpt-4.1-mini"
+    },
+    "o4-mini": {
+      "inputMicroUsdPer1M": 1100000,
+      "outputMicroUsdPer1M": 4400000,
+      "cacheReadMicroUsdPer1M": 110000,
+      "cacheWriteMicroUsdPer1M": 1375000,
+      "reasoningMicroUsdPer1M": 4400000,
+      "fallbackModel": "gpt-4.1-mini"
+    },
+    "claude-3-7-sonnet": {
+      "inputMicroUsdPer1M": 3000000,
+      "outputMicroUsdPer1M": 15000000,
+      "cacheReadMicroUsdPer1M": 300000,
+      "cacheWriteMicroUsdPer1M": 3750000,
+      "reasoningMicroUsdPer1M": 15000000,
+      "fallbackModel": "claude-haiku-4-5",
+      "longContextThresholdTokens": 200000,
+      "longContextInputMultiplierBps": 20000,
+      "longContextOutputMultiplierBps": 15000
+    },
+    "anthropic.claude-3-7-sonnet": {
+      "inputMicroUsdPer1M": 3000000,
+      "outputMicroUsdPer1M": 15000000,
+      "cacheReadMicroUsdPer1M": 300000,
+      "cacheWriteMicroUsdPer1M": 3750000,
+      "reasoningMicroUsdPer1M": 15000000,
+      "fallbackModel": "anthropic.claude-haiku-4-5",
+      "longContextThresholdTokens": 200000,
+      "longContextInputMultiplierBps": 20000,
+      "longContextOutputMultiplierBps": 15000
+    },
+    "gemini-2.5-pro": {
+      "inputMicroUsdPer1M": 1250000,
+      "outputMicroUsdPer1M": 10000000,
+      "cacheReadMicroUsdPer1M": 125000,
+      "cacheWriteMicroUsdPer1M": 1562500,
+      "reasoningMicroUsdPer1M": 10000000,
+      "fallbackModel": "gemini-2.5-flash",
+      "longContextThresholdTokens": 200000,
+      "longContextInputMultiplierBps": 20000,
+      "longContextOutputMultiplierBps": 15000
+    },
+    "gemini-2.5-flash": {
+      "inputMicroUsdPer1M": 300000,
+      "outputMicroUsdPer1M": 2500000,
+      "cacheReadMicroUsdPer1M": 30000,
+      "cacheWriteMicroUsdPer1M": 375000,
+      "reasoningMicroUsdPer1M": 2500000
     }
   }
 }

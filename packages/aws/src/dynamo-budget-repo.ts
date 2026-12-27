@@ -19,11 +19,18 @@ import {
   type SettleResult,
   type StatusResult,
 } from "@meterhold/core";
-import { onlyIndexFailed } from "./cancellation-reasons.js";
 import { META_SK, capSk, reservationPk, runPk, tenantPk } from "./keys.js";
-import { buildReserveTransact, buildSettleTransact, seedDeniedCap, transactWithRetry } from "./repo/clauses.js";
+import {
+  buildReserveTransact,
+  buildSettleTransact,
+  dropFailedSettleClauses,
+  reserveTransactLayout,
+  seedDeniedCap,
+  settleClauseIndices,
+  transactWithRetry,
+} from "./repo/clauses.js";
 import { dedupeLoss, gateDedupe, type DedupeDeps } from "./repo/dedupe.js";
-import { reclaimExpired } from "./repo/reclaim.js";
+import { expireReservationById, reclaimExpired } from "./repo/reclaim.js";
 import {
   actualOf,
   blockedCapResult,
@@ -31,6 +38,7 @@ import {
   buildEngine,
   duplicateResult,
   fingerprintOf,
+  inFlightConflictResult,
   internal,
   isRootRunCancellation,
   num,
@@ -107,14 +115,13 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     return statusFromCapItem(tenantId, period, item);
   }
 
-  private dedupeDeps(): DedupeDeps {
+  private dedupeDeps(ctx: Engine): DedupeDeps {
     return {
       doc: this.options.doc,
       tableName: this.options.tableName,
       getItem: (pk, sk) => this.getItem(pk, sk),
-      releaseExpiredReservation: async (reservationId) => {
-        await this.settle({ reservationId, outcome: "FAILED_RETRYABLE" });
-      },
+      releaseExpiredReservation: (reservationId) =>
+        expireReservationById(this.options.doc, this.options.tableName, reservationId, ctx),
     };
   }
 
@@ -134,7 +141,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         events: [],
       };
     }
-    const deps = this.dedupeDeps();
+    const deps = this.dedupeDeps(ctx);
     const gated = await gateDedupe(deps, prepared, ctx);
     if (gated) return gated;
     const fingerprint = fingerprintOf(prepared);
@@ -160,6 +167,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       allowThrottled && str(preReadCap ?? {}, "status") === "THROTTLED" ? "THROTTLED" : "ACTIVE";
 
     const warnAt = ctx.seedCap > 0 ? softWarnHeadroom(ctx.seedCap, ctx.softWarnPct) : undefined;
+    const layout = reserveTransactLayout(prepared);
     const primaryWrite = buildReserveTransact(this.options.tableName, {
       ctx,
       prepared,
@@ -171,11 +179,11 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       window: loop.window,
       warnAt,
     });
-    const primaryResult = await transactWithRetry(this.options.doc, this.sleep, primaryWrite);
+    const primaryResult = await transactWithRetry(this.options.doc, this.sleep, primaryWrite, 0, layout);
     const loss = await dedupeLoss(deps, prepared, ctx, primaryResult, primaryWrite.TransactItems?.length ?? 0);
     if (loss) return loss;
     if (primaryResult.ok) {
-      const events = await this.warnCache.maybeSoftWarn(
+      const warn = await this.warnCache.maybeSoftWarn(
         this.options.doc,
         this.options.tableName,
         prepared.tenantId,
@@ -189,23 +197,26 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         approvedModel: prepared.model,
         est: primary,
         idempotent: false,
-        events,
-        tenantStatus,
+        events: warn.events,
+        tenantStatus: warn.throttled ? "THROTTLED" : tenantStatus,
       });
     }
     if (primaryResult.kind === "idempotency") {
       return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId, preReadCap);
     }
-    if (primaryResult.kind === "validation" || primaryResult.kind === "unknown") return internal();
-    if (primaryResult.kind === "run") {
-      const isRoot = isRootRunCancellation(prepared, primaryResult.reasons);
-      return this.runDenied(prepared, primary, isRoot ? "root_run" : "run");
+    if (primaryResult.kind === "dedupe") {
+      return retried ? inFlightConflictResult() : this.reservePrepared(prepared, true, loop.window);
     }
+    if (primaryResult.kind === "validation" || primaryResult.kind === "unknown") return internal();
     if (!retried) {
       const reclaimed = await reclaimExpired(this.options.doc, this.options.tableName, prepared.tenantId, ctx);
       if (shouldRetryAfterReclaim(reclaimed.reclaimedCount, reclaimed.racedCount)) {
         return this.reservePrepared(prepared, true, loop.window);
       }
+    }
+    if (primaryResult.kind === "run") {
+      const isRoot = isRootRunCancellation(prepared, primaryResult.reasons, layout);
+      return this.runDenied(prepared, primary, isRoot ? "root_run" : "run");
     }
     return this.fallbackOrDeny(prepared, ctx, reservationId, fingerprint, primary, loop.window, warnAt);
   }
@@ -266,6 +277,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       return undefined;
     }
 
+    const layout = reserveTransactLayout(prepared);
     const fallbackWrite = buildReserveTransact(this.options.tableName, {
       ctx,
       prepared,
@@ -277,9 +289,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       window,
       warnAt,
     });
-    const fallbackResult = await transactWithRetry(this.options.doc, this.sleep, fallbackWrite);
+    const fallbackResult = await transactWithRetry(this.options.doc, this.sleep, fallbackWrite, 0, layout);
     const loss = await dedupeLoss(
-      this.dedupeDeps(),
+      this.dedupeDeps(ctx),
       prepared,
       ctx,
       fallbackResult,
@@ -287,7 +299,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     );
     if (loss) return loss;
     if (fallbackResult.ok) {
-      const events = await this.warnCache.maybeSoftWarn(
+      const warn = await this.warnCache.maybeSoftWarn(
         this.options.doc,
         this.options.tableName,
         prepared.tenantId,
@@ -301,15 +313,16 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
         approvedModel: targetModel,
         est: targetEst,
         idempotent: false,
-        events,
-        tenantStatus,
+        events: warn.events,
+        tenantStatus: warn.throttled ? "THROTTLED" : tenantStatus,
       });
     }
     if (fallbackResult.kind === "idempotency") {
       return this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId, cap);
     }
+    if (fallbackResult.kind === "dedupe") return inFlightConflictResult();
     if (fallbackResult.kind === "run") {
-      const isRoot = isRootRunCancellation(prepared, fallbackResult.reasons);
+      const isRoot = isRootRunCancellation(prepared, fallbackResult.reasons, layout);
       return this.runDenied(prepared, targetEst, isRoot ? "root_run" : "run");
     }
     return undefined;
@@ -367,7 +380,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     }
     const ctx = buildEngine(this.options, str(item, "tenantId") ?? "");
     const settledAt = ctx.now.toISOString();
-    const includeRun = Boolean(str(item, "runId"));
+    const includeRun = Boolean(str(item, "runId") || str(item, "rootRunId"));
     const prevented = preventedOf(item, request, actual, card);
     const committed = await this.commitSettlement(
       item,
@@ -394,18 +407,23 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     replay: boolean,
   ): Promise<true | SettleResult> {
     const base = { tableName: this.options.tableName, item, request, actual, settledAt, nowEpoch, prevented };
-    const outcome = await transactWithRetry(this.options.doc, this.sleep, buildSettleTransact({ ...base, includeRun }));
-    if (outcome.ok) return true;
-    if (!replay && outcome.reasons?.[0]?.Code === "ConditionalCheckFailed") {
-      return this.settlePrepared(request, true);
-    }
-    if (includeRun && onlyIndexFailed(outcome.reasons, 3)) {
-      const retry = await transactWithRetry(
+    let nextRun = includeRun;
+    let nextDedupe = str(item, "dedupeKey") !== undefined;
+    for (let step = 0; step < 3; step += 1) {
+      const indices = settleClauseIndices(item, nextRun, nextDedupe);
+      const outcome = await transactWithRetry(
         this.options.doc,
         this.sleep,
-        buildSettleTransact({ ...base, includeRun: false }),
+        buildSettleTransact({ ...base, includeRun: nextRun, includeDedupe: nextDedupe }),
       );
-      if (retry.ok) return true;
+      if (outcome.ok) return true;
+      if (!replay && outcome.reasons?.[0]?.Code === "ConditionalCheckFailed") {
+        return this.settlePrepared(request, true);
+      }
+      const dropped = dropFailedSettleClauses(outcome.reasons, indices);
+      if (!dropped) break;
+      if (dropped.dropRun) nextRun = false;
+      if (dropped.dropDedupe) nextDedupe = false;
     }
     return {
       ok: false,

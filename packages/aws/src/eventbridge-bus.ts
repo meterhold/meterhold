@@ -26,6 +26,16 @@ export class EventBridgeBus implements EventBusPort {
         EventBusName: this.controlPlaneBusName,
       });
     }
-    await this.client.send(new PutEventsCommand({ Entries: entries }));
+    const res = await this.client.send(new PutEventsCommand({ Entries: entries }));
+    const failedCount = res?.FailedEntryCount ?? 0;
+    if (failedCount > 0) {
+      const details = (res.Entries ?? [])
+        .filter((entry) => entry.ErrorCode !== undefined || entry.ErrorMessage !== undefined)
+        .map((entry) => `${entry.ErrorCode ?? "UnknownError"}: ${entry.ErrorMessage ?? "no message"}`)
+        .join("; ");
+      throw new Error(
+        `EventBridge PutEvents failed for ${failedCount} entr${failedCount === 1 ? "y" : "ies"}${details ? ` (${details})` : ""}`,
+      );
+    }
   }
 }

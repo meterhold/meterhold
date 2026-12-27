@@ -4,7 +4,14 @@ import { createHandler, type HandlerDeps } from "./handler.js";
 import type { HttpEvent, HttpResponse } from "./types.js";
 
 export const PACKAGE_NAME = "@meterhold/lambda-api";
-export { createHandler, sharedKeysMatch, SERVICE_VERSION, type HandlerDeps, type HandlerResponse } from "./handler.js";
+export {
+  createHandler,
+  sharedKeysMatch,
+  SERVICE_VERSION,
+  type HandlerDeps,
+  type HandlerLogEntry,
+  type HandlerResponse,
+} from "./handler.js";
 export { route, MAX_BODY_BYTES, MAX_ENCODED_BODY_CHARS } from "./router.js";
 
 let runtime: Promise<ReturnType<typeof createHandler>> | undefined;
@@ -40,6 +47,7 @@ async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
     tenantCaps: tenantCapsFromJson(process.env.TENANT_CAPS_JSON),
     breachAlertCooldownSeconds: Number(process.env.BREACH_ALERT_COOLDOWN_SECONDS ?? "300"),
     softWarnPct: Number(process.env.SOFT_WARN_PCT ?? "80"),
+    autoThrottleOnSoftWarn: process.env.AUTO_THROTTLE_ON_SOFT_WARN === "true",
     ...(process.env.DEFAULT_RUN_HARD_CAP_MICRO_USD
       ? { defaultRunHardCapMicroUsd: Number(process.env.DEFAULT_RUN_HARD_CAP_MICRO_USD) }
       : {}),

@@ -14,6 +14,8 @@ export const DEFAULT_TRANCHE_MAX_OUTPUT_TOKENS = 4_096;
 export const TRANCHE_SUMMARY_MAX_BYTES = 4_096;
 
 const BEDROCK_REGION_PREFIX = /^(?:us|eu|apac|global)\./;
+const BEDROCK_VERSION_SUFFIX = /(?:-v\d+(?::\d+)?|:\d+)$/;
+const DATE_SNAPSHOT_SUFFIX = /-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface SdkTokenCounts {
@@ -46,14 +48,18 @@ export function mergeSdkRateCards(...cards: Array<SdkRateCard | undefined>): Sdk
   return merged;
 }
 
-/** Object.hasOwn-safe rate lookup with Bedrock regional prefix stripping (us., eu., apac., global.). */
+/** Object.hasOwn-safe rate lookup with Bedrock regional/version and ISO date-snapshot suffix stripping. */
 export function lookupSdkRate(card: SdkRateCard, model: string): SdkRateCardEntry | undefined {
-  if (FORBIDDEN_KEYS.has(model)) return undefined;
-  const direct = Object.hasOwn(card, model) ? card[model] : undefined;
-  if (direct !== undefined) return direct;
-  const stripped = model.replace(BEDROCK_REGION_PREFIX, "");
-  if (stripped === model || FORBIDDEN_KEYS.has(stripped)) return undefined;
-  return Object.hasOwn(card, stripped) ? card[stripped] : undefined;
+  const noRegion = model.replace(BEDROCK_REGION_PREFIX, "");
+  const noVersion = noRegion.replace(BEDROCK_VERSION_SUFFIX, "");
+  const noDate = noVersion.replace(DATE_SNAPSHOT_SUFFIX, "");
+  for (const candidate of [model, noRegion, noVersion, noDate]) {
+    if (!FORBIDDEN_KEYS.has(candidate) && Object.hasOwn(card, candidate)) {
+      const entry = card[candidate];
+      if (entry !== undefined) return entry;
+    }
+  }
+  return undefined;
 }
 
 export function totalSdkContextInputTokens(

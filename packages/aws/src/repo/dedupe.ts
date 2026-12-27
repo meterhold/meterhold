@@ -43,7 +43,7 @@ export function dedupePut(
     Put: {
       TableName: tableName,
       Item: {
-        PK: dedupePk(key),
+        PK: dedupePk(input.prepared.tenantId, key),
         SK: META_SK,
         dedupeKey: key,
         tenantId: input.prepared.tenantId,
@@ -100,7 +100,8 @@ export function dedupeSettle(
   nowEpoch: number,
 ): NonNullable<TransactWriteCommandInput["TransactItems"]>[number] | undefined {
   const key = str(item, "dedupeKey");
-  if (key === undefined) return undefined;
+  const tenantId = str(item, "tenantId");
+  if (key === undefined || tenantId === undefined) return undefined;
   const completed = request.outcome === "COMPLETED";
   const summary = boundReceiptSummary(
     request.receiptSummary ?? JSON.stringify({ reservationId: request.reservationId, actualMicroUsd: actual }),
@@ -112,22 +113,28 @@ export function dedupeSettle(
     return {
       Update: {
         TableName: tableName,
-        Key: { PK: dedupePk(key), SK: META_SK },
-        ConditionExpression: "#status = :inflight OR #status = :released",
+        Key: { PK: dedupePk(tenantId, key), SK: META_SK },
+        ConditionExpression: "reservationId = :resId AND (#status = :inflight OR #status = :released)",
         UpdateExpression: "SET #status = :released, #ttl = :ttl",
         ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
-        ExpressionAttributeValues: { ":inflight": "IN_FLIGHT", ":released": "RELEASED", ":ttl": ttl },
+        ExpressionAttributeValues: {
+          ":resId": request.reservationId,
+          ":inflight": "IN_FLIGHT",
+          ":released": "RELEASED",
+          ":ttl": ttl,
+        },
       },
     };
   }
   return {
     Update: {
       TableName: tableName,
-      Key: { PK: dedupePk(key), SK: META_SK },
-      ConditionExpression: "#status = :inflight OR #status = :committed",
+      Key: { PK: dedupePk(tenantId, key), SK: META_SK },
+      ConditionExpression: "reservationId = :resId AND (#status = :inflight OR #status = :committed)",
       UpdateExpression: "SET #status = :committed, #ttl = :ttl, receiptSummary = :summary, cachedReceipt = :cached",
       ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
       ExpressionAttributeValues: {
+        ":resId": request.reservationId,
         ":inflight": "IN_FLIGHT",
         ":committed": "COMMITTED",
         ":ttl": ttl,
@@ -144,7 +151,9 @@ export async function gateDedupe(
   ctx: Engine,
 ): Promise<ReserveResult | undefined> {
   if (prepared.dedupeKey === undefined) return undefined;
-  const record = dedupeFromItem(await deps.getItem(dedupePk(prepared.dedupeKey), META_SK));
+  const record = dedupeFromItem(
+    await deps.getItem(dedupePk(prepared.tenantId, prepared.dedupeKey), META_SK),
+  );
   const verdict = judgeDedupe(record, ctx.nowEpoch);
   if (verdict.kind === "conflict") {
     return {

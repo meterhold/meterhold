@@ -2,18 +2,45 @@ export interface CancellationReason {
   Code?: string;
 }
 
-export type CancellationKind = "idempotency" | "cap" | "run" | "retry" | "validation" | "unknown";
+export type CancellationKind =
+  | "idempotency"
+  | "cap"
+  | "run"
+  | "dedupe"
+  | "retry"
+  | "validation"
+  | "unknown";
+
+export interface ReserveSlotLayout {
+  runIndex?: number;
+  rootIndex?: number;
+  dedupeIndex?: number;
+}
 
 /**
- * Reserve TransactWriteItems order is fixed: [0] CAP, [1] RES, [2] RUN?, [3] ROOT RUN?.
+ * Reserve TransactWriteItems order starts with [0] CAP, [1] RES, followed by optional RUN, ROOT RUN, and DEDUPE.
  * A duplicate reservation outranks a cap failure so a downgraded retry stays 200.
- * A cap failure outranks a run failure.
+ * A cap failure outranks run and dedupe failures.
  */
-export function classifyCancellation(reasons: readonly CancellationReason[] | undefined): CancellationKind {
-  const codeAt = (index: number): string | undefined => reasons?.[index]?.Code;
+export function classifyCancellation(
+  reasons: readonly CancellationReason[] | undefined,
+  layout?: ReserveSlotLayout,
+): CancellationKind {
+  const codeAt = (index: number | undefined): string | undefined =>
+    index === undefined ? undefined : reasons?.[index]?.Code;
   if (codeAt(1) === "ConditionalCheckFailed") return "idempotency";
   if (codeAt(0) === "ConditionalCheckFailed") return "cap";
-  if (codeAt(2) === "ConditionalCheckFailed" || codeAt(3) === "ConditionalCheckFailed") return "run";
+  if (layout !== undefined) {
+    if (
+      codeAt(layout.runIndex) === "ConditionalCheckFailed" ||
+      codeAt(layout.rootIndex) === "ConditionalCheckFailed"
+    ) {
+      return "run";
+    }
+    if (codeAt(layout.dedupeIndex) === "ConditionalCheckFailed") return "dedupe";
+  } else if (codeAt(2) === "ConditionalCheckFailed" || codeAt(3) === "ConditionalCheckFailed") {
+    return "run";
+  }
   const codes = new Set(
     (reasons ?? []).map((reason) => reason.Code).filter((code): code is string => code !== undefined),
   );

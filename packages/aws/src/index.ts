@@ -8,7 +8,13 @@ export const PACKAGE_NAME = "@meterhold/aws";
 
 export { DynamoBudgetRepository, type DynamoBudgetOptions } from "./dynamo-budget-repo.js";
 export { EventBridgeBus } from "./eventbridge-bus.js";
-export { classifyCancellation, onlyIndexFailed, type CancellationKind, type CancellationReason } from "./cancellation-reasons.js";
+export {
+  classifyCancellation,
+  onlyIndexFailed,
+  type CancellationKind,
+  type CancellationReason,
+  type ReserveSlotLayout,
+} from "./cancellation-reasons.js";
 export { resolveSharedKey, type SecretReader } from "./shared-key.js";
 export {
   createSigV4Fetch,
@@ -21,6 +27,7 @@ export {
   inProcessTransport,
   type InProcessReserveValue,
   type InProcessResult,
+  type InProcessTransportOptions,
 } from "./in-process-transport.js";
 export {
   META_SK,
@@ -31,6 +38,7 @@ export {
   openGsiPk,
   ledgerPk,
   ledgerSk,
+  dedupePk,
 } from "./keys.js";
 
 export interface MeterHoldAwsOptions extends Omit<DynamoBudgetOptions, "doc"> {

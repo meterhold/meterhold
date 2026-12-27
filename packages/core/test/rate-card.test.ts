@@ -82,6 +82,70 @@ describe("lookupRate", () => {
       expect(lookupRate(DEFAULT_RATE_CARD, protoKey)).toBeUndefined();
     }
   });
+
+  it("resolves mainstream default models and strips Bedrock region, version, and date snapshot suffixes", () => {
+    const expectedModels = [
+      "gpt-4o",
+      "gpt-4o-mini",
+      "gpt-4.1",
+      "gpt-4.1-mini",
+      "o3-mini",
+      "o4-mini",
+      "claude-3-7-sonnet",
+      "anthropic.claude-3-7-sonnet",
+      "gemini-2.5-pro",
+      "gemini-2.5-flash",
+      "gpt-4o-2024-11-20",
+      "gpt-4.1-2025-04-14",
+      "claude-sonnet-4-5-20250929",
+      "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "us.amazon.nova-pro-v1:0",
+    ];
+    for (const model of expectedModels) {
+      expect(lookupRate(DEFAULT_RATE_CARD, model), `expected rate entry for ${model}`).toBeDefined();
+    }
+
+    expect(lookupRate(DEFAULT_RATE_CARD, "gpt-4o-2024-11-20")).toBe(DEFAULT_RATE_CARD["gpt-4o"]);
+    expect(lookupRate(DEFAULT_RATE_CARD, "gpt-4.1-2025-04-14")).toBe(DEFAULT_RATE_CARD["gpt-4.1"]);
+    expect(lookupRate(DEFAULT_RATE_CARD, "claude-sonnet-4-5-20250929")).toBe(
+      DEFAULT_RATE_CARD["claude-sonnet-4-5"],
+    );
+    expect(lookupRate(DEFAULT_RATE_CARD, "us.anthropic.claude-sonnet-4-5-20250929-v1:0")).toBe(
+      DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
+    );
+    expect(lookupRate(DEFAULT_RATE_CARD, "eu.anthropic.claude-3-7-sonnet-20250219-v1:0")).toBe(
+      DEFAULT_RATE_CARD["anthropic.claude-3-7-sonnet"],
+    );
+    expect(lookupRate(DEFAULT_RATE_CARD, "us.amazon.nova-pro-v1:0")).toBe(
+      DEFAULT_RATE_CARD["amazon.nova-pro"],
+    );
+  });
+
+  it("prefers custom dated/versioned rate-card overrides and fails closed on unknown suffixed models", () => {
+    const baseSonnet = DEFAULT_RATE_CARD["claude-sonnet-4-5"];
+    if (!baseSonnet) throw new Error("missing claude-sonnet-4-5");
+    const customDatedEntry = { ...baseSonnet, inputMicroUsdPer1M: 9_999_999 };
+    const customVersionedEntry = { ...baseSonnet, inputMicroUsdPer1M: 7_777_777 };
+    const customCard = {
+      ...DEFAULT_RATE_CARD,
+      "claude-sonnet-4-5-20250929": customDatedEntry,
+      "anthropic.claude-sonnet-4-5-20250929-v1:0": customVersionedEntry,
+    };
+
+    expect(lookupRate(customCard, "claude-sonnet-4-5-20250929")).toBe(customDatedEntry);
+    expect(lookupRate(customCard, "us.anthropic.claude-sonnet-4-5-20250929-v1:0")).toBe(
+      customVersionedEntry,
+    );
+    expect(lookupRate(customCard, "eu.anthropic.claude-sonnet-4-5-20250929-v2:0")).toBe(
+      DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
+    );
+    expect(lookupRate(customCard, "us.unknown.model-20260101-v1:0")).toBeUndefined();
+    expect(lookupRate(customCard, "constructor")).toBeUndefined();
+    expect(lookupRate(customCard, "__proto__")).toBeUndefined();
+    expect(lookupRate(customCard, "prototype")).toBeUndefined();
+    expect(lookupRate(customCard, "us.constructor-20260101-v1:0")).toBeUndefined();
+  });
 });
 
 describe("totalContextInputTokens & scaleLongContext", () => {

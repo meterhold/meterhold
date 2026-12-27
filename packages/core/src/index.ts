@@ -92,6 +92,7 @@ export {
   resolveDedupeMode,
 } from "./domain/dedupe-key.js";
 export type { DedupeMode, DedupeRecord, DedupeStatus, DedupeVerdict } from "./domain/dedupe-key.js";
+export { dedupeMapKey } from "./domain/action-dedupe.js";
 export { RECEIPT_SCHEMA_VERSION, fallbackSavingsMicroUsd, estimatedLoopSavingsMicroUsd } from "./domain/receipt.js";
 export { TenantCapsSchema, tenantCapsFromJson } from "./domain/tenant-caps.js";
 export {

@@ -89,6 +89,7 @@ describe("DynamoBudgetRepository reserve", () => {
     mock.on(TransactWriteCommand).rejects(
       canceled([{ Code: "None" }, { Code: "None" }, { Code: "ConditionalCheckFailed" }]),
     );
+    mock.on(QueryCommand).resolves({ Items: [] });
     mock.on(GetCommand).resolves({
       Item: { hardCapMicroUsd: 5, spentMicroUsd: 2, reservedMicroUsd: 3 },
     });
@@ -105,7 +106,7 @@ describe("DynamoBudgetRepository reserve", () => {
     expect(result.body.reservedMicroUsd).toBe(3);
     expect(result.events).toEqual([]);
     expect(mock.commandCalls(UpdateCommand)).toHaveLength(0);
-    expect(mock.commandCalls(QueryCommand)).toHaveLength(0);
+    expect(mock.commandCalls(QueryCommand)).toHaveLength(1);
   });
 
   it("reclaims, retries once, then downgrades or denies", async () => {
@@ -685,5 +686,88 @@ describe("DynamoBudgetRepository reserve", () => {
       protoMock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[0]?.Update
         ?.ExpressionAttributeValues;
     expect(capValues?.[":seedCap"]).toBe(500);
+  });
+
+  it("scopes DEDUPE partition key by tenantId and retries cleanly on transient dedupe slot race instead of misclassifying as RUN_BUDGET_EXCEEDED", async () => {
+    let transacts = 0;
+    mock.on(TransactWriteCommand).callsFake(() => {
+      transacts += 1;
+      if (transacts === 1) {
+        throw canceled([
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+        ]);
+      }
+      return {};
+    });
+    mock.on(GetCommand).callsFake((input) => {
+      const pk = String(input.Key?.PK ?? "");
+      if (pk.includes("DEDUPE#")) {
+        // Released or absent on re-check after transient slot race
+        return transacts === 0
+          ? {}
+          : {
+              Item: {
+                PK: pk,
+                SK: "META",
+                dedupeKey: pk.split("#DEDUPE#")[1] ?? "k",
+                tenantId: "acme",
+                status: "RELEASED",
+                leaseExpiresAtEpoch: 0,
+                ttl: 1_800_000_000,
+                holdMicroUsd: 20,
+                receiptTtlSeconds: 86_400,
+              },
+            };
+      }
+      return {};
+    });
+
+    const result = await repo.reserve({
+      tenantId: "acme",
+      kind: "action",
+      actionName: "stripe.charge",
+      estMicroUsd: 20,
+      actionId: "act-1",
+      idempotency: { mode: "run" },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.httpStatus).toBe(200);
+    expect(transacts).toBe(2);
+
+    const firstTxItems = mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems ?? [];
+    expect(firstTxItems).toHaveLength(3);
+    const dedupePutItem = firstTxItems[2]?.Put?.Item;
+    expect(String(dedupePutItem?.PK ?? "")).toMatch(/^TENANT#acme#DEDUPE#[0-9a-f]{64}$/);
+
+    // Persistent dedupe slot failure across both attempts fails closed with 409 IN_FLIGHT_CONFLICT (not 429 RUN_BUDGET_EXCEEDED)
+    mock.reset();
+    mock.on(UpdateCommand).rejects(conditional());
+    mock.on(GetCommand).resolves({});
+    mock.on(TransactWriteCommand).rejects(
+      canceled([
+        { Code: "None" },
+        { Code: "None" },
+        { Code: "None" },
+        { Code: "ConditionalCheckFailed" },
+      ]),
+    );
+    const persistentConflict = await repo.reserve({
+      tenantId: "acme",
+      kind: "action",
+      actionName: "stripe.charge",
+      estMicroUsd: 20,
+      rootRunId: "root-1",
+      maxRootRunMicroUsd: 100,
+      actionId: "act-1",
+      idempotency: { mode: "run" },
+    });
+    expect(persistentConflict.ok).toBe(false);
+    if (!persistentConflict.ok) {
+      expect(persistentConflict.httpStatus).toBe(409);
+      expect(persistentConflict.error).toBe("IN_FLIGHT_CONFLICT");
+    }
   });
 });

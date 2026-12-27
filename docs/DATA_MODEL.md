@@ -14,11 +14,11 @@ MeterHold stores all monthly tenant caps, per-run/root-run envelopes, open/settl
 | **Per-Run / Root-Run Cap** | `TENANT#<tenantId>#RUN#<runId>` | `META` | — | `now + 86,400s` (24h sliding) | `runHardCapMicroUsd` / `maxRootRunMicroUsd`, `spentMicroUsd`, `reservedMicroUsd`, `headroomMicroUsd`, 6-step `recentFingerprints` loop window |
 | **Reservation Hold** | `RES#<reservationId>` | `META` | Present **only while `status = "OPEN"`**: `GSI1PK = TENANT#<tenantId>#<YYYY-MM>#OPEN`, `GSI1SK = expiresAtEpoch` | `max(expiresAt + 3600, endOfMonth + 3600)` while `OPEN`; `now + 604,800s` (7d) after settle | Two-phase hold state (`OPEN` → `SETTLED` / `CANCELLED` / `EXPIRED`), idempotency `requestFingerprint`, `estMicroUsd`, `actualMicroUsd`, `settledAfterExpiry` |
 | **Immutable Ledger Receipt** | `TENANT#<tenantId>#LEDGER#<YYYY-MM>` | `TX#<settledAtIso>#<reservationId>` | — | None (permanent audit log) | Immutable settlement receipt written atomically in `settleTransact` — ideal DynamoDB Streams source for Stripe Billing Meters & FinOps warehouses |
-| **Paid-Action Dedupe Lock** | `DEDUPE#<dedupeKey>` | `META` | — | Lease TTL while in flight; `receiptTtlSeconds` after settlement | Prevents duplicate paid tool executions (`exa.search`, `firecrawl`, `x402`) under retries or concurrent fan-out |
+| **Paid-Action Dedupe Lock** | `TENANT#<tenantId>#DEDUPE#<dedupeKey>` | `META` | — | Lease TTL while in flight; `receiptTtlSeconds` after settlement | Tenant-isolated lock preventing duplicate paid tool executions (`exa.search`, `firecrawl`, `x402`) under retries or concurrent fan-out (guarded by `reservationId` on settle) |
 
 ### `GSI1` Projection (`INCLUDE`)
 
-`GSI1` projects only `reservationId`, `tenantId`, `period`, `estMicroUsd`, `status`, and `runId`. When a reservation settles or cancels, `REMOVE GSI1PK, GSI1SK` removes it from `GSI1` immediately so `GSI1` stays sparse and holds only live `OPEN` leases for lazy expired-hold reclamation (`GSI1PK = TENANT#<id>#<YYYY-MM>#OPEN AND GSI1SK <= :now`).
+`GSI1` projects only `reservationId`, `tenantId`, `period`, `estMicroUsd`, `status`, `runId`, and `rootRunId`. When a reservation settles or cancels, `REMOVE GSI1PK, GSI1SK` removes it from `GSI1` immediately so `GSI1` stays sparse and holds only live `OPEN` leases for lazy expired-hold reclamation across monthly, per-run, and multi-agent root-run caps (`GSI1PK = TENANT#<id>#<YYYY-MM>#OPEN AND GSI1SK <= :now`).
 
 ---
 

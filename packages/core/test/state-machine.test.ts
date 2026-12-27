@@ -2,15 +2,18 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_RATE_CARD } from "../src/domain/rate-card.js";
 import { ReserveRequestSchema, type ReserveRequest } from "../src/domain/schemas.js";
 import {
+  InMemoryBudgetRepository,
   applyReserve,
   applySettle,
   capMapKey,
+  claimSoftWarn,
   costBucketAttr,
   createMemoryDb,
   ledgerPk,
   readStatus,
   reclaimExpired,
   reclaimReservation,
+  runMapKey,
   shouldRetryAfterReclaim,
   sumLedger,
   type EngineConfig,
@@ -829,5 +832,172 @@ describe("state machine", () => {
     expect(status.body.reservedMicroUsd).toBe(0);
     expect(status.body.remainingMicroUsd).toBe(-30);
     expect(status.body.evalSpentMicroUsd).toBe(180);
+  });
+
+  it("reclaims expired rootRunId hold before denying RUN_BUDGET_EXCEEDED", () => {
+    const db = createMemoryDb();
+    const t0 = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(t0, { defaultHardCapMicroUsd: 5_000_000 });
+
+    const first = applyReserve(
+      db,
+      request({
+        estMicroUsd: 1_000_000,
+        runId: "child-1",
+        runHardCapMicroUsd: 1_000_000,
+        rootRunId: "root-1",
+        maxRootRunMicroUsd: 1_000_000,
+        reservationLeaseTtlSeconds: 30,
+      }),
+      cfg,
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    cfg.now = new Date(t0.getTime() + 31_000);
+    const second = applyReserve(
+      db,
+      request({
+        estMicroUsd: 1_000_000,
+        runId: "child-2",
+        runHardCapMicroUsd: 1_000_000,
+        rootRunId: "root-1",
+        maxRootRunMicroUsd: 1_000_000,
+      }),
+      cfg,
+    );
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.httpStatus).toBe(200);
+    expect(db.reservations.get(first.reservationId)?.status).toBe("EXPIRED");
+    expect(db.runs.get(runMapKey("acme", "child-1"))?.reservedMicroUsd).toBe(0);
+    expect(db.runs.get(runMapKey("acme", "child-2"))?.reservedMicroUsd).toBe(1_000_000);
+    expect(db.runs.get(runMapKey("acme", "root-1"))?.reservedMicroUsd).toBe(1_000_000);
+
+    // Also verify single runId expiry reclaim before RUN_BUDGET_EXCEEDED
+    const runDb = createMemoryDb();
+    const runCfg = engine(t0, { defaultHardCapMicroUsd: 5_000_000 });
+    const runHold1 = applyReserve(
+      runDb,
+      request({
+        estMicroUsd: 1_000_000,
+        runId: "solo-1",
+        runHardCapMicroUsd: 1_000_000,
+        reservationLeaseTtlSeconds: 30,
+      }),
+      runCfg,
+    );
+    expect(runHold1.ok).toBe(true);
+    runCfg.now = new Date(t0.getTime() + 31_000);
+    const runHold2 = applyReserve(
+      runDb,
+      request({
+        estMicroUsd: 1_000_000,
+        runId: "solo-1",
+        runHardCapMicroUsd: 1_000_000,
+      }),
+      runCfg,
+    );
+    expect(runHold2.ok).toBe(true);
+    expect(runDb.runs.get(runMapKey("acme", "solo-1"))?.reservedMicroUsd).toBe(1_000_000);
+  });
+
+  it("autoThrottleOnSoftWarn transitions ACTIVE -> THROTTLED on soft-warn crossing and never un-freezes FROZEN", async () => {
+    const now = new Date("2026-12-21T00:00:00.000Z");
+
+    // 1. With autoThrottleOnSoftWarn: true, crossing 80% transitions ACTIVE -> THROTTLED immediately
+    const throttledRepo = new InMemoryBudgetRepository({
+      clock: { now: () => now },
+      defaultHardCapMicroUsd: 1_000_000,
+      rateCard: card,
+      softWarnPct: 80,
+      autoThrottleOnSoftWarn: true,
+    });
+
+    const crossed = await throttledRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 800_000,
+      maxOutputTokens: 0,
+    });
+    expect(crossed.ok).toBe(true);
+    if (!crossed.ok) return;
+    expect(crossed.tenantStatus).toBe("THROTTLED");
+    expect(crossed.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+
+    const statusAfterCross = await throttledRepo.getStatus("acme", "2026-12");
+    expect(statusAfterCross.ok && statusAfterCross.body.status).toBe("THROTTLED");
+
+    // Next reserve on flagship is downgraded to fallbackModel ("cheap")
+    const nextReserve = await throttledRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 10_000,
+      maxOutputTokens: 0,
+    });
+    expect(nextReserve.ok).toBe(true);
+    if (!nextReserve.ok) return;
+    expect(nextReserve.downgraded).toBe(true);
+    expect(nextReserve.approvedModel).toBe("cheap");
+    expect(nextReserve.tenantStatus).toBe("THROTTLED");
+
+    // 2. With default autoThrottleOnSoftWarn: false, status stays ACTIVE
+    const defaultRepo = new InMemoryBudgetRepository({
+      clock: { now: () => now },
+      defaultHardCapMicroUsd: 1_000_000,
+      rateCard: card,
+      softWarnPct: 80,
+    });
+    const defaultCrossed = await defaultRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 800_000,
+      maxOutputTokens: 0,
+    });
+    expect(defaultCrossed.ok).toBe(true);
+    if (!defaultCrossed.ok) return;
+    expect(defaultCrossed.tenantStatus).toBe("ACTIVE");
+    expect(defaultCrossed.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+
+    const defaultNext = await defaultRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      estimatedInputTokens: 10_000,
+      maxOutputTokens: 0,
+    });
+    expect(defaultNext.ok).toBe(true);
+    if (!defaultNext.ok) return;
+    expect(defaultNext.downgraded).toBe(false);
+    expect(defaultNext.approvedModel).toBe("flagship");
+    expect(defaultNext.tenantStatus).toBe("ACTIVE");
+
+    // 3. Manually setting a cap to FROZEN prevents claimSoftWarn / reserve from ever flipping it to THROTTLED
+    const frozenDb = createMemoryDb();
+    frozenDb.caps.set(capMapKey("acme", "2026-12"), {
+      tenantId: "acme",
+      period: "2026-12",
+      hardCapMicroUsd: 1_000_000,
+      spentMicroUsd: 850_000,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 150_000,
+      status: "FROZEN",
+      softWarnPct: 80,
+      updatedAt: now.toISOString(),
+    });
+    const frozenCap = frozenDb.caps.get(capMapKey("acme", "2026-12"))!;
+    expect(claimSoftWarn(frozenCap, Math.floor(now.getTime() / 1000))).toBe(true);
+    expect(frozenCap.status).toBe("FROZEN");
+
+    delete frozenCap.lastWarnAlertEpoch;
+    const deniedFrozen = applyReserve(
+      frozenDb,
+      request({ model: "cheap", estimatedInputTokens: 1_000 }),
+      engine(now, { autoThrottleOnSoftWarn: true }),
+    );
+    expect(deniedFrozen.ok).toBe(false);
+    if (!deniedFrozen.ok) {
+      expect(deniedFrozen.error).toBe("TENANT_FROZEN");
+    }
+    expect(frozenDb.caps.get(capMapKey("acme", "2026-12"))?.status).toBe("FROZEN");
   });
 });

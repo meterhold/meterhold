@@ -146,7 +146,7 @@ Include `baggage: meterhold-tenant=acme-corp,meterhold-root-run=wf-9,meterhold-r
 | `404` | `RESERVATION_NOT_FOUND` | Unknown `reservationId` on `/v1/settle` | Verify reservation ID |
 | `409` | `IDEMPOTENCY_CONFLICT` | Same `idempotencyKey` reused with different payload or settled hold | Generate fresh `idempotencyKey` for distinct calls |
 | `409` | `IN_FLIGHT_CONFLICT` | Paid action `dedupeKey` already in flight | Back off and retry or await prior result |
-| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeded `65,536` bytes | Never send prompts/completions to MeterHold |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeded `16,384` bytes (`16 KB`) | Never send prompts/completions to MeterHold |
 | `429` | `BUDGET_EXCEEDED` | Monthly `CAP#{YYYY-MM}` exhausted | Stop or prompt upgrade |
 | `429` | `RUN_BUDGET_EXCEEDED` | `runId` or `rootRunId` cap exhausted | Trigger single-shot salvage or stop run |
 | `429` | `LOOP_DETECTED` | 3-turn identical-retry or ping-pong loop tripped | Trigger single-shot salvage with tools stripped |

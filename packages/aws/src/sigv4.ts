@@ -10,7 +10,7 @@ export function signAwsRequest(input: {
   method: string;
   url: URL;
   headers: Record<string, string>;
-  body: string;
+  body: string | Uint8Array;
   region: string;
   service: string;
   credentials: AwsCredentials;
@@ -82,8 +82,14 @@ function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
+function sha256Hex(value: string | Uint8Array): string {
+  const hash = createHash("sha256");
+  if (typeof value === "string") {
+    hash.update(value, "utf8");
+  } else {
+    hash.update(value);
+  }
+  return hash.digest("hex");
 }
 
 function hmac(key: Buffer | string, value: string): Buffer {

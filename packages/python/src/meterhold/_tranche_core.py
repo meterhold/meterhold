@@ -32,6 +32,8 @@ LOOP_WINDOW: int = 6
 AGE_FLUSH_RATIO: float = 0.6
 
 _BEDROCK_REGION_PREFIX_RE = re.compile(r"^(?:us|eu|apac|global)\.")
+_BEDROCK_VERSION_SUFFIX_RE = re.compile(r"(?:-v\d+(?::\d+)?|:\d+)$")
+_DATE_SNAPSHOT_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
 _FORBIDDEN_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
 _EPOCH_MS_CUTOFF: float = 100_000_000_000.0
 
@@ -383,16 +385,17 @@ def lookup_sdk_rate(
     card: Mapping[str, dict[str, Any]],
     model: str,
 ) -> dict[str, Any] | None:
-    """Lookup a model rate-card entry with Bedrock regional prefix stripping (us., eu., apac., global.)."""
-    if model in _FORBIDDEN_KEYS:
-        return None
-    direct = card.get(model)
-    if direct is not None:
-        return direct
-    stripped = _BEDROCK_REGION_PREFIX_RE.sub("", model)
-    if stripped == model or stripped in _FORBIDDEN_KEYS:
-        return None
-    return card.get(stripped)
+    """Lookup a model rate-card entry with Bedrock regional/version and ISO date-snapshot suffix stripping."""
+    no_region = _BEDROCK_REGION_PREFIX_RE.sub("", model)
+    no_version = _BEDROCK_VERSION_SUFFIX_RE.sub("", no_region)
+    no_date = _DATE_SNAPSHOT_SUFFIX_RE.sub("", no_version)
+    for candidate in (model, no_region, no_version, no_date):
+        if candidate in _FORBIDDEN_KEYS:
+            continue
+        entry = card.get(candidate)
+        if entry is not None:
+            return entry
+    return None
 
 
 def _scale_rate_bps(rate: int, bps: int) -> int:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -40,6 +41,7 @@ _METADATA_SKIP_KEYS: frozenset[str] = frozenset({"role", "type"})
 _BASE64_CHARS: frozenset[str] = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-"
 )
+_INLINE_DATA_URI_RE = re.compile(r"data:[^,\s]{0,200};base64,", re.IGNORECASE)
 
 
 def estimate_tokens_from_text(text: str) -> int:
@@ -58,32 +60,26 @@ def _estimate_string_tokens(value: str) -> int:
         return MEDIA_BLOCK_ESTIMATED_TOKENS
 
     # Check for embedded inline `data:<mime>;base64,<payload>` spans inside larger prompt text.
-    marker_idx = value.find(";base64,")
-    if marker_idx == -1 and ";BASE64," in value[:1024]:
-        marker_idx = value.lower().find(";base64,")
-    if marker_idx == -1:
+    first_match = _INLINE_DATA_URI_RE.search(value)
+    if first_match is None:
         return estimate_tokens_from_text(value)
 
     total_tokens = 0
     cursor = 0
     n = len(value)
-    while cursor < n:
-        data_pos = value.find("data:", cursor)
-        if data_pos == -1:
-            total_tokens += estimate_tokens_from_text(value[cursor:])
-            break
-        b64_pos = value.find(";base64,", data_pos, min(n, data_pos + 256))
-        if b64_pos == -1:
-            total_tokens += estimate_tokens_from_text(value[cursor : data_pos + 5])
-            cursor = data_pos + 5
-            continue
-        if data_pos > cursor:
-            total_tokens += estimate_tokens_from_text(value[cursor:data_pos])
+    match: re.Match[str] | None = first_match
+    while match is not None:
+        start = match.start()
+        if start > cursor:
+            total_tokens += estimate_tokens_from_text(value[cursor:start])
         total_tokens += MEDIA_BLOCK_ESTIMATED_TOKENS
-        end = b64_pos + len(";base64,")
+        end = match.end()
         while end < n and value[end] in _BASE64_CHARS:
             end += 1
         cursor = end
+        match = _INLINE_DATA_URI_RE.search(value, cursor)
+    if cursor < n:
+        total_tokens += estimate_tokens_from_text(value[cursor:])
     return total_tokens
 
 

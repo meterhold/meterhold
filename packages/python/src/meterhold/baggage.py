@@ -42,7 +42,9 @@ class MeterHoldBaggage(dict[str, Any]):
         alt = _alias_key(name)
         if alt is not None and super().__contains__(alt):
             return super().__getitem__(alt)
-        return None
+        if name in _KEY_ALIASES:
+            return None
+        raise AttributeError(name)
 
 
 _KEY_ALIASES: dict[str, str] = {

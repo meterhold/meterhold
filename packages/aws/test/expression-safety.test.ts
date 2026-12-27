@@ -1,7 +1,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { DEFAULT_RATE_CARD, ReserveRequestSchema, SettleRequestSchema } from "@meterhold/core";
 import { describe, expect, it } from "vitest";
-import { buildReserveTransact, buildSettleTransact } from "../src/repo/clauses.js";
+import {
+  buildReserveTransact,
+  buildSettleTransact,
+  reserveTransactLayout,
+  settleClauseIndices,
+} from "../src/repo/clauses.js";
 
 function loadRepoSources(): { facade: string; combined: string } {
   const facadeUrl = new URL("../src/dynamo-budget-repo.ts", import.meta.url);
@@ -114,6 +119,10 @@ describe("DynamoDB ConditionExpression safety & repo decomposition", () => {
           warnAt: seedCap > 0 ? 200 : undefined,
         });
         assertExactDynamoExpressionTokens(reserveTx.TransactItems ?? []);
+        const layout = reserveTransactLayout(prepared);
+        expect(layout).toEqual({ runIndex: 2, rootIndex: 3, dedupeIndex: 4 });
+        const dedupeItem = reserveTx.TransactItems?.[layout.dedupeIndex ?? 0]?.Put?.Item;
+        expect(dedupeItem?.PK).toBe(`TENANT#acme#DEDUPE#${String(prepared.dedupeKey)}`);
       }
     }
 
@@ -157,6 +166,50 @@ describe("DynamoDB ConditionExpression safety & repo decomposition", () => {
         },
       });
       assertExactDynamoExpressionTokens(settleTx.TransactItems ?? []);
+      const indices = settleClauseIndices(
+        { tenantId: "acme", runId: "run-1", rootRunId: "root-1", dedupeKey: "dk_1" },
+        true,
+        true,
+      );
+      expect(indices).toEqual({ runIndices: [3, 4], dedupeIndex: 5 });
+      const settleDedupe = settleTx.TransactItems?.[indices.dedupeIndex ?? 0]?.Update;
+      expect(settleDedupe?.Key).toEqual({ PK: "TENANT#acme#DEDUPE#dk_1", SK: "META" });
+      expect(settleDedupe?.ConditionExpression).toContain("reservationId = :resId");
+
+      const withoutDedupeTx = buildSettleTransact({
+        tableName: "caps",
+        item: {
+          reservationId: "res_1",
+          tenantId: "acme",
+          period: "2026-12",
+          requestedModel: "claude-sonnet-4-5",
+          approvedModel: "claude-haiku-4-5",
+          estMicroUsd: 50,
+          status: c.status,
+          runId: "run-1",
+          rootRunId: "root-1",
+          dedupeKey: "dk_1",
+          ...(c.costCategory === undefined ? {} : { costCategory: c.costCategory }),
+        },
+        request: SettleRequestSchema.parse({
+          reservationId: "res_1",
+          outcome: c.outcome,
+          actualMicroUsd: c.actual,
+          ...(c.receiptSummary === undefined ? {} : { receiptSummary: c.receiptSummary }),
+        }),
+        actual: c.actual,
+        settledAt: "2026-12-21T00:01:00.000Z",
+        nowEpoch: 1_797_811_260,
+        includeRun: true,
+        includeDedupe: false,
+        prevented: {
+          fallbackSavingsMicroUsd: c.prevented,
+          estimatedLoopSavingsMicroUsd: 0,
+          preventedMicroUsd: c.prevented,
+        },
+      });
+      expect(withoutDedupeTx.TransactItems).toHaveLength(5);
+      assertExactDynamoExpressionTokens(withoutDedupeTx.TransactItems ?? []);
     }
   });
 });

@@ -1,4 +1,4 @@
-import type { BudgetRepositoryPort, SettlementReceipt } from "@meterhold/core";
+import type { BudgetRepositoryPort, DomainEvent, EventBusPort, SettlementReceipt } from "@meterhold/core";
 
 export type InProcessResult<T> =
   | { ok: true; value: T }
@@ -21,14 +21,35 @@ export interface InProcessReserveValue {
   cachedReceipt?: Record<string, unknown>;
 }
 
+export interface InProcessTransportOptions {
+  onEventError?: (error: unknown, event: DomainEvent) => void;
+}
+
 /** Calls the repository in this process. The returned shape matches `MeterHoldTransport`. */
-export function inProcessTransport(repo: BudgetRepositoryPort): {
+export function inProcessTransport(
+  repo: BudgetRepositoryPort,
+  bus?: EventBusPort,
+  options?: InProcessTransportOptions,
+): {
   reserve(body: unknown): Promise<InProcessResult<InProcessReserveValue>>;
   settle(body: unknown): Promise<InProcessResult<SettlementReceipt>>;
 } {
   return {
     async reserve(body) {
       const result = await repo.reserve(body);
+      if (bus && result.events.length > 0) {
+        for (const event of result.events) {
+          try {
+            await bus.publish(event);
+          } catch (error) {
+            try {
+              options?.onEventError?.(error, event);
+            } catch {
+              // Observer errors must never alter reserve admission decisions.
+            }
+          }
+        }
+      }
       if (!result.ok) return { ok: false, code: result.error, status: result.httpStatus, body: result.body };
       return {
         ok: true,

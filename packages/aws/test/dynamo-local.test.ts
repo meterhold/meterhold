@@ -62,7 +62,15 @@ describe.skipIf(!endpoint)("DynamoDB Local expression parsing", () => {
             ],
             Projection: {
               ProjectionType: "INCLUDE",
-              NonKeyAttributes: ["reservationId", "tenantId", "period", "estMicroUsd", "status", "runId"],
+              NonKeyAttributes: [
+                "reservationId",
+                "tenantId",
+                "period",
+                "estMicroUsd",
+                "status",
+                "runId",
+                "rootRunId",
+              ],
             },
           },
         ],

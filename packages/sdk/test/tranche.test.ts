@@ -13,6 +13,8 @@ import {
   MeterHoldDeniedError,
   MeterHoldUnavailableError,
   hashStep,
+  lookupSdkRate,
+  mergeSdkRateCards,
   type MeterHoldTransport,
   type ReserveBody,
   type ReserveResponse,
@@ -2153,6 +2155,62 @@ describe("RunTranche", () => {
       expect(history.reserves[0]?.runHardCapMicroUsd).toBe(10_001);
       expect(history.reserves[0]?.maxRootRunMicroUsd).toBe(15_001);
       await tranche.close();
+    });
+
+    it("lookupSdkRate matches Bedrock versioned and dated snapshot model IDs and respects custom overrides", () => {
+      const expectedModels = [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "o3-mini",
+        "o4-mini",
+        "claude-3-7-sonnet",
+        "anthropic.claude-3-7-sonnet",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gpt-4o-2024-11-20",
+        "gpt-4.1-2025-04-14",
+        "claude-sonnet-4-5-20250929",
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+        "us.amazon.nova-pro-v1:0",
+      ];
+      for (const model of expectedModels) {
+        expect(lookupSdkRate(DEFAULT_RATE_CARD, model), `expected SDK rate entry for ${model}`).toBeDefined();
+      }
+
+      expect(lookupSdkRate(DEFAULT_RATE_CARD, "gpt-4o-2024-11-20")).toBe(DEFAULT_RATE_CARD["gpt-4o"]);
+      expect(lookupSdkRate(DEFAULT_RATE_CARD, "gpt-4.1-2025-04-14")).toBe(DEFAULT_RATE_CARD["gpt-4.1"]);
+      expect(lookupSdkRate(DEFAULT_RATE_CARD, "claude-sonnet-4-5-20250929")).toBe(
+        DEFAULT_RATE_CARD["claude-sonnet-4-5"],
+      );
+      expect(lookupSdkRate(DEFAULT_RATE_CARD, "us.anthropic.claude-sonnet-4-5-20250929-v1:0")).toBe(
+        DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
+      );
+      expect(lookupSdkRate(DEFAULT_RATE_CARD, "eu.anthropic.claude-3-7-sonnet-20250219-v1:0")).toBe(
+        DEFAULT_RATE_CARD["anthropic.claude-3-7-sonnet"],
+      );
+      expect(lookupSdkRate(DEFAULT_RATE_CARD, "us.amazon.nova-pro-v1:0")).toBe(
+        DEFAULT_RATE_CARD["amazon.nova-pro"],
+      );
+
+      const baseSonnet = DEFAULT_RATE_CARD["claude-sonnet-4-5"]!;
+      const customDated = { ...baseSonnet, inputMicroUsdPer1M: 9_999_999 };
+      const customVersioned = { ...baseSonnet, inputMicroUsdPer1M: 7_777_777 };
+      const merged = mergeSdkRateCards({
+        "claude-sonnet-4-5-20250929": customDated,
+        "anthropic.claude-sonnet-4-5-20250929-v1:0": customVersioned,
+      });
+      expect(lookupSdkRate(merged, "claude-sonnet-4-5-20250929")).toEqual(customDated);
+      expect(lookupSdkRate(merged, "us.anthropic.claude-sonnet-4-5-20250929-v1:0")).toEqual(
+        customVersioned,
+      );
+      expect(lookupSdkRate(merged, "us.unknown.model-20260101-v1:0")).toBeUndefined();
+      expect(lookupSdkRate(merged, "constructor")).toBeUndefined();
+      expect(lookupSdkRate(merged, "__proto__")).toBeUndefined();
+      expect(lookupSdkRate(merged, "prototype")).toBeUndefined();
+      expect(lookupSdkRate(merged, "us.constructor-20260101-v1:0")).toBeUndefined();
     });
   });
 });

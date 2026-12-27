@@ -455,14 +455,14 @@ async function main() {
   try {
     const endpoint = `http://127.0.0.1:${server.port}`;
 
-    // 1. Verify /health reports v0.5.0 and run TypeScript RunTranche (@meterhold/sdk)
+    // 1. Verify /health reports v0.5.1 and run TypeScript RunTranche (@meterhold/sdk)
     const healthRes = await fetch(`${endpoint}/health`);
     assert.equal(healthRes.status, 200);
     const healthBody = await healthRes.json();
     assert.deepEqual(healthBody, {
       ok: true,
       service: "meterhold",
-      version: "0.5.0",
+      version: "0.5.1",
     });
 
     const tsClient = new MeterHoldClient({ endpoint });
