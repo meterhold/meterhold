@@ -6,7 +6,6 @@ import {
   IDENTIFIER_PATTERN,
   InMemoryBudgetRepository,
   PERIOD_PATTERN,
-  capMapKey,
   periodOf,
   resolveReserveBaggage,
   type RateCard,
@@ -35,7 +34,7 @@ export interface DevServerOptions {
 export async function startDevServer(options: DevServerOptions = {}): Promise<DevServer> {
   const config = await loadDevConfig(options.dir ?? process.cwd());
   const trustBaggageHeaders = options.trustBaggageHeaders === true;
-  const autoThrottleOnSoftWarn = options.autoThrottleOnSoftWarn === true;
+  const autoThrottleOnSoftWarn = (options.autoThrottleOnSoftWarn ?? config.autoThrottleOnSoftWarn) === true;
   const resolvedTenantCaps = options.tenantCaps ?? config.tenantCaps;
   const resolvedSoftWarnPct = options.softWarnPct ?? config.softWarnPct;
   const repo = new InMemoryBudgetRepository({
@@ -45,6 +44,7 @@ export async function startDevServer(options: DevServerOptions = {}): Promise<De
       config.defaultHardCapMicroUsd ??
       500_000_000,
     rateCard: options.rateCard ?? config.rateCard ?? DEFAULT_RATE_CARD,
+    autoThrottleOnSoftWarn,
     ...(resolvedSoftWarnPct !== undefined ? { softWarnPct: resolvedSoftWarnPct } : {}),
     ...(resolvedTenantCaps ? { tenantCaps: resolvedTenantCaps } : {}),
     ids: {
@@ -62,7 +62,6 @@ export async function startDevServer(options: DevServerOptions = {}): Promise<De
         url,
         baggageHeader,
         trustBaggageHeaders,
-        autoThrottleOnSoftWarn,
         () => readBody(req),
       );
       send(res, outcome.status, outcome.body);
@@ -91,7 +90,6 @@ async function routeDev(
   url: URL,
   baggageHeader: string | undefined,
   trustBaggageHeaders: boolean,
-  autoThrottleOnSoftWarn: boolean,
   read: () => Promise<string>,
 ): Promise<{ status: number; body: unknown }> {
   if (method === "GET" && url.pathname === "/health") {
@@ -119,7 +117,6 @@ async function routeDev(
       await read(),
       baggageHeader,
       trustBaggageHeaders,
-      autoThrottleOnSoftWarn,
     );
   }
   return { status: 404, body: { error: "NOT_FOUND" } };
@@ -131,7 +128,6 @@ async function writeDev(
   raw: string,
   baggageHeader: string | undefined,
   trustBaggageHeaders: boolean,
-  autoThrottleOnSoftWarn: boolean,
 ): Promise<{ status: number; body: unknown }> {
   const parsed: unknown = raw.length > 0 ? (JSON.parse(raw) as unknown) : {};
   if (pathname === "/v1/reserve") {
@@ -143,20 +139,7 @@ async function writeDev(
     if (!result.ok) {
       return { status: result.httpStatus, body: result.body };
     }
-    let effectiveResult: ReserveSuccess = result;
-    if (
-      autoThrottleOnSoftWarn &&
-      result.events.some((ev) => ev.detailType === "BudgetThresholdReached")
-    ) {
-      const cap = repo.debugState().caps.get(capMapKey(result.tenantId, result.period));
-      if (cap && cap.status === "ACTIVE") {
-        cap.status = "THROTTLED";
-      }
-      if (cap?.status === "THROTTLED") {
-        effectiveResult = { ...result, tenantStatus: "THROTTLED" };
-      }
-    }
-    return { status: result.httpStatus, body: publicReserve(effectiveResult) };
+    return { status: result.httpStatus, body: publicReserve(result) };
   }
   const settled = await repo.settle(parsed);
   const body = settled.ok
@@ -193,6 +176,7 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
 async function loadDevConfig(dir: string): Promise<{
   defaultHardCapMicroUsd?: number;
   softWarnPct?: number;
+  autoThrottleOnSoftWarn?: boolean;
   rateCard?: RateCard;
   tenantCaps?: Record<string, TenantCapSeed>;
 }> {
@@ -201,6 +185,7 @@ async function loadDevConfig(dir: string): Promise<{
     const parsed = JSON.parse(raw) as {
       defaultHardCapMicroUsd?: unknown;
       softWarnPct?: unknown;
+      autoThrottleOnSoftWarn?: unknown;
       rateCard?: RateCard;
       tenants?: Record<string, TenantCapSeed>;
     };
@@ -209,6 +194,9 @@ async function loadDevConfig(dir: string): Promise<{
         ? { defaultHardCapMicroUsd: parsed.defaultHardCapMicroUsd }
         : {}),
       ...(typeof parsed.softWarnPct === "number" ? { softWarnPct: parsed.softWarnPct } : {}),
+      ...(typeof parsed.autoThrottleOnSoftWarn === "boolean"
+        ? { autoThrottleOnSoftWarn: parsed.autoThrottleOnSoftWarn }
+        : {}),
       ...(parsed.rateCard ? { rateCard: parsed.rateCard } : {}),
       ...(parsed.tenants ? { tenantCaps: parsed.tenants } : {}),
     };

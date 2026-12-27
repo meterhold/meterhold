@@ -1,26 +1,47 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import {
   DEFAULT_RATE_CARD,
+  IDENTIFIER_PATTERN,
+  PERIOD_PATTERN,
   estimateMicroUsd,
   lookupRate,
   periodOf,
   scaleLongContext,
+  softWarnHeadroom,
   totalContextInputTokens,
 } from "@meterhold/core";
 import { capSk, createMeterHold, ledgerPk, tenantPk } from "@meterhold/aws";
 import type { McpOperator } from "./mcp.js";
 
-export function dynamoOperator(options: { table: string; region: string; period?: string }): McpOperator {
+const DEFAULT_SOFT_WARN_PCT = 80;
+const MAX_SET_CAP_RETRIES = 3;
+
+function isConditionalCheckFailed(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    error.name === "ConditionalCheckFailedException"
+  );
+}
+
+export function dynamoOperator(options: {
+  table: string;
+  region: string;
+  period?: string;
+  doc?: DynamoDBDocumentClient;
+}): McpOperator {
   const region = options.region;
   const periodFor = () => options.period ?? periodOf(new Date());
+  const doc = options.doc ?? DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
   const { repo } = createMeterHold({
     tableName: options.table,
     eventBusName: options.table,
     region,
     defaultHardCapMicroUsd: 0,
+    doc,
   });
-  const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
 
   return {
     async status(tenantId) {
@@ -29,33 +50,116 @@ export function dynamoOperator(options: { table: string; region: string; period?
       return { ...result.body };
     },
     async setCap(tenantId, hardCapMicroUsd) {
+      if (!IDENTIFIER_PATTERN.test(tenantId)) {
+        throw new Error("VALIDATION_ERROR: invalid tenantId");
+      }
+      if (!Number.isSafeInteger(hardCapMicroUsd) || hardCapMicroUsd < 0) {
+        throw new Error("VALIDATION_ERROR: hardCapMicroUsd must be a non-negative safe integer");
+      }
       const period = periodFor();
-      const current = await repo.getStatus(tenantId, period);
-      const spent = current.ok ? current.body.spentMicroUsd : 0;
-      const reserved = current.ok ? current.body.reservedMicroUsd : 0;
-      const headroomMicroUsd = hardCapMicroUsd - spent - reserved;
-      await doc.send(
-        new UpdateCommand({
-          TableName: options.table,
-          Key: { PK: tenantPk(tenantId), SK: capSk(period) },
-          UpdateExpression:
-            "SET hardCapMicroUsd = :hard, headroomMicroUsd = :head, tenantId = if_not_exists(tenantId, :tenant), period = if_not_exists(period, :period), spentMicroUsd = if_not_exists(spentMicroUsd, :zero), reservedMicroUsd = if_not_exists(reservedMicroUsd, :zero), #status = if_not_exists(#status, :active), updatedAt = :now",
-          ExpressionAttributeNames: { "#status": "status" },
-          ExpressionAttributeValues: {
-            ":hard": hardCapMicroUsd,
-            ":head": headroomMicroUsd,
-            ":tenant": tenantId,
-            ":period": period,
-            ":zero": 0,
-            ":active": "ACTIVE",
-            ":now": new Date().toISOString(),
-          },
-        }),
-      );
-      return { tenantId, period, hardCapMicroUsd, headroomMicroUsd };
+      if (!PERIOD_PATTERN.test(period)) {
+        throw new Error("VALIDATION_ERROR: invalid period");
+      }
+
+      for (let attempt = 0; attempt <= MAX_SET_CAP_RETRIES; attempt += 1) {
+        const got = await doc.send(
+          new GetCommand({
+            TableName: options.table,
+            Key: { PK: tenantPk(tenantId), SK: capSk(period) },
+            ConsistentRead: true,
+          }),
+        );
+        const existing = got.Item;
+        const now = new Date().toISOString();
+
+        try {
+          if (!existing) {
+            const warnAt = softWarnHeadroom(hardCapMicroUsd, DEFAULT_SOFT_WARN_PCT);
+            const updated = await doc.send(
+              new UpdateCommand({
+                TableName: options.table,
+                Key: { PK: tenantPk(tenantId), SK: capSk(period) },
+                ConditionExpression: "attribute_not_exists(PK)",
+                UpdateExpression:
+                  "SET tenantId = :tenant, period = :period, hardCapMicroUsd = :hard, spentMicroUsd = :zero, reservedMicroUsd = :zero, headroomMicroUsd = :hard, softWarnHeadroomMicroUsd = :warnAt, softWarnPct = :pct, #status = :active, updatedAt = :now",
+                ExpressionAttributeNames: { "#status": "status" },
+                ExpressionAttributeValues: {
+                  ":tenant": tenantId,
+                  ":period": period,
+                  ":hard": hardCapMicroUsd,
+                  ":zero": 0,
+                  ":warnAt": warnAt,
+                  ":pct": DEFAULT_SOFT_WARN_PCT,
+                  ":active": "ACTIVE",
+                  ":now": now,
+                },
+                ReturnValues: "ALL_NEW",
+              }),
+            );
+            const headroomMicroUsd =
+              typeof updated.Attributes?.headroomMicroUsd === "number"
+                ? updated.Attributes.headroomMicroUsd
+                : hardCapMicroUsd;
+            return { tenantId, period, hardCapMicroUsd, headroomMicroUsd };
+          }
+
+          const oldHard = typeof existing.hardCapMicroUsd === "number" ? existing.hardCapMicroUsd : 0;
+          const spent = typeof existing.spentMicroUsd === "number" ? existing.spentMicroUsd : 0;
+          const reserved = typeof existing.reservedMicroUsd === "number" ? existing.reservedMicroUsd : 0;
+          const prevHeadroom =
+            typeof existing.headroomMicroUsd === "number"
+              ? existing.headroomMicroUsd
+              : oldHard - spent - reserved;
+          const softWarnPct =
+            typeof existing.softWarnPct === "number" ? existing.softWarnPct : DEFAULT_SOFT_WARN_PCT;
+          const delta = hardCapMicroUsd - oldHard;
+          const warnAt = softWarnHeadroom(hardCapMicroUsd, softWarnPct);
+          const projectedHeadroom = prevHeadroom + delta;
+          const clearWarn = delta > 0 && warnAt >= 0 && projectedHeadroom > warnAt;
+
+          const updated = await doc.send(
+            new UpdateCommand({
+              TableName: options.table,
+              Key: { PK: tenantPk(tenantId), SK: capSk(period) },
+              ConditionExpression: "attribute_exists(PK) AND hardCapMicroUsd = :oldHard",
+              UpdateExpression: `SET hardCapMicroUsd = :hard, headroomMicroUsd = headroomMicroUsd + :delta, softWarnHeadroomMicroUsd = :warnAt, softWarnPct = if_not_exists(softWarnPct, :pct), updatedAt = :now${clearWarn ? " REMOVE lastWarnAlertEpoch" : ""}`,
+              ExpressionAttributeValues: {
+                ":oldHard": oldHard,
+                ":hard": hardCapMicroUsd,
+                ":delta": delta,
+                ":warnAt": warnAt,
+                ":pct": softWarnPct,
+                ":now": now,
+              },
+              ReturnValues: "ALL_NEW",
+            }),
+          );
+          const headroomMicroUsd =
+            typeof updated.Attributes?.headroomMicroUsd === "number"
+              ? updated.Attributes.headroomMicroUsd
+              : projectedHeadroom;
+          return { tenantId, period, hardCapMicroUsd, headroomMicroUsd };
+        } catch (error) {
+          if (isConditionalCheckFailed(error) && attempt < MAX_SET_CAP_RETRIES) {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      throw new Error("CONCURRENCY_EXHAUSTED: setCap failed after retries");
     },
     async setState(tenantId, state) {
+      if (!IDENTIFIER_PATTERN.test(tenantId)) {
+        throw new Error("VALIDATION_ERROR: invalid tenantId");
+      }
+      if (state !== "ACTIVE" && state !== "THROTTLED" && state !== "FROZEN") {
+        throw new Error("VALIDATION_ERROR: state must be ACTIVE, THROTTLED, or FROZEN");
+      }
       const period = periodFor();
+      if (!PERIOD_PATTERN.test(period)) {
+        throw new Error("VALIDATION_ERROR: invalid period");
+      }
       await doc.send(
         new UpdateCommand({
           TableName: options.table,
@@ -70,6 +174,9 @@ export function dynamoOperator(options: { table: string; region: string; period?
     },
     async recentReceipts(tenantId) {
       const period = periodFor();
+      if (!IDENTIFIER_PATTERN.test(tenantId) || !PERIOD_PATTERN.test(period)) {
+        return { error: "VALIDATION_ERROR", tenantId, period };
+      }
       const result = await doc.send(
         new QueryCommand({
           TableName: options.table,

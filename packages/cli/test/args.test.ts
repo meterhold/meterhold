@@ -58,4 +58,21 @@ describe("meterhold args", () => {
     });
     expect(USAGE).toContain("--api-key");
   });
+
+  it("accepts --auto-throttle-on-soft-warn in dev CLI arg parsing and documents it in USAGE", async () => {
+    expect(USAGE).toContain("--auto-throttle-on-soft-warn");
+    let stdout = "";
+    let stderr = "";
+    const code = await main(["dev", "--auto-throttle-on-soft-warn", "--help"], {
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: (text) => {
+        stderr += text;
+      },
+    });
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).toContain("--auto-throttle-on-soft-warn");
+  });
 });

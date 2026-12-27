@@ -3,7 +3,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { audit } from "./commands/audit.js";
-import { handleMcpMessage, type McpOperator } from "./mcp.js";
+import { handleMcpLine, type McpOperator } from "./mcp.js";
 import { runDemo } from "./commands/demo.js";
 import { startDevServer } from "./commands/dev.js";
 import { init } from "./commands/init.js";
@@ -20,7 +20,7 @@ export const USAGE = `meterhold <command>
 
 Commands:
   init [--dir .] [--cursor] [--claude]
-  dev [--port 8787] [--trust-baggage]
+  dev [--port 8787] [--trust-baggage] [--auto-throttle-on-soft-warn]
   demo
   replay <file> [--unit-revenue-usd <n>] [--seat-usd <n>] [--revenue-map <csv>] [--cap-usd <n>] [--fallback <model>] [--soft-warn-pct <n>] [--json]
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>] [--sigv4] [--region <region>]
@@ -62,6 +62,7 @@ interface ParsedCliValues {
   "api-key"?: string;
   sigv4?: boolean;
   "trust-baggage"?: boolean;
+  "auto-throttle-on-soft-warn"?: boolean;
   "unit-revenue-usd"?: string;
   "seat-usd"?: string;
   "revenue-map"?: string;
@@ -98,6 +99,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         "api-key": { type: "string" },
         sigv4: { type: "boolean", default: false },
         "trust-baggage": { type: "boolean", default: false },
+        "auto-throttle-on-soft-warn": { type: "boolean", default: false },
         "unit-revenue-usd": { type: "string" },
         "seat-usd": { type: "string" },
         "revenue-map": { type: "string" },
@@ -185,11 +187,15 @@ async function writeInit(values: { dir?: string; cursor?: boolean; claude?: bool
   return 0;
 }
 
-async function runDev(values: { port?: string; "trust-baggage"?: boolean }, io: Io): Promise<number> {
+async function runDev(
+  values: { port?: string; "trust-baggage"?: boolean; "auto-throttle-on-soft-warn"?: boolean },
+  io: Io,
+): Promise<number> {
   const port = Number(values.port ?? "8787");
   const server = await startDevServer({
     port,
     trustBaggageHeaders: values["trust-baggage"] ?? false,
+    autoThrottleOnSoftWarn: values["auto-throttle-on-soft-warn"] ?? false,
   });
   io.stdout(`meterhold dev listening on http://127.0.0.1:${server.port}\n`);
   await new Promise(() => undefined);
@@ -332,7 +338,7 @@ async function runMcp(io: Io, options: { table?: string; region: string; allowWr
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (line.trim().length === 0) continue;
-    const response = await handleMcpMessage(JSON.parse(line) as unknown, operator, { allowWrite: options.allowWrite });
+    const response = await handleMcpLine(line, operator, { allowWrite: options.allowWrite });
     io.stdout(`${JSON.stringify(response)}\n`);
   }
 }

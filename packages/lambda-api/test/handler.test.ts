@@ -1,7 +1,7 @@
 import { InMemoryBudgetRepository, capMapKey } from "@meterhold/core";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { createHandler } from "../src/handler.js";
+import { describe, expect, it, vi } from "vitest";
+import { createHandler, type HandlerLogEntry } from "../src/index.js";
 import type { HttpEvent } from "../src/router.js";
 
 const rateCard = {
@@ -425,6 +425,193 @@ describe("lambda handler", () => {
       tenantId: "acme",
       tenantStatus: "THROTTLED",
     });
+  });
+
+  it("emits structured JSON log entries for 401, 429 denials, late settlements, and EventBridge publish errors without leaking secrets", async () => {
+    const clock = { current: new Date("2026-12-17T00:00:00.000Z") };
+    let seq = 0;
+    const repo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 100,
+      rateCard,
+      clock: { now: () => clock.current },
+      ids: {
+        newReservationId: () => {
+          seq += 1;
+          return `res_log_${seq}`;
+        },
+      },
+    });
+    const entries: HandlerLogEntry[] = [];
+    let failNextPublish = false;
+    const handler = createHandler({
+      repo,
+      sharedKey: "expected-top-secret-key",
+      bus: {
+        async publish() {
+          if (failNextPublish) {
+            failNextPublish = false;
+            throw new Error("EventBridge PutEvents failed for 1 entry (ThrottlingException)");
+          }
+        },
+      },
+      now: () => clock.current,
+      logger: (entry) => {
+        entries.push(entry);
+      },
+    });
+
+    // 1. 401 auth_denied must NOT leak presented x-meterhold-key, Authorization, baggage, or body
+    const leakedKey = "presented-secret-key-999";
+    const leakedBearer = "Bearer ultra-secret-jwt";
+    const leakedBaggage = "meterhold-tenant=secret-baggage-val";
+    const leakedPrompt = "sensitive prompt content never log";
+    const deniedAuth = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: {
+          "x-meterhold-key": leakedKey,
+          Authorization: leakedBearer,
+          baggage: leakedBaggage,
+        },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 10,
+          prompt: leakedPrompt,
+        }),
+      }),
+    );
+    expect(deniedAuth.statusCode).toBe(401);
+    const authEntry = entries.find((e) => e.event === "auth_denied");
+    expect(authEntry).toMatchObject({
+      level: "warn",
+      event: "auth_denied",
+      statusCode: 401,
+      error: "UNAUTHORIZED",
+    });
+
+    // 2. EventBridge publish failure logs event_publish_failed while still returning 200 OK
+    failNextPublish = true;
+    const firstReserve = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { "x-meterhold-key": "expected-top-secret-key" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 80,
+        }),
+      }),
+    );
+    expect(firstReserve.statusCode).toBe(200);
+    expect(entries.find((e) => e.event === "event_publish_failed")).toMatchObject({
+      level: "error",
+      event: "event_publish_failed",
+      detailType: "BudgetThresholdReached",
+    });
+
+    // 3. Advance clock past lease expiry (default 900s) so next reserve reclaims res_log_1 into EXPIRED
+    clock.current = new Date(clock.current.getTime() + 1_200_000);
+    const secondReserve = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { "x-meterhold-key": "expected-top-secret-key" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 60,
+        }),
+      }),
+    );
+    expect(secondReserve.statusCode).toBe(200);
+
+    // 4. 429 budget_denied logs structured entry with error and tenantId
+    const overBudget = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        headers: { "x-meterhold-key": "expected-top-secret-key" },
+        body: JSON.stringify({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 1,
+          estMicroUsd: 50,
+        }),
+      }),
+    );
+    expect(overBudget.statusCode).toBe(429);
+    expect(entries.find((e) => e.event === "budget_denied")).toMatchObject({
+      level: "warn",
+      event: "budget_denied",
+      statusCode: 429,
+      error: "BUDGET_EXCEEDED",
+      tenantId: "acme",
+    });
+
+    // 5. Late settlement of expired reservation logs late_settlement without receiptSummary/body leaks
+    const lateSettle = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/settle",
+        headers: { "x-meterhold-key": "expected-top-secret-key" },
+        body: JSON.stringify({
+          reservationId: "res_log_1",
+          actualMicroUsd: 30,
+          outcome: "COMPLETED",
+          receiptSummary: "do-not-log-receipt-summary-text",
+        }),
+      }),
+    );
+    expect(lateSettle.statusCode).toBe(200);
+    expect(entries.find((e) => e.event === "late_settlement")).toMatchObject({
+      level: "warn",
+      event: "late_settlement",
+      settledAfterExpiry: true,
+    });
+
+    const serializedLogs = JSON.stringify(entries);
+    expect(serializedLogs).not.toContain(leakedKey);
+    expect(serializedLogs).not.toContain("expected-top-secret-key");
+    expect(serializedLogs).not.toContain(leakedBearer);
+    expect(serializedLogs).not.toContain(leakedBaggage);
+    expect(serializedLogs).not.toContain(leakedPrompt);
+    expect(serializedLogs).not.toContain("do-not-log-receipt-summary-text");
+
+    // 6. Default logger (when deps.logger is omitted) emits single-line structured JSON via console.log
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const defaultHandler = createHandler({ repo, sharedKey: "expected-top-secret-key" });
+      const res401 = await defaultHandler(
+        event({
+          requestContext: { http: { method: "POST" } },
+          rawPath: "/v1/reserve",
+          headers: { "x-meterhold-key": leakedKey },
+          body: JSON.stringify({ prompt: leakedPrompt }),
+        }),
+      );
+      expect(res401.statusCode).toBe(401);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const rawLine = String(logSpy.mock.calls[0]?.[0] ?? "");
+      expect(rawLine).not.toContain("\n");
+      expect(rawLine).not.toContain(leakedKey);
+      expect(rawLine).not.toContain(leakedPrompt);
+      expect(JSON.parse(rawLine)).toMatchObject({
+        service: "meterhold",
+        version: "0.5.0",
+        level: "warn",
+        event: "auth_denied",
+        statusCode: 401,
+        error: "UNAUTHORIZED",
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });
 

@@ -16,9 +16,11 @@ async function post(port: number, body: unknown): Promise<Response> {
 }
 
 describe("meterhold dev", () => {
-  it("does not import the AWS SDK", () => {
+  it("does not import the AWS SDK or mutate repo.debugState()", () => {
     const source = readFileSync(new URL("../src/commands/dev.ts", import.meta.url), "utf8");
     expect(source).not.toContain("@aws-sdk");
+    expect(source).not.toContain("debugState()");
+    expect(source).not.toContain("capMapKey");
   });
 
   it("reserves, downgrades, denies, and detects loops without AWS credentials", async () => {
