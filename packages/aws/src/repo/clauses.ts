@@ -11,8 +11,14 @@ import {
   costBucketAttr,
   endOfBillingMonthEpoch,
   softWarnHeadroom,
+  type ReserveRequest,
 } from "@meterhold/core";
-import { classifyCancellation, type CancellationReason } from "../cancellation-reasons.js";
+import {
+  classifyCancellation,
+  onlyIndexFailed,
+  type CancellationReason,
+  type ReserveSlotLayout,
+} from "../cancellation-reasons.js";
 import {
   META_SK,
   capSk,
@@ -184,6 +190,27 @@ export function rootReserveClause(input: ReserveWrite): {
   return { condition, update, names: { "#ttl": "ttl" }, values };
 }
 
+export function reserveTransactLayout(prepared: ReserveRequest): ReserveSlotLayout {
+  let next = 2;
+  const layout: ReserveSlotLayout = {};
+  if (prepared.runId && prepared.runHardCapMicroUsd !== undefined) {
+    layout.runIndex = next;
+    next += 1;
+  }
+  if (
+    prepared.rootRunId &&
+    prepared.maxRootRunMicroUsd !== undefined &&
+    prepared.rootRunId !== prepared.runId
+  ) {
+    layout.rootIndex = next;
+    next += 1;
+  }
+  if (prepared.dedupeKey !== undefined) {
+    layout.dedupeIndex = next;
+  }
+  return layout;
+}
+
 export function buildReserveTransact(tableName: string, input: ReserveWrite): TransactWriteCommandInput {
   const cap = capReserveClause(input);
   const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
@@ -352,9 +379,46 @@ export function buildSettleTransact(input: SettleWrite): TransactWriteCommandInp
   for (const runId of runIds) {
     items.push(runRelease(tableName, tenantId, runId, open, est, actual, refund));
   }
-  const dedupe = dedupeSettle(tableName, item, request, actual, nowEpoch);
-  if (dedupe) items.push(dedupe);
+  if (input.includeDedupe !== false) {
+    const dedupe = dedupeSettle(tableName, item, request, actual, nowEpoch);
+    if (dedupe) items.push(dedupe);
+  }
   return { TransactItems: items };
+}
+
+export function settleClauseIndices(
+  item: Item,
+  includeRun: boolean,
+  includeDedupe = true,
+): { runIndices: number[]; dedupeIndex?: number } {
+  const runIds = runIdsToRelease(str(item, "runId"), str(item, "rootRunId"), includeRun);
+  const runIndices = runIds.map((_, offset) => 3 + offset);
+  const hasDedupe =
+    includeDedupe && str(item, "dedupeKey") !== undefined && str(item, "tenantId") !== undefined;
+  const dedupeIndex = hasDedupe ? 3 + runIds.length : undefined;
+  return dedupeIndex === undefined ? { runIndices } : { runIndices, dedupeIndex };
+}
+
+export function dropFailedSettleClauses(
+  reasons: readonly CancellationReason[] | undefined,
+  indices: { runIndices: number[]; dedupeIndex?: number },
+): { dropRun: boolean; dropDedupe: boolean } | undefined {
+  if (!reasons || reasons.length === 0) return undefined;
+  if (indices.dedupeIndex !== undefined && onlyIndexFailed(reasons, indices.dedupeIndex)) {
+    return { dropRun: false, dropDedupe: true };
+  }
+  const runSet = new Set(indices.runIndices);
+  let dropRun = false;
+  let dropDedupe = false;
+  for (let pos = 0; pos < reasons.length; pos += 1) {
+    const code = reasons[pos]?.Code;
+    if (code === undefined || code === "None") continue;
+    if (code !== "ConditionalCheckFailed") return undefined;
+    if (runSet.has(pos)) dropRun = true;
+    else if (pos === indices.dedupeIndex) dropDedupe = true;
+    else return undefined;
+  }
+  return dropRun || dropDedupe ? { dropRun, dropDedupe } : undefined;
 }
 
 function runIdsToRelease(
@@ -362,8 +426,9 @@ function runIdsToRelease(
   rootRunId: string | undefined,
   includeRun: boolean,
 ): string[] {
+  if (!includeRun) return [];
   const ids: string[] = [];
-  if (includeRun && runId) ids.push(runId);
+  if (runId) ids.push(runId);
   if (rootRunId && rootRunId !== runId) ids.push(rootRunId);
   return ids;
 }
@@ -434,18 +499,19 @@ export async function transactWithRetry(
   sleep: (ms: number) => Promise<void>,
   input: TransactWriteCommandInput,
   attempt = 0,
+  layout?: ReserveSlotLayout,
 ): Promise<{ ok: true } | { ok: false; kind: ReturnType<typeof classifyCancellation>; reasons?: CancellationReason[] }> {
   try {
     await doc.send(new TransactWriteCommand(input));
     return { ok: true };
   } catch (error) {
     if (!isCanceled(error)) throw error;
-    const kind = classifyCancellation(error.CancellationReasons);
+    const kind = classifyCancellation(error.CancellationReasons, layout);
     if (kind === "retry" && attempt < 2) {
       const base = 10 * 2 ** attempt;
       const jitter = Math.floor(Math.random() * base);
       await sleep(base + jitter);
-      return transactWithRetry(doc, sleep, input, attempt + 1);
+      return transactWithRetry(doc, sleep, input, attempt + 1, layout);
     }
     return { ok: false, kind, reasons: error.CancellationReasons };
   }

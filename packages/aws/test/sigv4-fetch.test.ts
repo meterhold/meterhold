@@ -130,4 +130,62 @@ describe("createSigV4Fetch", () => {
     });
     expect(encodedSpace.Authorization).not.toBe(doubleEncodedSpace.Authorization);
   });
+
+  it("hashes Uint8Array, ArrayBuffer, DataView slice, and URLSearchParams bodies and rejects ReadableStream with TypeError", async () => {
+    const seen: Headers[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      seen.push(new Headers(init?.headers));
+      return new Response("{}", { status: 200 });
+    };
+    const signed = createSigV4Fetch({
+      credentials,
+      fetchImpl,
+      now: () => new Date("2026-12-17T00:00:00.000Z"),
+    });
+    const endpoint = "https://abc.lambda-url.us-west-2.on.aws/v1/reserve";
+
+    const backing = new Uint8Array([0, 1, 65, 66, 67, 68, 9, 9, 9, 9]);
+    const expectedSliceHash = createHash("sha256").update(Buffer.from("ABCD", "utf8")).digest("hex");
+    const fullBufferHash = createHash("sha256").update(backing).digest("hex");
+    const emptyHash = createHash("sha256").update("", "utf8").digest("hex");
+
+    const uint8Slice = backing.subarray(2, 6);
+    const directSigned = signAwsRequest({
+      method: "POST",
+      url: new URL(endpoint),
+      headers: {},
+      body: uint8Slice,
+      region: "us-west-2",
+      service: "lambda",
+      credentials,
+      now: new Date("2026-12-17T00:00:00.000Z"),
+    });
+    expect(directSigned["x-amz-content-sha256"]).toBe(expectedSliceHash);
+
+    await signed(endpoint, { method: "POST", body: uint8Slice });
+    expect(seen[0]?.get("x-amz-content-sha256")).toBe(expectedSliceHash);
+    expect(seen[0]?.get("x-amz-content-sha256")).not.toBe(fullBufferHash);
+    expect(seen[0]?.get("x-amz-content-sha256")).not.toBe(emptyHash);
+
+    const exactArrayBuffer = backing.slice(2, 6).buffer;
+    await signed(endpoint, { method: "POST", body: exactArrayBuffer });
+    expect(seen[1]?.get("x-amz-content-sha256")).toBe(expectedSliceHash);
+
+    const dataViewSlice = new DataView(backing.buffer, 2, 4);
+    await signed(endpoint, { method: "POST", body: dataViewSlice });
+    expect(seen[2]?.get("x-amz-content-sha256")).toBe(expectedSliceHash);
+
+    const params = new URLSearchParams({ tenantId: "acme", period: "2026-12" });
+    const expectedParamsHash = createHash("sha256").update(params.toString(), "utf8").digest("hex");
+    await signed(endpoint, { method: "POST", body: params });
+    expect(seen[3]?.get("x-amz-content-sha256")).toBe(expectedParamsHash);
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(uint8Slice);
+        controller.close();
+      },
+    });
+    await expect(signed(endpoint, { method: "POST", body: stream })).rejects.toThrow(TypeError);
+  });
 });

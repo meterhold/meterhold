@@ -32,7 +32,7 @@ import {
   type TenantStatus,
   type TokenCounts,
 } from "@meterhold/core";
-import { onlyIndexFailed, type CancellationReason } from "../cancellation-reasons.js";
+import { onlyIndexFailed, type CancellationReason, type ReserveSlotLayout } from "../cancellation-reasons.js";
 import { META_SK, runPk } from "../keys.js";
 
 export type Item = Record<string, unknown>;
@@ -47,6 +47,7 @@ export interface DynamoBudgetOptions {
   tenantCaps?: Record<string, TenantCapSeed>;
   breachAlertCooldownSeconds?: number;
   softWarnPct?: number;
+  autoThrottleOnSoftWarn?: boolean;
   defaultRunHardCapMicroUsd?: number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -60,6 +61,7 @@ export interface Engine {
   seedFallback?: string;
   cooldown: number;
   softWarnPct: number;
+  autoThrottleOnSoftWarn?: boolean;
 }
 
 export interface ReserveWrite {
@@ -88,6 +90,7 @@ export interface SettleWrite {
   settledAt: string;
   nowEpoch: number;
   includeRun: boolean;
+  includeDedupe?: boolean;
   prevented: PreventedBreakdown;
 }
 
@@ -149,6 +152,7 @@ export function buildEngine(options: DynamoBudgetOptions, tenantId: string): Eng
     seedFallback: override?.fallbackModel,
     cooldown: options.breachAlertCooldownSeconds ?? 300,
     softWarnPct: options.softWarnPct ?? 80,
+    autoThrottleOnSoftWarn: options.autoThrottleOnSoftWarn === true,
   };
 }
 
@@ -199,6 +203,7 @@ export function isConditionalFailure(error: unknown): boolean {
 export function isRootRunCancellation(
   prepared: ReserveRequest,
   reasons: readonly CancellationReason[] | undefined,
+  layout?: ReserveSlotLayout,
 ): boolean {
   if (
     prepared.rootRunId === undefined ||
@@ -208,8 +213,19 @@ export function isRootRunCancellation(
     return false;
   }
   const hasRun = prepared.runId !== undefined && prepared.runHardCapMicroUsd !== undefined;
-  const rootIndex = hasRun ? 3 : 2;
+  const rootIndex = layout !== undefined ? layout.rootIndex : hasRun ? 3 : 2;
+  if (rootIndex === undefined) return false;
   return onlyIndexFailed(reasons, rootIndex);
+}
+
+export function inFlightConflictResult(retryAfterMs = 100): ReserveResult {
+  return {
+    ok: false,
+    httpStatus: 409,
+    error: "IN_FLIGHT_CONFLICT",
+    body: { error: "IN_FLIGHT_CONFLICT", decision: "IN_FLIGHT_CONFLICT", retryAfterMs },
+    events: [],
+  };
 }
 
 export function validation(issues: string[]): ReserveResult {

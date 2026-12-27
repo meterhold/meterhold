@@ -13,9 +13,15 @@ type WarnMemory =
       refreshAtMs: number;
     };
 
+export const MAX_WARN_CACHE_ENTRIES = 10_000;
+
 /** Process-local soft-warn probe cache. A cold start probes again. It never authorizes spend. */
 export class WarnProbeCache {
   private readonly warnMemory = new Map<string, WarnMemory>();
+
+  get size(): number {
+    return this.warnMemory.size;
+  }
 
   async maybeSoftWarn(
     doc: DynamoDBDocumentClient,
@@ -23,47 +29,67 @@ export class WarnProbeCache {
     tenantId: string,
     ctx: Engine,
     est: number,
-  ): Promise<DomainEvent[]> {
+  ): Promise<{ events: DomainEvent[]; throttled: boolean }> {
     const key = warnKey(tenantId, ctx.period);
     const nowMs = ctx.nowEpoch * 1000;
     if (this.skipSoftWarn(key, nowMs, est)) {
       this.debitWarnHeadroom(key, est);
-      return [];
+      return { events: [], throttled: false };
     }
+    const autoThrottle = ctx.autoThrottleOnSoftWarn === true;
     try {
       const updated = await doc.send(
         new UpdateCommand({
           TableName: tableName,
           Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
-          ConditionExpression:
-            "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd",
-          UpdateExpression: "SET lastWarnAlertEpoch = :now",
-          ExpressionAttributeValues: { ":now": ctx.nowEpoch },
+          ConditionExpression: autoThrottle
+            ? "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd AND #status <> :frozen"
+            : "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd",
+          UpdateExpression: autoThrottle
+            ? "SET lastWarnAlertEpoch = :now, #status = :throttled"
+            : "SET lastWarnAlertEpoch = :now",
+          ...(autoThrottle ? { ExpressionAttributeNames: { "#status": "status" } } : {}),
+          ExpressionAttributeValues: autoThrottle
+            ? { ":now": ctx.nowEpoch, ":throttled": "THROTTLED", ":frozen": "FROZEN" }
+            : { ":now": ctx.nowEpoch },
           ReturnValues: "ALL_NEW",
           ReturnValuesOnConditionCheckFailure: "ALL_OLD",
         }),
       );
-      this.warnMemory.set(key, { kind: "fired" });
+      this.setCache(key, { kind: "fired" });
       const attrs = updated.Attributes ?? {};
-      return [
-        {
-          source: EVENT_SOURCE,
-          detailType: "BudgetThresholdReached",
-          detail: {
-            tenantId,
-            period: ctx.period,
-            hardCapMicroUsd: num(attrs, "hardCapMicroUsd") ?? 0,
-            spentMicroUsd: num(attrs, "spentMicroUsd") ?? 0,
-            reservedMicroUsd: num(attrs, "reservedMicroUsd") ?? 0,
-            softWarnPct: num(attrs, "softWarnPct") ?? ctx.softWarnPct,
+      return {
+        events: [
+          {
+            source: EVENT_SOURCE,
+            detailType: "BudgetThresholdReached",
+            detail: {
+              tenantId,
+              period: ctx.period,
+              hardCapMicroUsd: num(attrs, "hardCapMicroUsd") ?? 0,
+              spentMicroUsd: num(attrs, "spentMicroUsd") ?? 0,
+              reservedMicroUsd: num(attrs, "reservedMicroUsd") ?? 0,
+              softWarnPct: num(attrs, "softWarnPct") ?? ctx.softWarnPct,
+            },
           },
-        },
-      ];
+        ],
+        throttled: autoThrottle,
+      };
     } catch (error) {
-      if (!isConditionalFailure(error)) return [];
+      if (!isConditionalFailure(error)) return { events: [], throttled: false };
       this.rememberWarnFailure(key, nowMs, conditionalItem(error));
-      return [];
+      return { events: [], throttled: false };
     }
+  }
+
+  private setCache(key: string, value: WarnMemory): void {
+    if (!this.warnMemory.has(key) && this.warnMemory.size >= MAX_WARN_CACHE_ENTRIES) {
+      const oldest = this.warnMemory.keys().next();
+      if (!oldest.done) {
+        this.warnMemory.delete(oldest.value);
+      }
+    }
+    this.warnMemory.set(key, value);
   }
 
   /** Skip the warn UpdateItem while the in-memory headroom stays above the line and before refreshAtMs. */
@@ -79,20 +105,20 @@ export class WarnProbeCache {
   private debitWarnHeadroom(key: string, est: number): void {
     const cached = this.warnMemory.get(key);
     if (!cached || cached.kind !== "under") return;
-    this.warnMemory.set(key, { ...cached, headroomMicroUsd: cached.headroomMicroUsd - est });
+    this.setCache(key, { ...cached, headroomMicroUsd: cached.headroomMicroUsd - est });
   }
 
   private rememberWarnFailure(key: string, nowMs: number, item: Item | undefined): void {
     if (!item) return;
     if (num(item, "lastWarnAlertEpoch") !== undefined) {
-      this.warnMemory.set(key, { kind: "fired" });
+      this.setCache(key, { kind: "fired" });
       return;
     }
     const headroom = num(item, "headroomMicroUsd");
     const warnAt = num(item, "softWarnHeadroomMicroUsd");
     const hard = num(item, "hardCapMicroUsd");
     if (headroom === undefined || warnAt === undefined || hard === undefined) return;
-    this.warnMemory.set(key, {
+    this.setCache(key, {
       kind: "under",
       headroomMicroUsd: headroom,
       warnLineMicroUsd: warnAt,

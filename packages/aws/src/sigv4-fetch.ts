@@ -69,10 +69,20 @@ export function createSigV4Fetch(options: SigV4FetchOptions): typeof fetch {
     const inferred = inferAwsEndpointTarget(url);
     const region = options.region ?? inferred.region ?? process.env.AWS_REGION ?? "us-east-1";
     const service = options.service ?? inferred.service;
-    const body = typeof init?.body === "string" ? init.body : "";
+    const rawBody =
+      init?.body !== undefined
+        ? init.body
+        : typeof Request !== "undefined" && input instanceof Request
+          ? input.body
+          : undefined;
+    const body = normalizeRequestBody(rawBody);
     const headers = headerRecord(init?.headers);
+    const method =
+      init?.method ??
+      (typeof Request !== "undefined" && input instanceof Request ? input.method : undefined) ??
+      "GET";
     const signed = signAwsRequest({
-      method: init?.method ?? "GET",
+      method,
       url,
       headers,
       body,
@@ -81,8 +91,35 @@ export function createSigV4Fetch(options: SigV4FetchOptions): typeof fetch {
       credentials: await credentials(),
       now: options.now?.() ?? new Date(),
     });
-    return inner(url, { ...init, headers: signed, body: init?.body });
+    return inner(url, {
+      ...init,
+      ...(init?.method === undefined && typeof Request !== "undefined" && input instanceof Request
+        ? { method }
+        : {}),
+      headers: signed,
+      body: init?.body,
+    });
   };
+}
+
+function normalizeRequestBody(raw: unknown): string | Uint8Array {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw === "string") return raw;
+  if (raw instanceof Uint8Array) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (raw instanceof ArrayBuffer) {
+    return new Uint8Array(raw);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (typeof URLSearchParams !== "undefined" && raw instanceof URLSearchParams) {
+    return raw.toString();
+  }
+  throw new TypeError(
+    "createSigV4Fetch supports string, Uint8Array, ArrayBuffer, ArrayBufferView, or URLSearchParams bodies",
+  );
 }
 
 function requestUrl(input: Parameters<typeof fetch>[0]): URL {

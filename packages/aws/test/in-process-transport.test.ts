@@ -1,6 +1,9 @@
-import { capMapKey, InMemoryBudgetRepository } from "@meterhold/core";
+import { EventBridgeClient, PutEventsCommand } from "@aws-sdk/client-eventbridge";
+import { capMapKey, EVENT_SOURCE, InMemoryBudgetRepository, type DomainEvent, type EventBusPort } from "@meterhold/core";
+import { mockClient } from "aws-sdk-client-mock";
 import { describe, expect, it } from "vitest";
 import { MeterHoldClient } from "../../sdk/src/index.js";
+import { EventBridgeBus } from "../src/eventbridge-bus.js";
 import { inProcessTransport } from "../src/in-process-transport.js";
 import { pair } from "./support.js";
 
@@ -150,5 +153,107 @@ describe("inProcessTransport", () => {
       preventedMicroUsd: 5_000,
       cachedReceipt: expect.objectContaining({ receiptSummary: "scraped-ok" }),
     });
+  });
+
+  it("publishes BudgetThresholdReached and BudgetBreached events to optional bus without failing reserve on bus error", async () => {
+    let seq = 0;
+    const repo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 100,
+      softWarnPct: 80,
+      rateCard: pair,
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: {
+        newReservationId: () => {
+          seq += 1;
+          return `res_bus_${seq}`;
+        },
+      },
+    });
+    const published: DomainEvent[] = [];
+    let shouldFailBus = false;
+    const busErrors: { error: unknown; detailType: string }[] = [];
+    const bus: EventBusPort = {
+      async publish(event) {
+        if (shouldFailBus) throw new Error("eventbridge outage");
+        published.push(event);
+      },
+    };
+    const transport = inProcessTransport(repo, bus, {
+      onEventError: (error, event) => {
+        busErrors.push({ error, detailType: event.detailType });
+      },
+    });
+
+    const thresholdOk = await transport.reserve({
+      tenantId: "acme",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estMicroUsd: 85,
+    });
+    expect(thresholdOk.ok).toBe(true);
+    expect(published.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+
+    const breachedDenied = await transport.reserve({
+      tenantId: "acme",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estMicroUsd: 50,
+    });
+    expect(breachedDenied.ok).toBe(false);
+    expect(published.map((e) => e.detailType)).toEqual(["BudgetThresholdReached", "BudgetBreached"]);
+
+    // When bus throws on both ok and denied events, reserve still succeeds/denies cleanly and reports to onEventError
+    shouldFailBus = true;
+    const failOk = await transport.reserve({
+      tenantId: "beta",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estMicroUsd: 90,
+    });
+    expect(failOk.ok).toBe(true);
+
+    const failDenied = await transport.reserve({
+      tenantId: "beta",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estMicroUsd: 50,
+    });
+    expect(failDenied.ok).toBe(false);
+    expect(busErrors.map((e) => e.detailType)).toEqual(["BudgetThresholdReached", "BudgetBreached"]);
+  });
+
+  it("EventBridgeBus throws when PutEvents returns FailedEntryCount > 0", async () => {
+    const client = new EventBridgeClient({ region: "us-east-1" });
+    const ebMock = mockClient(client);
+    const bus = new EventBridgeBus(client, "meterhold-events", "control-plane-events");
+    const sampleEvent: DomainEvent = {
+      source: EVENT_SOURCE,
+      detailType: "BudgetBreached",
+      detail: {
+        tenantId: "acme",
+        period: "2026-12",
+        hardCapMicroUsd: 100,
+        spentMicroUsd: 90,
+        reservedMicroUsd: 10,
+        requestedMicroUsd: 25,
+      },
+    };
+
+    ebMock.on(PutEventsCommand).resolves({
+      FailedEntryCount: 1,
+      Entries: [
+        { EventId: "evt-ok" },
+        { ErrorCode: "InternalFailure", ErrorMessage: "Control plane bus unavailable" },
+      ],
+    });
+    await expect(bus.publish(sampleEvent)).rejects.toThrow(
+      /InternalFailure.*Control plane bus unavailable/,
+    );
+
+    ebMock.on(PutEventsCommand).resolves({
+      FailedEntryCount: 0,
+      Entries: [{ EventId: "evt-1" }, { EventId: "evt-2" }],
+    });
+    await expect(bus.publish(sampleEvent)).resolves.toBeUndefined();
   });
 });

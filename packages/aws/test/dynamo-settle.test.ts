@@ -1,12 +1,17 @@
-import { GetCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  GetCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+  type TransactWriteCommandInput,
+} from "@aws-sdk/lib-dynamodb";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { DEFAULT_RATE_CARD } from "@meterhold/core";
+import { DEFAULT_RATE_CARD, epochSeconds } from "@meterhold/core";
 import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DynamoBudgetRepository } from "../src/dynamo-budget-repo.js";
 import { ledgerPk } from "../src/keys.js";
-import { canceled, harness } from "./support.js";
+import { canceled, conditional, harness, pair } from "./support.js";
 
 const openItem = {
   reservationId: "res_open",
@@ -79,7 +84,7 @@ describe("DynamoBudgetRepository settle", () => {
   it("retries without the run item when the run ttl has elapsed", async () => {
     mock.on(GetCommand).resolves({ Item: openItem });
     let calls = 0;
-    mock.on(TransactWriteCommand).callsFake((input) => {
+    mock.on(TransactWriteCommand).callsFake((input: TransactWriteCommandInput) => {
       calls += 1;
       if (calls === 1) {
         throw canceled([
@@ -302,6 +307,288 @@ describe("DynamoBudgetRepository settle", () => {
       settledAt: "2027-01-02T00:00:00.000Z",
       costCategory: "EVAL",
       settledAfterExpiry: true,
+    });
+  });
+
+  it("guards dedupeSettle by reservationId and retries late settlement without dedupe clause when superseded", async () => {
+    mock.on(GetCommand).resolves({
+      Item: {
+        ...openItem,
+        reservationId: "res_1",
+        status: "EXPIRED",
+        rootRunId: "root-1",
+        dedupeKey: "dk_shared",
+      },
+    });
+    let calls = 0;
+    mock.on(TransactWriteCommand).callsFake((input: TransactWriteCommandInput) => {
+      calls += 1;
+      const items = input.TransactItems ?? [];
+      if (calls === 1) {
+        expect(items).toHaveLength(6);
+        const dedupeUpdate = items[5]?.Update;
+        expect(dedupeUpdate?.Key).toEqual({ PK: "TENANT#acme#DEDUPE#dk_shared", SK: "META" });
+        expect(dedupeUpdate?.ConditionExpression).toContain("reservationId = :resId");
+        expect(dedupeUpdate?.ExpressionAttributeValues?.[":resId"]).toBe("res_1");
+        throw canceled([
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+        ]);
+      }
+      expect(items).toHaveLength(5);
+      expect(items.some((entry) => String(entry.Update?.Key?.PK ?? "").includes("DEDUPE#"))).toBe(false);
+      return {};
+    });
+
+    const settled = await repo.settle({
+      reservationId: "res_1",
+      actualMicroUsd: 18,
+      outcome: "COMPLETED",
+      receiptSummary: "late-worker-1",
+    });
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.httpStatus).toBe(200);
+    expect(settled.receipt.settledAfterExpiry).toBe(true);
+    expect(settled.receipt.actualMicroUsd).toBe(18);
+    expect(calls).toBe(2);
+  });
+
+  it("expires open reservation instead of cancelling when Worker 2 supersedes expired dedupe lease, allowing Worker 1 to late-settle actual spend", async () => {
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const liveMock = mockClient(doc);
+    let currentNow = new Date("2026-12-17T00:00:00.000Z");
+    let idSeq = 0;
+    const liveRepo = new DynamoBudgetRepository({
+      doc,
+      tableName: "caps",
+      clock: { now: () => currentNow },
+      ids: {
+        newReservationId: () => {
+          idSeq += 1;
+          return `res_${idSeq}`;
+        },
+      },
+      rateCard: pair,
+      defaultHardCapMicroUsd: 500,
+      sleep: async () => undefined,
+    });
+
+    const store = new Map<string, Record<string, unknown>>();
+    const keyOf = (key: Record<string, unknown> | undefined): string =>
+      `${String(key?.PK ?? "")}::${String(key?.SK ?? "")}`;
+
+    liveMock.on(GetCommand).callsFake((input) => {
+      const found = store.get(keyOf(input.Key));
+      return found ? { Item: { ...found } } : {};
+    });
+
+    liveMock.on(UpdateCommand).callsFake((input) => {
+      const k = keyOf(input.Key);
+      const existing = store.get(k);
+      const cond = String(input.ConditionExpression ?? "");
+      if (cond.includes("attribute_not_exists(lastWarnAlertEpoch)")) {
+        throw conditional();
+      }
+      if (cond.includes("reservedMicroUsd >= :est")) {
+        const est = Number(input.ExpressionAttributeValues?.[":est"] ?? 0);
+        if (!existing || Number(existing.reservedMicroUsd ?? 0) < est) throw conditional();
+        store.set(k, {
+          ...existing,
+          reservedMicroUsd: Number(existing.reservedMicroUsd ?? 0) - est,
+          headroomMicroUsd: Number(existing.headroomMicroUsd ?? 0) + est,
+        });
+      }
+      return {};
+    });
+
+    liveMock.on(TransactWriteCommand).callsFake((input) => {
+      const txItems = input.TransactItems ?? [];
+      const reasons: { Code: string }[] = [];
+      let failed = false;
+
+      for (const entry of txItems) {
+        if (entry.Update) {
+          const k = keyOf(entry.Update.Key);
+          const existing = store.get(k);
+          const cond = String(entry.Update.ConditionExpression ?? "");
+          const vals = entry.Update.ExpressionAttributeValues ?? {};
+          let ok = true;
+          if (cond.includes("reservationId = :resId") && existing?.reservationId !== vals[":resId"]) {
+            ok = false;
+          }
+          if (cond.includes("#status = :open") && existing?.status !== "OPEN") {
+            ok = false;
+          }
+          if (cond.includes("#status = :expired") && existing?.status !== "EXPIRED") {
+            ok = false;
+          }
+          if (!ok) {
+            reasons.push({ Code: "ConditionalCheckFailed" });
+            failed = true;
+            continue;
+          }
+        }
+        reasons.push({ Code: "None" });
+      }
+      if (failed) throw canceled(reasons);
+
+      for (const entry of txItems) {
+        if (entry.Put?.Item) {
+          store.set(keyOf(entry.Put.Item), { ...entry.Put.Item });
+          continue;
+        }
+        if (!entry.Update) continue;
+        const k = keyOf(entry.Update.Key);
+        const pk = String(entry.Update.Key?.PK ?? "");
+        const sk = String(entry.Update.Key?.SK ?? "");
+        const vals = entry.Update.ExpressionAttributeValues ?? {};
+        const upd = String(entry.Update.UpdateExpression ?? "");
+        const prev = store.get(k) ?? { PK: pk, SK: sk };
+
+        if (pk.startsWith("RES#")) {
+          const nextStatus = (vals[":next"] ?? vals[":expired"] ?? prev.status) as string;
+          const next: Record<string, unknown> = {
+            ...prev,
+            status: nextStatus,
+            ...(vals[":actual"] !== undefined ? { actualMicroUsd: vals[":actual"] } : {}),
+            ...(vals[":now"] !== undefined ? { settledAt: vals[":now"] } : {}),
+            ...(vals[":true"] === true ? { settledAfterExpiry: true } : {}),
+          };
+          if (upd.includes("REMOVE GSI1PK, GSI1SK")) {
+            delete next.GSI1PK;
+            delete next.GSI1SK;
+          }
+          store.set(k, next);
+        } else if (sk.startsWith("CAP#")) {
+          const hard = Number(prev.hardCapMicroUsd ?? vals[":seedCap"] ?? 500);
+          let reserved = Number(prev.reservedMicroUsd ?? 0);
+          let spent = Number(prev.spentMicroUsd ?? 0);
+          let headroom = Number(prev.headroomMicroUsd ?? hard);
+          if (upd.includes("reservedMicroUsd - :est")) {
+            reserved -= Number(vals[":est"] ?? 0);
+          } else if (upd.includes("+ :est")) {
+            reserved += Number(vals[":est"] ?? 0);
+            headroom -= Number(vals[":est"] ?? 0);
+          }
+          if (upd.includes("spentMicroUsd + :actual")) {
+            spent += Number(vals[":actual"] ?? 0);
+          }
+          if (upd.includes("headroomMicroUsd + :refund")) {
+            headroom += Number(vals[":refund"] ?? 0);
+          } else if (upd.includes("headroomMicroUsd + :est")) {
+            headroom += Number(vals[":est"] ?? 0);
+          } else if (upd.includes("headroomMicroUsd - :actual")) {
+            headroom -= Number(vals[":actual"] ?? 0);
+          }
+          store.set(k, {
+            ...prev,
+            hardCapMicroUsd: hard,
+            reservedMicroUsd: reserved,
+            spentMicroUsd: spent,
+            headroomMicroUsd: headroom,
+            status: (prev.status as string | undefined) ?? "ACTIVE",
+          });
+        } else if (pk.includes("#RUN#")) {
+          const hard = Number(prev.hardCapMicroUsd ?? vals[":runCap"] ?? 100);
+          let reserved = Number(prev.reservedMicroUsd ?? 0);
+          let spent = Number(prev.spentMicroUsd ?? 0);
+          let headroom = Number(prev.headroomMicroUsd ?? hard);
+          if (upd.includes("reservedMicroUsd - :est")) {
+            reserved -= Number(vals[":est"] ?? 0);
+          } else if (upd.includes("+ :est")) {
+            reserved += Number(vals[":est"] ?? 0);
+            headroom -= Number(vals[":est"] ?? 0);
+          }
+          if (upd.includes("spentMicroUsd + :actual")) {
+            spent += Number(vals[":actual"] ?? 0);
+          }
+          if (upd.includes("headroomMicroUsd + :refund")) {
+            headroom += Number(vals[":refund"] ?? 0);
+          } else if (upd.includes("headroomMicroUsd - :actual")) {
+            headroom -= Number(vals[":actual"] ?? 0);
+          }
+          store.set(k, {
+            ...prev,
+            hardCapMicroUsd: hard,
+            reservedMicroUsd: reserved,
+            spentMicroUsd: spent,
+            headroomMicroUsd: headroom,
+          });
+        } else if (pk.includes("DEDUPE#")) {
+          store.set(k, {
+            ...prev,
+            ...(vals[":committed"] !== undefined && upd.includes(":committed")
+              ? { status: "COMMITTED", cachedReceipt: vals[":cached"], receiptSummary: vals[":summary"] }
+              : { status: "RELEASED" }),
+            ttl: vals[":ttl"],
+          });
+        }
+      }
+      return {};
+    });
+
+    const actionPayload = {
+      tenantId: "acme",
+      kind: "action" as const,
+      actionName: "stripe.charge",
+      estMicroUsd: 30,
+      leaseTtlSeconds: 300,
+      runId: "child-1",
+      runHardCapMicroUsd: 100,
+      rootRunId: "root-1",
+      maxRootRunMicroUsd: 200,
+      actionId: "act-1",
+      idempotency: { mode: "step" as const, stepKey: "s1", leaseTtlSeconds: 15 },
+    };
+
+    // 1. Worker 1 acquires res_1 (dedupe lease = 15s, reservation lease = 300s)
+    const w1 = await liveRepo.reserve(actionPayload);
+    expect(w1.ok).toBe(true);
+    if (!w1.ok) return;
+    expect(w1.reservationId).toBe("res_1");
+
+    // 2. At t + 20s, dedupe lease expired (15s < 20s) while reservation lease is still < 300s.
+    // Worker 2 reserves the same dedupeKey -> expires res_1 (OPEN -> EXPIRED) and acquires res_2.
+    currentNow = new Date(Date.parse("2026-12-17T00:00:20.000Z"));
+    expect(epochSeconds(currentNow)).toBe(epochSeconds(new Date("2026-12-17T00:00:00.000Z")) + 20);
+    const w2 = await liveRepo.reserve(actionPayload);
+    expect(w2.ok).toBe(true);
+    if (!w2.ok) return;
+    expect(w2.reservationId).toBe("res_2");
+    expect(store.get("RES#res_1::META")?.status).toBe("EXPIRED");
+    expect(store.get("TENANT#acme::CAP#2026-12")?.reservedMicroUsd).toBe(30);
+    expect(store.get("TENANT#acme#RUN#child-1::META")?.reservedMicroUsd).toBe(30);
+    expect(store.get("TENANT#acme#RUN#root-1::META")?.reservedMicroUsd).toBe(30);
+
+    // 3. Worker 1 finishes late and settles COMPLETED -> records actualMicroUsd: 25 without clobbering Worker 2's dedupe lease
+    currentNow = new Date(Date.parse("2026-12-17T00:00:25.000Z"));
+    const w1Settle = await liveRepo.settle({
+      reservationId: "res_1",
+      actualMicroUsd: 25,
+      outcome: "COMPLETED",
+    });
+    expect(w1Settle.ok).toBe(true);
+    if (!w1Settle.ok) return;
+    expect(w1Settle.status).toBe("SETTLED");
+    expect(w1Settle.idempotent).toBe(false);
+    expect(w1Settle.receipt.actualMicroUsd).toBe(25);
+    expect(w1Settle.receipt.settledAfterExpiry).toBe(true);
+
+    expect(store.get("TENANT#acme::CAP#2026-12")).toMatchObject({
+      spentMicroUsd: 25,
+      reservedMicroUsd: 30,
+      headroomMicroUsd: 445,
+    });
+    const dedupeEntries = [...store.entries()].filter(([k]) => k.includes("#DEDUPE#"));
+    expect(dedupeEntries).toHaveLength(1);
+    expect(dedupeEntries[0]?.[1]).toMatchObject({
+      status: "IN_FLIGHT",
+      reservationId: "res_2",
     });
   });
 });
