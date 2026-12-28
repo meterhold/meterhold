@@ -19,8 +19,8 @@ resource "aws_lambda_function" "api" {
   handler          = "index.handler"
   architectures    = ["arm64"]
   filename         = var.lambda_s3_bucket == null ? data.archive_file.lambda[0].output_path : null
-  s3_bucket        = var.lambda_s3_bucket
-  s3_key           = var.lambda_s3_bucket != null ? var.lambda_s3_key : null
+  s3_bucket        = var.lambda_s3_bucket != null ? trimspace(var.lambda_s3_bucket) : null
+  s3_key           = var.lambda_s3_bucket != null && var.lambda_s3_key != null ? trimspace(var.lambda_s3_key) : null
   source_code_hash = var.lambda_s3_bucket == null ? data.archive_file.lambda[0].output_base64sha256 : null
   timeout          = 10
   memory_size      = var.memory_size

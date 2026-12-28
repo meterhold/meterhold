@@ -254,8 +254,17 @@ function validatePrimaryTerraform(primaryDir) {
   if (envMap.get("ENFORCEMENT_MODE") !== "var.enforcement_mode") {
     throw new Error('infra/terraform/lambda.tf must pass ENFORCEMENT_MODE = var.enforcement_mode');
   }
-  if (!/s3_key\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*\?\s*var\.lambda_s3_key\s*:\s*null/.test(lambdaTf)) {
-    throw new Error('infra/terraform/lambda.tf must gate s3_key when var.lambda_s3_bucket is null');
+  if (
+    !/s3_bucket\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*\?\s*trimspace\(var\.lambda_s3_bucket\)\s*:\s*null/.test(
+      lambdaTf,
+    ) ||
+    !/s3_key\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*&&\s*var\.lambda_s3_key\s*!=\s*null\s*\?\s*trimspace\(var\.lambda_s3_key\)\s*:\s*null/.test(
+      lambdaTf,
+    )
+  ) {
+    throw new Error(
+      "infra/terraform/lambda.tf must trim non-null s3_bucket and gate/trim s3_key when var.lambda_s3_bucket is null",
+    );
   }
   if (!/trimspace\(/.test(lambdaTf)) {
     throw new Error('infra/terraform/lambda.tf must validate non-whitespace S3 inputs via trimspace(...)');
@@ -332,8 +341,37 @@ function validateCompanionSync(primary, companionDir) {
     }
   }
 
-  if (!/s3_key\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*\?\s*var\.lambda_s3_key\s*:\s*null/.test(companionLambdaTf)) {
-    throw new Error("companion lambda.tf must gate s3_key when var.lambda_s3_bucket is null");
+  if (
+    !/s3_bucket\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*\?\s*trimspace\(var\.lambda_s3_bucket\)\s*:\s*null/.test(
+      companionLambdaTf,
+    ) ||
+    !/s3_key\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*&&\s*var\.lambda_s3_key\s*!=\s*null\s*\?\s*trimspace\(var\.lambda_s3_key\)\s*:\s*null/.test(
+      companionLambdaTf,
+    )
+  ) {
+    throw new Error(
+      "companion lambda.tf must trim non-null s3_bucket and gate/trim s3_key when var.lambda_s3_bucket is null",
+    );
+  }
+  if (
+    !/source_code_hash\s*=\s*var\.lambda_zip_sha256\s*!=\s*null\s*\?\s*trimspace\(var\.lambda_zip_sha256\)\s*:\s*null/.test(
+      companionLambdaTf,
+    )
+  ) {
+    throw new Error("companion lambda.tf must normalize non-null source_code_hash with trimspace(var.lambda_zip_sha256)");
+  }
+  const companionApiFn = parseResourceBlocks(
+    companionLambdaTf,
+    "aws_lambda_function",
+    `${companionDir}/lambda.tf`,
+  ).get("api");
+  if (
+    !companionApiFn ||
+    !/var\.lambda_zip_sha256\s*==\s*null\s*\|\|\s*trimspace\(var\.lambda_zip_sha256\)\s*!=\s*""/.test(companionApiFn)
+  ) {
+    throw new Error(
+      'companion lambda.tf aws_lambda_function.api must enforce precondition: var.lambda_zip_sha256 == null || trimspace(var.lambda_zip_sha256) != ""',
+    );
   }
   if (
     !companionLambdaTf.includes('curl -fsSL -o "$ZIP_PATH.tmp" -- "$ZIP_URL"') ||

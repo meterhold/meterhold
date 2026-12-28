@@ -258,7 +258,12 @@ export class MeterHoldStack extends cdk.Stack {
         stageName: "$default",
         autoDeploy: true,
         accessLogSettings: {
-          destinationArn: apiLogs.logGroupArn,
+          destinationArn: this.formatArn({
+            service: "logs",
+            resource: "log-group",
+            resourceName: apiLogs.logGroupName,
+            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+          }),
           format: JSON.stringify({
             requestId: "$context.requestId",
             ip: "$context.identity.sourceIp",
@@ -365,6 +370,7 @@ from __future__ import annotations
 import json
 import math
 from aws_cdk import (
+    ArnFormat,
     CfnOutput,
     Duration,
     RemovalPolicy,
@@ -621,7 +627,12 @@ class MeterHoldStack(Stack):
                 stage_name="$default",
                 auto_deploy=True,
                 access_log_settings=apigwv2.CfnStage.AccessLogSettingsProperty(
-                    destination_arn=api_logs.log_group_arn,
+                    destination_arn=self.format_arn(
+                        service="logs",
+                        resource="log-group",
+                        resource_name=api_logs.log_group_name,
+                        arn_format=ArnFormat.COLON_RESOURCE_NAME,
+                    ),
                     format=json.dumps(
                         {
                             "requestId": "$context.requestId",
