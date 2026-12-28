@@ -2,17 +2,56 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
+import { IDENTIFIER_PATTERN, PERIOD_PATTERN, type EnforcementMode, type TenantStatus } from "@meterhold/core";
 import { audit } from "./commands/audit.js";
 import { handleMcpLine, type McpOperator } from "./mcp.js";
 import { runDemo } from "./commands/demo.js";
 import { startDevServer, type DevServerOptions } from "./commands/dev.js";
+import {
+  DynamoLedgerQueryAdapter,
+  FormulaSafeCsvLedgerFormatter,
+  JsonLedgerFormatter,
+  exportLedger,
+  type ExportLedgerCategoryFilter,
+  type ExportLedgerFormat,
+  type ExportLedgerOptions,
+  type ExportLedgerReconciliation,
+  type ExportLedgerRecord,
+  type ExportLedgerReport,
+  type ExportLedgerResult,
+  type ExportLedgerTotals,
+  type LedgerOutputFormatter,
+  type LedgerQueryPort,
+  type ReconciledCapAttribute,
+} from "./commands/export-ledger.js";
 import { init } from "./commands/init.js";
 import { replay, type ReplayOptions, type ReplayReport, type ReplayResult } from "./commands/replay.js";
 import { dynamoOperator } from "./operator.js";
 import { resolveApiKey, status } from "./commands/status.js";
 
-export { replay };
-export type { ReplayOptions, ReplayReport, ReplayResult };
+export {
+  DynamoLedgerQueryAdapter,
+  FormulaSafeCsvLedgerFormatter,
+  JsonLedgerFormatter,
+  exportLedger,
+  replay,
+};
+export type {
+  ExportLedgerCategoryFilter,
+  ExportLedgerFormat,
+  ExportLedgerOptions,
+  ExportLedgerReconciliation,
+  ExportLedgerRecord,
+  ExportLedgerReport,
+  ExportLedgerResult,
+  ExportLedgerTotals,
+  LedgerOutputFormatter,
+  LedgerQueryPort,
+  ReconciledCapAttribute,
+  ReplayOptions,
+  ReplayReport,
+  ReplayResult,
+};
 
 export const PACKAGE_NAME = "meterhold";
 
@@ -20,11 +59,13 @@ export const USAGE = `meterhold <command>
 
 Commands:
   init [--dir .] [--cursor] [--claude]
-  dev [--port 8787] [--trust-baggage] [--auto-throttle-on-soft-warn]
+  dev [--port 8787] [--trust-baggage] [--auto-throttle-on-soft-warn] [--enforcement-mode enforce|shadow]
   demo
   replay <file> [--unit-revenue-usd <n>] [--seat-usd <n>] [--revenue-map <csv>] [--cap-usd <n>] [--fallback <model>] [--soft-warn-pct <n>] [--json]
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>] [--sigv4] [--region <region>]
-  set-cap --tenant <id> --usd <number> [--state ACTIVE|THROTTLED|FROZEN] [--period YYYY-MM] --table <name>
+  export-ledger --tenant <id> [--period YYYY-MM] --table <name> [--region <region>] [--format csv|json] [--category COGS|R_AND_D|EVAL|UNCLASSIFIED]
+  set-cap --tenant <id> --usd <number> [--state ACTIVE|THROTTLED|FROZEN|SHADOW] [--period YYYY-MM] --table <name> [--region <region>]
+  set-state --tenant <id> --state ACTIVE|THROTTLED|FROZEN|SHADOW [--period YYYY-MM] --table <name> [--region <region>]
   freeze --tenant <id> --table <name>
   unfreeze --tenant <id> --table <name>
   audit [--region us-east-1] [--json]
@@ -59,10 +100,13 @@ interface ParsedCliValues {
   table?: string;
   usd?: string;
   state?: string;
+  format?: string;
+  category?: string;
   "api-key"?: string;
   sigv4?: boolean;
   "trust-baggage"?: boolean;
   "auto-throttle-on-soft-warn"?: boolean;
+  "enforcement-mode"?: string;
   "unit-revenue-usd"?: string;
   "seat-usd"?: string;
   "revenue-map"?: string;
@@ -96,10 +140,13 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         table: { type: "string" },
         usd: { type: "string" },
         state: { type: "string" },
+        format: { type: "string" },
+        category: { type: "string" },
         "api-key": { type: "string" },
         sigv4: { type: "boolean", default: false },
         "trust-baggage": { type: "boolean", default: false },
         "auto-throttle-on-soft-warn": { type: "boolean", default: false },
+        "enforcement-mode": { type: "string" },
         "unit-revenue-usd": { type: "string" },
         "seat-usd": { type: "string" },
         "revenue-map": { type: "string" },
@@ -118,7 +165,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
 }
 
 function memoryOperator(): McpOperator {
-  const caps = new Map<string, { hardCapMicroUsd: number; state: "ACTIVE" | "THROTTLED" | "FROZEN" }>();
+  const caps = new Map<string, { hardCapMicroUsd: number; state: TenantStatus }>();
   return {
     async status(tenantId) {
       const cap = caps.get(tenantId);
@@ -163,7 +210,15 @@ async function dispatch(
   if (command === "demo") return runDemoCommand(io);
   if (command === "replay") return runReplay(positionals[1], values, io);
   if (command === "status") return runStatus(values, io);
-  if (command === "set-cap" || command === "freeze" || command === "unfreeze") return govern(command, values, io);
+  if (command === "export-ledger") return runExportLedger(values, io);
+  if (
+    command === "set-cap" ||
+    command === "set-state" ||
+    command === "freeze" ||
+    command === "unfreeze"
+  ) {
+    return govern(command, values, io);
+  }
   if (command === "mcp") {
     await runMcp(io, {
       table: values.table,
@@ -187,22 +242,46 @@ async function writeInit(values: { dir?: string; cursor?: boolean; claude?: bool
   return 0;
 }
 
+function parseEnforcementModeFlag(
+  raw: string | undefined,
+): { ok: true; value?: EnforcementMode } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true };
+  if (raw === "enforce" || raw === "shadow") return { ok: true, value: raw };
+  return { ok: false, error: 'Invalid --enforcement-mode: expected "enforce" or "shadow"\n' };
+}
+
 export function buildDevOptions(values: {
   port?: string;
   "trust-baggage"?: boolean;
   "auto-throttle-on-soft-warn"?: boolean;
+  "enforcement-mode"?: string;
 }): DevServerOptions {
+  const mode = parseEnforcementModeFlag(values["enforcement-mode"]);
+  if (!mode.ok) {
+    throw new Error(mode.error.trim());
+  }
   return {
     port: Number(values.port ?? "8787"),
     trustBaggageHeaders: values["trust-baggage"] ?? false,
     ...(values["auto-throttle-on-soft-warn"] ? { autoThrottleOnSoftWarn: true } : {}),
+    ...(mode.value !== undefined ? { enforcementMode: mode.value } : {}),
   };
 }
 
 async function runDev(
-  values: { port?: string; "trust-baggage"?: boolean; "auto-throttle-on-soft-warn"?: boolean },
+  values: {
+    port?: string;
+    "trust-baggage"?: boolean;
+    "auto-throttle-on-soft-warn"?: boolean;
+    "enforcement-mode"?: string;
+  },
   io: Io,
 ): Promise<number> {
+  const mode = parseEnforcementModeFlag(values["enforcement-mode"]);
+  if (!mode.ok) {
+    io.stderr(mode.error);
+    return 1;
+  }
   const server = await startDevServer(buildDevOptions(values));
   io.stdout(`meterhold dev listening on http://127.0.0.1:${server.port}\n`);
   await new Promise(() => undefined);
@@ -307,14 +386,75 @@ async function runAudit(values: { region?: string; json?: boolean; mcp?: boolean
   return result.exitCode;
 }
 
+async function runExportLedger(
+  values: {
+    tenant?: string;
+    period?: string;
+    table?: string;
+    region?: string;
+    format?: string;
+    category?: string;
+    json?: boolean;
+  },
+  io: Io,
+): Promise<number> {
+  if (!values.tenant || !values.table) {
+    io.stderr("export-ledger requires --tenant and --table\n");
+    return 1;
+  }
+  const format = values.format ?? (values.json ? "json" : undefined);
+  const result = await exportLedger({
+    tenant: values.tenant,
+    ...(values.period === undefined ? {} : { period: values.period }),
+    table: values.table,
+    region: resolveRegion(values.region),
+    ...(format === undefined ? {} : { format }),
+    ...(values.category === undefined ? {} : { category: values.category }),
+  });
+  if (result.exitCode !== 0) {
+    io.stderr(result.text.endsWith("\n") ? result.text : `${result.text}\n`);
+    return result.exitCode;
+  }
+  io.stdout(result.text.endsWith("\n") ? result.text : `${result.text}\n`);
+  return 0;
+}
+
+function isValidTenantStatus(value: string | undefined): value is TenantStatus {
+  return value === "ACTIVE" || value === "THROTTLED" || value === "FROZEN" || value === "SHADOW";
+}
+
 async function govern(
-  command: "set-cap" | "freeze" | "unfreeze",
+  command: "set-cap" | "set-state" | "freeze" | "unfreeze",
   values: { tenant?: string; table?: string; region?: string; usd?: string; state?: string; period?: string },
   io: Io,
 ): Promise<number> {
   if (!values.tenant || !values.table) {
     io.stderr(`${command} requires --tenant and --table\n`);
     return 1;
+  }
+  if (!IDENTIFIER_PATTERN.test(values.tenant)) {
+    io.stderr("VALIDATION_ERROR: invalid --tenant\n");
+    return 1;
+  }
+  if (values.period !== undefined && !PERIOD_PATTERN.test(values.period)) {
+    io.stderr("VALIDATION_ERROR: invalid --period\n");
+    return 1;
+  }
+  if (command === "set-state" && !isValidTenantStatus(values.state)) {
+    io.stderr("set-state requires --state ACTIVE|THROTTLED|FROZEN|SHADOW\n");
+    return 1;
+  }
+  let usd = 0;
+  if (command === "set-cap") {
+    usd = Number(values.usd);
+    if (values.usd === undefined || values.usd.trim().length === 0 || !Number.isFinite(usd) || usd < 0) {
+      io.stderr("set-cap requires --usd\n");
+      return 1;
+    }
+    if (values.state !== undefined && !isValidTenantStatus(values.state)) {
+      io.stderr("Invalid --state: expected ACTIVE, THROTTLED, FROZEN, or SHADOW\n");
+      return 1;
+    }
   }
   const operator = dynamoOperator({
     table: values.table,
@@ -326,13 +466,14 @@ async function govern(
     io.stdout(`${JSON.stringify(result)}\n`);
     return 0;
   }
-  const usd = Number(values.usd);
-  if (!Number.isFinite(usd) || usd < 0) {
-    io.stderr("set-cap requires --usd\n");
-    return 1;
+  if (command === "set-state") {
+    if (!isValidTenantStatus(values.state)) return 1;
+    const result = await operator.setState(values.tenant, values.state);
+    io.stdout(`${JSON.stringify(result)}\n`);
+    return 0;
   }
   const capped = await operator.setCap(values.tenant, Math.round(usd * 1_000_000));
-  if (values.state === "THROTTLED" || values.state === "FROZEN" || values.state === "ACTIVE") {
+  if (isValidTenantStatus(values.state)) {
     await operator.setState(values.tenant, values.state);
   }
   io.stdout(`${JSON.stringify(capped)}\n`);

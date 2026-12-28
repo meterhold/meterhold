@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from 
 import {
   DEFAULT_RATE_CARD,
   IDENTIFIER_PATTERN,
+  MAX_TOKEN_COUNT,
   PERIOD_PATTERN,
   estimateMicroUsd,
   lookupRate,
@@ -153,8 +154,8 @@ export function dynamoOperator(options: {
       if (!IDENTIFIER_PATTERN.test(tenantId)) {
         throw new Error("VALIDATION_ERROR: invalid tenantId");
       }
-      if (state !== "ACTIVE" && state !== "THROTTLED" && state !== "FROZEN") {
-        throw new Error("VALIDATION_ERROR: state must be ACTIVE, THROTTLED, or FROZEN");
+      if (state !== "ACTIVE" && state !== "THROTTLED" && state !== "FROZEN" && state !== "SHADOW") {
+        throw new Error("VALIDATION_ERROR: state must be ACTIVE, THROTTLED, FROZEN, or SHADOW");
       }
       const period = periodFor();
       if (!PERIOD_PATTERN.test(period)) {
@@ -190,7 +191,43 @@ export function dynamoOperator(options: {
     },
     async simulateHold(input) {
       const model = typeof input.model === "string" ? input.model : "";
-      if (typeof input.estMicroUsd === "number") return { estMicroUsd: input.estMicroUsd, model };
+      if (!IDENTIFIER_PATTERN.test(model)) {
+        return { error: "VALIDATION_ERROR", message: "Invalid model." };
+      }
+      if (input.estMicroUsd !== undefined) {
+        if (
+          typeof input.estMicroUsd !== "number" ||
+          !Number.isSafeInteger(input.estMicroUsd) ||
+          input.estMicroUsd < 0
+        ) {
+          return {
+            error: "VALIDATION_ERROR",
+            message: "estMicroUsd must be a non-negative safe integer.",
+          };
+        }
+        return { estMicroUsd: input.estMicroUsd, model };
+      }
+      for (const field of [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "reasoningTokens",
+      ] as const) {
+        const value = input[field];
+        if (
+          value !== undefined &&
+          (typeof value !== "number" ||
+            !Number.isSafeInteger(value) ||
+            value < 0 ||
+            value > MAX_TOKEN_COUNT)
+        ) {
+          return {
+            error: "VALIDATION_ERROR",
+            message: `${field} must be a non-negative integer <= ${MAX_TOKEN_COUNT}.`,
+          };
+        }
+      }
       const entry = lookupRate(DEFAULT_RATE_CARD, model);
       if (!entry) return { error: "UNKNOWN_MODEL", model };
       const inputTokens = typeof input.inputTokens === "number" ? input.inputTokens : 0;

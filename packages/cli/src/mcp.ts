@@ -1,9 +1,9 @@
-import { IDENTIFIER_PATTERN } from "@meterhold/core";
+import { IDENTIFIER_PATTERN, MAX_TOKEN_COUNT, type TenantStatus } from "@meterhold/core";
 
 export interface McpOperator {
   status(tenantId: string): Promise<Record<string, unknown>>;
   setCap(tenantId: string, hardCapMicroUsd: number): Promise<Record<string, unknown>>;
-  setState(tenantId: string, state: "ACTIVE" | "THROTTLED" | "FROZEN"): Promise<Record<string, unknown>>;
+  setState(tenantId: string, state: TenantStatus): Promise<Record<string, unknown>>;
   recentReceipts(tenantId: string): Promise<Record<string, unknown>>;
   simulateHold(input: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
@@ -45,13 +45,17 @@ const READ_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        model: { type: "string", description: "Model identifier from the rate card." },
+        model: {
+          type: "string",
+          pattern: IDENTIFIER_PATTERN.source,
+          description: "Model identifier from the rate card.",
+        },
         estMicroUsd: { type: "integer", minimum: 0, description: "Explicit micro-USD estimate override." },
-        inputTokens: { type: "integer", minimum: 0 },
-        outputTokens: { type: "integer", minimum: 0 },
-        cacheReadTokens: { type: "integer", minimum: 0 },
-        cacheWriteTokens: { type: "integer", minimum: 0 },
-        reasoningTokens: { type: "integer", minimum: 0 },
+        inputTokens: { type: "integer", minimum: 0, maximum: MAX_TOKEN_COUNT },
+        outputTokens: { type: "integer", minimum: 0, maximum: MAX_TOKEN_COUNT },
+        cacheReadTokens: { type: "integer", minimum: 0, maximum: MAX_TOKEN_COUNT },
+        cacheWriteTokens: { type: "integer", minimum: 0, maximum: MAX_TOKEN_COUNT },
+        reasoningTokens: { type: "integer", minimum: 0, maximum: MAX_TOKEN_COUNT },
       },
       required: ["model"],
       additionalProperties: false,
@@ -79,14 +83,14 @@ const WRITE_TOOLS = [
   },
   {
     name: "meterhold_set_tenant_state",
-    description: "Set ACTIVE, THROTTLED, or FROZEN.",
+    description: "Set ACTIVE, THROTTLED, FROZEN, or SHADOW.",
     inputSchema: {
       type: "object",
       properties: {
         tenantId: TENANT_ID_PROPERTY,
         state: {
           type: "string",
-          enum: ["ACTIVE", "THROTTLED", "FROZEN"],
+          enum: ["ACTIVE", "THROTTLED", "FROZEN", "SHADOW"],
           description: "Target governance state for the tenant.",
         },
       },
@@ -108,8 +112,44 @@ function parseTenantId(value: unknown): string | undefined {
   return undefined;
 }
 
-function parseTenantState(value: unknown): "ACTIVE" | "THROTTLED" | "FROZEN" | undefined {
-  if (value === "ACTIVE" || value === "THROTTLED" || value === "FROZEN") return value;
+function parseTenantState(value: unknown): TenantStatus | undefined {
+  if (value === "ACTIVE" || value === "THROTTLED" || value === "FROZEN" || value === "SHADOW") return value;
+  return undefined;
+}
+
+const SIMULATE_TOKEN_FIELDS = [
+  "inputTokens",
+  "outputTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+] as const;
+
+function validateSimulateHoldArgs(args: Record<string, unknown>): string | undefined {
+  if (typeof args.model !== "string" || !IDENTIFIER_PATTERN.test(args.model)) {
+    return "model must match IDENTIFIER_PATTERN.";
+  }
+  if (args.estMicroUsd !== undefined) {
+    if (
+      typeof args.estMicroUsd !== "number" ||
+      !Number.isSafeInteger(args.estMicroUsd) ||
+      args.estMicroUsd < 0
+    ) {
+      return "estMicroUsd must be a non-negative safe integer.";
+    }
+  }
+  for (const field of SIMULATE_TOKEN_FIELDS) {
+    const val = args[field];
+    if (val === undefined) continue;
+    if (
+      typeof val !== "number" ||
+      !Number.isSafeInteger(val) ||
+      val < 0 ||
+      val > MAX_TOKEN_COUNT
+    ) {
+      return `${field} must be a non-negative integer <= ${MAX_TOKEN_COUNT}.`;
+    }
+  }
   return undefined;
 }
 
@@ -137,6 +177,8 @@ async function callTool(
       return await operator.recentReceipts(tenantId);
     }
     if (name === "meterhold_simulate_hold") {
+      const issue = validateSimulateHoldArgs(args);
+      if (issue) return { error: "VALIDATION_ERROR", message: issue };
       return await operator.simulateHold(args);
     }
     if (name === "meterhold_set_tenant_cap") {
@@ -158,7 +200,7 @@ async function callTool(
       if (!state) {
         return {
           error: "VALIDATION_ERROR",
-          message: "state must be ACTIVE, THROTTLED, or FROZEN.",
+          message: "state must be ACTIVE, THROTTLED, FROZEN, or SHADOW.",
         };
       }
       return await operator.setState(tenantId, state);

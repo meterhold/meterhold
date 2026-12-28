@@ -1,6 +1,8 @@
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { mockClient } from "aws-sdk-client-mock";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TenantStatusBody } from "@meterhold/core";
-import { formatStatusText, normalizeStatus } from "../src/commands/status.js";
+import { formatStatusText, normalizeStatus, status } from "../src/commands/status.js";
 import { dynamoOperator } from "../src/operator.js";
 import { main } from "../src/index.js";
 
@@ -135,5 +137,80 @@ describe("meterhold status", () => {
     expect(capturedAuthHeader).toContain("/us-west-2/lambda/aws4_request");
     expect(capturedShaHeader.length).toBe(64);
     expect(stdout).toContain('"cogsSpentMicroUsd": 2000000');
+  });
+
+  it("preserves SHADOW status and renders wouldBlockMicroUsd, shadowDeniedCount, and shadowDowngradedCount over both --endpoint and --table", async () => {
+    const endpointRes = await status({
+      tenant: "acme",
+      period: "2026-12",
+      endpoint: "https://gate.example",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            tenantId: "acme",
+            period: "2026-12",
+            hardCapMicroUsd: 10_000_000,
+            spentMicroUsd: 12_500_000,
+            reservedMicroUsd: 0,
+            remainingMicroUsd: -2_500_000,
+            status: "SHADOW",
+            preventedMicroUsd: 0,
+            wouldBlockMicroUsd: 12_500_000,
+            shadowDeniedCount: 3,
+            shadowDowngradedCount: 2,
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(endpointRes.exitCode).toBe(0);
+    expect(endpointRes.text).toContain('"status": "SHADOW"');
+    expect(endpointRes.text).toContain('"wouldBlockMicroUsd": 12500000');
+    expect(endpointRes.text).toContain('"shadowDeniedCount": 3');
+    expect(endpointRes.text).toContain('"shadowDowngradedCount": 2');
+    expect(endpointRes.text).toContain("State: SHADOW");
+    expect(endpointRes.text).toContain(
+      "Shadow Counterfactual: Would-Block $12.50 (3 would-deny | 2 would-downgrade)",
+    );
+
+    const ddbMock = mockClient(DynamoDBDocumentClient);
+    try {
+      ddbMock.reset();
+      ddbMock.on(GetCommand).resolves({
+        Item: {
+          PK: "TENANT#acme",
+          SK: "CAP#2026-12",
+          tenantId: "acme",
+          period: "2026-12",
+          hardCapMicroUsd: 10_000_000,
+          spentMicroUsd: 12_500_000,
+          reservedMicroUsd: 0,
+          headroomMicroUsd: -2_500_000,
+          status: "SHADOW",
+          wouldBlockMicroUsd: 12_500_000,
+          shadowDeniedCount: 3,
+          shadowDowngradedCount: 2,
+        },
+      });
+
+      let tableOut = "";
+      const code = await main(
+        ["status", "--tenant", "acme", "--period", "2026-12", "--table", "meterhold-test"],
+        {
+          stdout: (text) => {
+            tableOut += text;
+          },
+          stderr: () => undefined,
+        },
+      );
+      expect(code).toBe(0);
+      expect(tableOut).toContain('"status": "SHADOW"');
+      expect(tableOut).toContain('"remainingMicroUsd": -2500000');
+      expect(tableOut).toContain('"wouldBlockMicroUsd": 12500000');
+      expect(tableOut).toContain(
+        "Shadow Counterfactual: Would-Block $12.50 (3 would-deny | 2 would-downgrade)",
+      );
+    } finally {
+      ddbMock.restore();
+    }
   });
 });

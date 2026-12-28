@@ -215,4 +215,50 @@ describe("dynamoOperator", () => {
       expect(mock.calls()).toHaveLength(0);
     }
   });
+
+  it("asserts ConsistentRead: true on GetCommand, exhausts after 3 retries on ConditionalCheckFailedException, and supports setState SHADOW", async () => {
+    const { mock, operator } = makeOperator();
+    mock.on(GetCommand).resolves({
+      Item: {
+        PK: "TENANT#acme",
+        SK: "CAP#2026-12",
+        tenantId: "acme",
+        period: "2026-12",
+        hardCapMicroUsd: 100_000,
+        spentMicroUsd: 10_000,
+        reservedMicroUsd: 0,
+        headroomMicroUsd: 90_000,
+        softWarnPct: 80,
+        status: "ACTIVE",
+      },
+    });
+    mock.on(UpdateCommand).rejects(conditionalFailure());
+
+    await expect(operator.setCap("acme", 200_000)).rejects.toMatchObject({
+      name: "ConditionalCheckFailedException",
+    });
+
+    const gets = mock.commandCalls(GetCommand);
+    const updates = mock.commandCalls(UpdateCommand);
+    // 1 initial attempt + 3 retries = 4 total attempts
+    expect(gets).toHaveLength(4);
+    expect(updates).toHaveLength(4);
+    for (const getCall of gets) {
+      expect(getCall.args[0]?.input.ConsistentRead).toBe(true);
+    }
+
+    mock.reset();
+    mock.on(UpdateCommand).resolves({});
+    const shadowRes = await operator.setState("acme", "SHADOW");
+    expect(shadowRes).toEqual({
+      tenantId: "acme",
+      period: "2026-12",
+      state: "SHADOW",
+    });
+    const stateUpdate = mock.commandCalls(UpdateCommand)[0]?.args[0]?.input;
+    expect(stateUpdate?.ConditionExpression).toBe("attribute_exists(PK)");
+    expect(stateUpdate?.ExpressionAttributeValues).toMatchObject({
+      ":state": "SHADOW",
+    });
+  });
 });

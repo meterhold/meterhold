@@ -8,6 +8,7 @@ import {
   PERIOD_PATTERN,
   periodOf,
   resolveReserveBaggage,
+  type EnforcementMode,
   type RateCard,
   type ReserveSuccess,
   type TenantCapSeed,
@@ -29,12 +30,14 @@ export interface DevServerOptions {
   dir?: string;
   trustBaggageHeaders?: boolean;
   autoThrottleOnSoftWarn?: boolean;
+  enforcementMode?: EnforcementMode;
 }
 
 export async function startDevServer(options: DevServerOptions = {}): Promise<DevServer> {
   const config = await loadDevConfig(options.dir ?? process.cwd());
   const trustBaggageHeaders = options.trustBaggageHeaders === true;
   const autoThrottleOnSoftWarn = (options.autoThrottleOnSoftWarn ?? config.autoThrottleOnSoftWarn) === true;
+  const enforcementMode: EnforcementMode = options.enforcementMode ?? config.enforcementMode ?? "enforce";
   const resolvedTenantCaps = options.tenantCaps ?? config.tenantCaps;
   const resolvedSoftWarnPct = options.softWarnPct ?? config.softWarnPct;
   const repo = new InMemoryBudgetRepository({
@@ -45,6 +48,7 @@ export async function startDevServer(options: DevServerOptions = {}): Promise<De
       500_000_000,
     rateCard: options.rateCard ?? config.rateCard ?? DEFAULT_RATE_CARD,
     autoThrottleOnSoftWarn,
+    enforcementMode,
     ...(resolvedSoftWarnPct !== undefined ? { softWarnPct: resolvedSoftWarnPct } : {}),
     ...(resolvedTenantCaps ? { tenantCaps: resolvedTenantCaps } : {}),
     ids: {
@@ -158,6 +162,10 @@ function publicReserve(result: ReserveSuccess): Record<string, unknown> {
     estMicroUsd: result.estMicroUsd,
     downgraded: result.downgraded,
     ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
+    ...(result.shadowMode === undefined ? {} : { shadowMode: result.shadowMode }),
+    ...(result.shadowDecision === undefined ? {} : { shadowDecision: result.shadowDecision }),
+    ...(result.shadowReason === undefined ? {} : { shadowReason: result.shadowReason }),
+    ...(result.suggestedModel === undefined ? {} : { suggestedModel: result.suggestedModel }),
     expiresAt: result.expiresAt,
     idempotent: result.idempotent,
     ...(result.decision === undefined ? {} : { decision: result.decision }),
@@ -177,6 +185,7 @@ async function loadDevConfig(dir: string): Promise<{
   defaultHardCapMicroUsd?: number;
   softWarnPct?: number;
   autoThrottleOnSoftWarn?: boolean;
+  enforcementMode?: EnforcementMode;
   rateCard?: RateCard;
   tenantCaps?: Record<string, TenantCapSeed>;
 }> {
@@ -186,9 +195,17 @@ async function loadDevConfig(dir: string): Promise<{
       defaultHardCapMicroUsd?: unknown;
       softWarnPct?: unknown;
       autoThrottleOnSoftWarn?: unknown;
+      enforcementMode?: unknown;
       rateCard?: RateCard;
       tenants?: Record<string, TenantCapSeed>;
     };
+    if (
+      parsed.enforcementMode !== undefined &&
+      parsed.enforcementMode !== "enforce" &&
+      parsed.enforcementMode !== "shadow"
+    ) {
+      throw new Error('Invalid enforcementMode in meterhold.config.json: expected "enforce" or "shadow"');
+    }
     return {
       ...(typeof parsed.defaultHardCapMicroUsd === "number"
         ? { defaultHardCapMicroUsd: parsed.defaultHardCapMicroUsd }
@@ -196,6 +213,9 @@ async function loadDevConfig(dir: string): Promise<{
       ...(typeof parsed.softWarnPct === "number" ? { softWarnPct: parsed.softWarnPct } : {}),
       ...(typeof parsed.autoThrottleOnSoftWarn === "boolean"
         ? { autoThrottleOnSoftWarn: parsed.autoThrottleOnSoftWarn }
+        : {}),
+      ...(parsed.enforcementMode === "enforce" || parsed.enforcementMode === "shadow"
+        ? { enforcementMode: parsed.enforcementMode }
         : {}),
       ...(parsed.rateCard ? { rateCard: parsed.rateCard } : {}),
       ...(parsed.tenants ? { tenantCaps: parsed.tenants } : {}),

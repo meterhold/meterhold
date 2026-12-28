@@ -16,6 +16,7 @@ export async function status(options: {
   apiKey?: string;
   sigv4?: boolean;
   fetchImpl?: typeof fetch;
+  doc?: DynamoDBDocumentClient;
 }): Promise<{ exitCode: number; text: string }> {
   const period = options.period ?? periodOf(new Date());
   if (options.endpoint) {
@@ -35,7 +36,7 @@ export async function status(options: {
   }
   if (options.table) {
     const region = options.region ?? process.env.AWS_REGION ?? "us-east-1";
-    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
+    const doc = options.doc ?? DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
     const item = await doc.send(
       new GetCommand({
         TableName: options.table,
@@ -78,6 +79,11 @@ export function normalizeStatus(payload: unknown): TenantStatusBody | Record<str
   if (typeof record.preventedMicroUsd === "number") body.preventedMicroUsd = record.preventedMicroUsd;
   if (typeof record.blockedBurstMicroUsd === "number") body.blockedBurstMicroUsd = record.blockedBurstMicroUsd;
   if (typeof record.deniedRequestsCount === "number") body.deniedRequestsCount = record.deniedRequestsCount;
+  if (typeof record.wouldBlockMicroUsd === "number") body.wouldBlockMicroUsd = record.wouldBlockMicroUsd;
+  if (typeof record.shadowDeniedCount === "number") body.shadowDeniedCount = record.shadowDeniedCount;
+  if (typeof record.shadowDowngradedCount === "number") {
+    body.shadowDowngradedCount = record.shadowDowngradedCount;
+  }
   if (typeof record.cogsSpentMicroUsd === "number") body.cogsSpentMicroUsd = record.cogsSpentMicroUsd;
   if (typeof record.rndSpentMicroUsd === "number") body.rndSpentMicroUsd = record.rndSpentMicroUsd;
   if (typeof record.evalSpentMicroUsd === "number") body.evalSpentMicroUsd = record.evalSpentMicroUsd;
@@ -104,6 +110,16 @@ export function formatStatusText(body: TenantStatusBody): string {
       `Categories: COGS $${usd(body.cogsSpentMicroUsd ?? 0)} | R&D $${usd(body.rndSpentMicroUsd ?? 0)} | Eval $${usd(body.evalSpentMicroUsd ?? 0)} | Unclassified $${usd(body.unclassifiedSpentMicroUsd ?? 0)}`,
     );
   }
+  const hasShadow =
+    body.status === "SHADOW" ||
+    body.wouldBlockMicroUsd !== undefined ||
+    body.shadowDeniedCount !== undefined ||
+    body.shadowDowngradedCount !== undefined;
+  if (hasShadow) {
+    lines.push(
+      `Shadow Counterfactual: Would-Block $${usd(body.wouldBlockMicroUsd ?? 0)} (${body.shadowDeniedCount ?? 0} would-deny | ${body.shadowDowngradedCount ?? 0} would-downgrade)`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -124,6 +140,9 @@ function statusFromItem(tenantId: string, period: string, item: Record<string, u
     preventedMicroUsd: item.preventedMicroUsd,
     blockedBurstMicroUsd: item.blockedBurstMicroUsd,
     deniedRequestsCount: item.deniedRequestsCount,
+    wouldBlockMicroUsd: item.wouldBlockMicroUsd,
+    shadowDeniedCount: item.shadowDeniedCount,
+    shadowDowngradedCount: item.shadowDowngradedCount,
     cogsSpentMicroUsd: item.cogsSpentMicroUsd,
     rndSpentMicroUsd: item.rndSpentMicroUsd,
     evalSpentMicroUsd: item.evalSpentMicroUsd,
@@ -136,6 +155,6 @@ function numberField(value: unknown): number {
 }
 
 function statusField(value: unknown): TenantStatus {
-  if (value === "THROTTLED" || value === "FROZEN" || value === "ACTIVE") return value;
+  if (value === "THROTTLED" || value === "FROZEN" || value === "SHADOW" || value === "ACTIVE") return value;
   return "ACTIVE";
 }
