@@ -47,8 +47,10 @@ flowchart TD
 ### Architecture Decision Records & Specs
 - [ADR-0001: In-VPC Two-Phase DynamoDB Ledger & GAAP Semantics](./adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md)
 - [ADR-0002: Polyglot Monorepo Python SDK & Checkpointed `RunTranche`](./adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md)
+- [ADR-0003: Post-`v0.5.1` Roadmap Sequencing & Schema Evolution Boundaries](./adr/0003-post-v0.5.1-roadmap-sequencing-and-schema-boundaries.md)
 - [v0.4.0 Core Hardening & Replay Spec](./specs/2026-12-21-meterhold-v0.4.0-core-hardening-and-replay-design.md)
 - [v0.5.0 Python SDK & `RunTranche` Spec](./specs/2026-12-21-meterhold-v0.5.0-python-sdk-and-tranche-design.md)
+- [v0.5.1 Hardening & Client-Readiness Spec](./specs/2026-12-27-meterhold-v0.5.1-hardening-design.md)
 
 ### Runnable Examples & AI-Agent Contracts
 - [Runnable Examples](../examples/README.md) — Copy-paste Python, TypeScript, and DynamoDB Stream consumer scripts tested against `npx meterhold dev`.
