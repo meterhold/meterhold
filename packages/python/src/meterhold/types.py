@@ -8,8 +8,17 @@ from collections.abc import Mapping
 from typing import Any, Generic, Literal, TypedDict, TypeVar
 
 CostCategory = Literal["COGS", "R_AND_D", "EVAL"]
-TenantStatusLiteral = Literal["ACTIVE", "THROTTLED", "FROZEN"]
-ActiveTenantStatusLiteral = Literal["ACTIVE", "THROTTLED"]
+TenantStatusLiteral = Literal["ACTIVE", "THROTTLED", "FROZEN", "SHADOW"]
+ActiveTenantStatusLiteral = Literal["ACTIVE", "THROTTLED", "SHADOW"]
+ShadowDecision = Literal["WOULD_DENY", "WOULD_DOWNGRADE"]
+ShadowReason = Literal[
+    "BUDGET_EXCEEDED",
+    "RUN_BUDGET_EXCEEDED",
+    "LOOP_DETECTED",
+    "TENANT_FROZEN",
+    "THROTTLED_DOWNGRADE",
+    "CAP_OVERFLOW_DOWNGRADE",
+]
 LoopPolicy = Literal["throw", "salvage-final-answer"]
 
 T = TypeVar("T")
@@ -26,6 +35,10 @@ _NORMALIZED_NESTED_KEYS: frozenset[str] = frozenset({"idempotency"})
 _OPTIONAL_WIRE_FIELDS: frozenset[str] = frozenset(
     {
         "tenantStatus",
+        "shadowMode",
+        "shadowDecision",
+        "shadowReason",
+        "suggestedModel",
         "decision",
         "chargedMicroUsd",
         "preventedMicroUsd",
@@ -39,6 +52,9 @@ _OPTIONAL_WIRE_FIELDS: frozenset[str] = frozenset(
         "fallbackModel",
         "blockedBurstMicroUsd",
         "deniedRequestsCount",
+        "wouldBlockMicroUsd",
+        "shadowDeniedCount",
+        "shadowDowngradedCount",
         "cogsSpentMicroUsd",
         "rndSpentMicroUsd",
         "evalSpentMicroUsd",
@@ -223,7 +239,39 @@ class ReserveResponse(_WireDict):
     @property
     def tenant_status(self) -> ActiveTenantStatusLiteral | None:
         val = self.get("tenantStatus")
-        return val if val in ("ACTIVE", "THROTTLED") else None
+        return val if val in ("ACTIVE", "THROTTLED", "SHADOW") else None
+
+    @property
+    def shadow_mode(self) -> bool | None:
+        val = self.get("shadowMode")
+        return bool(val) if isinstance(val, bool) else None
+
+    @property
+    def shadow_decision(self) -> ShadowDecision | None:
+        val = self.get("shadowDecision")
+        return val if val in ("WOULD_DENY", "WOULD_DOWNGRADE") else None
+
+    @property
+    def shadow_reason(self) -> ShadowReason | None:
+        val = self.get("shadowReason")
+        return (
+            val
+            if val
+            in (
+                "BUDGET_EXCEEDED",
+                "RUN_BUDGET_EXCEEDED",
+                "LOOP_DETECTED",
+                "TENANT_FROZEN",
+                "THROTTLED_DOWNGRADE",
+                "CAP_OVERFLOW_DOWNGRADE",
+            )
+            else None
+        )
+
+    @property
+    def suggested_model(self) -> str | None:
+        val = self.get("suggestedModel")
+        return str(val) if isinstance(val, str) and len(val) > 0 else None
 
     @property
     def expires_at(self) -> str:

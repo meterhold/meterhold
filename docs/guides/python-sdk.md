@@ -1,6 +1,6 @@
 # Python 3.11+ SDK & Provider Wrappers Guide
 
-The `meterhold` PyPI package ships a **100% stdlib core (`dependencies = []`)**, PEP 561 `py.typed` type annotations (`mypy --strict`), a thread-safe keep-alive `http.client` pool with OpenSSL 3.x stale-socket retry, pure-Python AWS SigV4 signing, and non-mutating structural wrappers for OpenAI, Anthropic, and AWS Bedrock Runtime.
+The `meterhold` PyPI package ships a **100% stdlib core (`dependencies = []`)**, PEP 561 `py.typed` type annotations (`mypy --strict`), a thread-safe keep-alive `http.client` pool with OpenSSL 3.x stale-socket retry, pure-Python AWS SigV4 signing, pure-ASGI 3.0 FastAPI/Starlette middleware (`MeterHoldAsgiMiddleware`), signature-preserving LangGraph/Agents step guards (`@guard_agent_step`), structural OpenTelemetry span helpers, and non-mutating wrappers for OpenAI, Anthropic, and AWS Bedrock Runtime.
 
 ## 1. Installation & Extras
 
@@ -31,17 +31,18 @@ When `sigv4=True`, `MeterHoldClient` auto-infers service (`lambda` for `*.lambda
 
 > **Security note:** `AWS_CONTAINER_CREDENTIALS_FULL_URI` enforces a strict SSRF host/scheme allowlist (`169.254.170.2`, `169.254.170.23`, `localhost`, `127.0.0.1`, `[::1]`) and rejects embedded credentials or CRLF headers.
 
-## 3. Production Recipe: FastAPI Middleware + Shared Client Singletons + Nested `RunTranche`
+## 3. Production Recipe: Pure-ASGI FastAPI Middleware + Shared Client Singletons + Nested `RunTranche`
 
-Never mutate or instantiate a fresh OpenAI/Anthropic client per tenant. Wrap your shared singleton once at startup, bind request-level tenant governance via `meterhold_context` (`ContextVar`), and open a nested `AsyncRunTranche` inside multi-step agent endpoints:
+Never mutate or instantiate a fresh OpenAI/Anthropic client per tenant. Wrap your shared singleton once at startup, attach zero-dependency `MeterHoldAsgiMiddleware` (`__slots__`, zero `fastapi`/`starlette` imports, unauthenticated pass-through, and automatic HTTP `400` short-circuit on conflicting W3C `baggage` `meterhold-tenant`), and open a nested `AsyncRunTranche` inside multi-step agent endpoints:
 
 ```python
 from contextlib import asynccontextmanager
+from typing import Any, Mapping
 from fastapi import FastAPI, Request
 from openai import AsyncOpenAI
 from meterhold import (
     AsyncMeterHoldClient,
-    meterhold_context,
+    MeterHoldAsgiMiddleware,
     wrap_async_openai,
 )
 
@@ -54,6 +55,13 @@ raw_openai = AsyncOpenAI()
 oai = wrap_async_openai(raw_openai, gate, default_max_output_tokens=1024)
 
 
+def extract_tenant_from_scope(scope: Mapping[str, Any]) -> str | None:
+    for name, value in scope.get("headers") or ():
+        if name.lower() == b"x-tenant-id":
+            return value.decode("utf-8").strip() or None
+    return None  # Public routes (/health, /docs) pass through with zero context bound
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
@@ -63,34 +71,28 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
-
-
-@app.middleware("http")
-async def bind_meterhold_tenant(request: Request, call_next):
-    tenant_id = request.headers["x-tenant-id"]
-    with meterhold_context(
-        tenant_id=tenant_id,
-        run_id=request.headers.get("x-request-id"),
-        cost_category="COGS",
-        on_loop_or_run_cap="salvage-final-answer",
-    ):
-        return await call_next(request)
+app.add_middleware(
+    MeterHoldAsgiMiddleware,
+    extract_tenant=extract_tenant_from_scope,
+    cost_category="COGS",
+    parse_baggage=True,  # Hydrates root_run_id / max_root_run_micro_usd; 400s on tenant conflict
+)
 
 
 @app.post("/chat")
 async def simple_chat(prompt: str):
-    # Inherits tenant_id, run_id, cost_category, and salvage from meterhold_context
+    # Inherits frozen MeterHoldContext (tenant_id, cost_category, root_run_id) automatically
     res = await oai.responses.create(model="gpt-5.2", input=prompt)
     return {"text": res.output_text}
 
 
 @app.post("/agent")
 async def multi_step_agent(prompt: str, request: Request):
-    # Inner RunTranche composes cleanly with outer meterhold_context:
+    # Inner RunTranche composes cleanly with outer MeterHoldAsgiMiddleware context:
     # tenant_id is strictly verified across tiers, while tranche.run_id stays isolated
     async with gate.atranche(
         tenant_id=request.headers["x-tenant-id"],
-        run_id=f"agent-{request.headers['x-request-id']}",
+        run_id=f"agent-{request.headers.get('x-request-id', 'run-1')}",
         run_hard_cap_micro_usd=1_000_000,
         tranche_micro_usd=250_000,
         cost_category="COGS",
@@ -123,7 +125,55 @@ Every wrapped provider call resolves governance deterministically from lowest to
 - **Multimodal safety:** Base64 data URIs (`data:image/...;base64,...`) and raw binary image/document blocks are estimated at a flat **`1,600` tokens per media block** in `O(1)` without copying multi-megabyte strings, preventing false `>200K` long-context denials.
 - **Disconnect policy:** Closing a stream (`break`, `GeneratorExit`, `.close()`) or hitting a mid-stream error after `>= 1` text delta or observed input/cache usage (such as Anthropic `message_start`) settles `COMPLETED` with observed/estimated usage (`estimated_input_tokens + max(1, ceil(output_chars / 4))` when text deltas were emitted). Upstream errors before any chunk or usage metadata settle `CANCELLED` (`0` micro-USD).
 
-## 5. Verify Locally in 30 Seconds (Zero AWS Required)
+## 5. Signature-Preserving Agent Step Guards (`@guard_agent_step`) & OpenTelemetry Spans
+
+`@guard_agent_step` adapts sync/async `MeterHoldClient` and `RunTranche` instances uniformly, preserves `inspect.signature(fn)` 1-for-1 so LangGraph `StateGraph.add_node` type/parameter introspection works without wrapper noise, and auto-derives RFC 8785 `step_fingerprint` hashes from `state_to_args` without hashing raw prompt secrets:
+
+```python
+from typing import TypedDict
+from meterhold import (
+    MeterHoldClient,
+    get_current_lease_view,
+    guard_agent_step,
+    meterhold_context,
+    record_reserve_attributes,
+    record_settlement_attributes,
+)
+
+gate = MeterHoldClient("http://127.0.0.1:8787")
+
+
+class GraphState(TypedDict):
+    query: str
+    tool_filter: str
+    answer: str
+
+
+@guard_agent_step(
+    gate,
+    step_name="research_node",
+    model="gpt-5.2",
+    max_output_tokens=1024,
+    fallback_model="gpt-5.2-mini",
+    on_loop_or_run_cap="salvage-final-answer",
+    state_to_args=lambda state: {"tool_filter": state["tool_filter"]},
+)
+def research_node(state: GraphState) -> dict[str, object]:
+    view = get_current_lease_view()
+    assert view is not None
+    # Optional: attach canonical meterhold.* attributes to any OpenTelemetry-compatible span
+    record_reserve_attributes(active_otel_span, view.lease.reservation, cost_category="COGS")
+    view.record_usage(input_tokens=850, output_tokens=240)
+    return {"answer": f"Answered via {view.approved_model}"}
+
+
+with meterhold_context(tenant_id="acme-local", run_id="graph-run-1", cost_category="COGS"):
+    out = research_node({"query": "Q4 margin", "tool_filter": "arr>50k", "answer": ""})
+```
+
+`record_reserve_attributes(span, reserve_response)` and `record_settlement_attributes(span, receipt)` duck-type `set_attributes` / `set_attribute` (zero `opentelemetry-api` dependency) and emit canonical `meterhold.*` attributes (`meterhold.tenant_id`, `meterhold.reservation_id`, `meterhold.requested_model`, `meterhold.approved_model`, `meterhold.downgraded`, `meterhold.est_micro_usd`, `meterhold.actual_micro_usd`, `meterhold.prevented_micro_usd`, `meterhold.cost_category`, `meterhold.shadow_mode`, `meterhold.shadow_decision`, `meterhold.shadow_reason`).
+
+## 6. Verify Locally in 30 Seconds (Zero AWS Required)
 
 Start the local in-memory server in terminal 1:
 
@@ -154,4 +204,4 @@ with MeterHoldClient("http://127.0.0.1:8787") as gate:
 PY
 ```
 
-Next: see [`RunTranche` Sub-Leasing & Streams](./run-tranche-and-streams.md) or [Troubleshooting & Failure Modes](./troubleshooting.md).
+Next: see [`RunTranche` Sub-Leasing & Streams](./run-tranche-and-streams.md), [AWS CDK v2 Blueprint](./aws-cdk-blueprint.md), or [Troubleshooting & Failure Modes](./troubleshooting.md).

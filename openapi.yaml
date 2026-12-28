@@ -2,13 +2,13 @@ openapi: "3.1.0"
 jsonSchemaDialect: "https://spec.openapis.org/oas/3.1/dialect/base"
 info:
   title: "MeterHold Budget Enforcement API"
-  version: "0.5.1"
+  version: "0.6.0"
   summary: "In-VPC B2B margin and budget enforcement engine for LLM and tool actions."
   description: |
     MeterHold enforces atomic two-phase budget reservations and settlements over a single DynamoDB table.
     Supports AWS IAM SigV4 (API Gateway HTTP API or Lambda Function URL), constant-time x-meterhold-key
-    shared-secret verification, reconciling cost-category buckets, configurable reservation lease TTLs,
-    late-settlement expiry auditing, and opt-in W3C baggage root-run propagation.
+    shared-secret verification, Shadow / Observe-Only rollout telemetry, reconciling cost-category buckets,
+    configurable reservation lease TTLs, late-settlement expiry auditing, and opt-in W3C baggage root-run propagation.
   license:
     name: "MIT"
     identifier: "MIT"
@@ -273,11 +273,25 @@ components:
 
     TenantStatus:
       type: "string"
-      enum: ["ACTIVE", "THROTTLED", "FROZEN"]
+      enum: ["ACTIVE", "THROTTLED", "FROZEN", "SHADOW"]
 
     ActiveTenantStatus:
       type: "string"
-      enum: ["ACTIVE", "THROTTLED"]
+      enum: ["ACTIVE", "THROTTLED", "SHADOW"]
+
+    ShadowDecision:
+      type: "string"
+      enum: ["WOULD_DENY", "WOULD_DOWNGRADE"]
+
+    ShadowReason:
+      type: "string"
+      enum:
+        - "BUDGET_EXCEEDED"
+        - "RUN_BUDGET_EXCEEDED"
+        - "LOOP_DETECTED"
+        - "TENANT_FROZEN"
+        - "THROTTLED_DOWNGRADE"
+        - "CAP_OVERFLOW_DOWNGRADE"
 
     MeterHoldErrorCode:
       type: "string"
@@ -309,7 +323,7 @@ components:
           const: "meterhold"
         version:
           type: "string"
-          example: "0.5.1"
+          example: "0.6.0"
 
     ActionIdempotencyOptions:
       type: "object"
@@ -427,6 +441,15 @@ components:
           type: "boolean"
         tenantStatus:
           $ref: "#/components/schemas/ActiveTenantStatus"
+        shadowMode:
+          type: "boolean"
+          description: "True when global ENFORCEMENT_MODE=shadow or tenant SHADOW status governed admission."
+        shadowDecision:
+          $ref: "#/components/schemas/ShadowDecision"
+        shadowReason:
+          $ref: "#/components/schemas/ShadowReason"
+        suggestedModel:
+          $ref: "#/components/schemas/Identifier"
         expiresAt:
           type: "string"
           format: "date-time"
@@ -576,6 +599,14 @@ components:
         blockedBurstMicroUsd:
           $ref: "#/components/schemas/MicroUsd"
         deniedRequestsCount:
+          type: "integer"
+          minimum: 0
+        wouldBlockMicroUsd:
+          $ref: "#/components/schemas/MicroUsd"
+        shadowDeniedCount:
+          type: "integer"
+          minimum: 0
+        shadowDowngradedCount:
           type: "integer"
           minimum: 0
         cogsSpentMicroUsd:

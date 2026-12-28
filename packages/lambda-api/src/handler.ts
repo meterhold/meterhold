@@ -7,10 +7,11 @@ import {
   type DomainEvent,
   type EventBusPort,
   type ReserveSuccess,
+  type ShadowReason,
 } from "@meterhold/core";
 import { header, route, type HttpEvent } from "./router.js";
 
-export const SERVICE_VERSION = "0.5.1";
+export const SERVICE_VERSION = "0.6.0";
 
 export interface HandlerResponse {
   statusCode: number;
@@ -33,6 +34,8 @@ export interface HandlerLogEntry {
   method?: string;
   path?: string;
   reason?: string;
+  shadowReason?: ShadowReason;
+  suggestedModel?: string;
   message?: string;
 }
 
@@ -212,6 +215,27 @@ async function dispatch(
       }
       return json(result.httpStatus, result.body);
     }
+    if (!result.idempotent && result.shadowDecision === "WOULD_DENY") {
+      log({
+        level: "warn",
+        event: "shadow_would_deny",
+        statusCode: 200,
+        tenantId: result.tenantId,
+        reservationId: result.reservationId,
+        ...(result.shadowReason === undefined ? {} : { shadowReason: result.shadowReason }),
+        ...(result.suggestedModel === undefined ? {} : { suggestedModel: result.suggestedModel }),
+      });
+    } else if (!result.idempotent && result.shadowDecision === "WOULD_DOWNGRADE") {
+      log({
+        level: "info",
+        event: "shadow_would_downgrade",
+        statusCode: 200,
+        tenantId: result.tenantId,
+        reservationId: result.reservationId,
+        ...(result.shadowReason === undefined ? {} : { shadowReason: result.shadowReason }),
+        ...(result.suggestedModel === undefined ? {} : { suggestedModel: result.suggestedModel }),
+      });
+    }
     return json(200, reservePayload(result));
   }
   const settled = await deps.repo.settle(routed.body);
@@ -272,6 +296,10 @@ function reservePayload(result: ReserveSuccess): Record<string, unknown> {
     estMicroUsd: result.estMicroUsd,
     downgraded: result.downgraded,
     ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
+    ...(result.shadowMode === undefined ? {} : { shadowMode: result.shadowMode }),
+    ...(result.shadowDecision === undefined ? {} : { shadowDecision: result.shadowDecision }),
+    ...(result.shadowReason === undefined ? {} : { shadowReason: result.shadowReason }),
+    ...(result.suggestedModel === undefined ? {} : { suggestedModel: result.suggestedModel }),
     expiresAt: result.expiresAt,
     idempotent: result.idempotent,
     ...(result.decision === undefined ? {} : { decision: result.decision }),

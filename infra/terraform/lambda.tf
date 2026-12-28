@@ -19,8 +19,8 @@ resource "aws_lambda_function" "api" {
   handler          = "index.handler"
   architectures    = ["arm64"]
   filename         = var.lambda_s3_bucket == null ? data.archive_file.lambda[0].output_path : null
-  s3_bucket        = var.lambda_s3_bucket
-  s3_key           = var.lambda_s3_key
+  s3_bucket        = var.lambda_s3_bucket != null ? trimspace(var.lambda_s3_bucket) : null
+  s3_key           = var.lambda_s3_bucket != null && var.lambda_s3_key != null ? trimspace(var.lambda_s3_key) : null
   source_code_hash = var.lambda_s3_bucket == null ? data.archive_file.lambda[0].output_base64sha256 : null
   timeout          = 10
   memory_size      = var.memory_size
@@ -39,13 +39,20 @@ resource "aws_lambda_function" "api" {
       TENANT_CAPS_JSON                = var.tenant_caps_json == null ? "" : var.tenant_caps_json
       TRUST_BAGGAGE_HEADERS           = var.trust_baggage_headers ? "true" : "false"
       AUTO_THROTTLE_ON_SOFT_WARN      = var.auto_throttle_on_soft_warn ? "true" : "false"
+      ENFORCEMENT_MODE                = var.enforcement_mode
     }
   }
 
   lifecycle {
     precondition {
-      condition     = (var.lambda_s3_bucket == null) == (var.lambda_s3_key == null)
-      error_message = "lambda_s3_bucket and lambda_s3_key must either both be set or both be null."
+      condition = (
+        (var.lambda_s3_bucket == null && var.lambda_s3_key == null) ||
+        (
+          trimspace(var.lambda_s3_bucket != null ? var.lambda_s3_bucket : "") != "" &&
+          trimspace(var.lambda_s3_key != null ? var.lambda_s3_key : "") != ""
+        )
+      )
+      error_message = "lambda_s3_bucket and lambda_s3_key must either both be non-empty strings or both be null."
     }
   }
 

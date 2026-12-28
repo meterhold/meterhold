@@ -449,6 +449,8 @@ class RunTranche:
             }
             if reg.tenant_status is not None:
                 val["tenantStatus"] = reg.tenant_status
+            if reg.shadow_mode:
+                val["shadowMode"] = True
             return {"ok": True, "value": val}
         except MeterHoldDeniedError as err:
             return {"ok": False, "code": err.code, "status": err.status, "body": err.body}
@@ -741,6 +743,8 @@ class AsyncRunTranche:
             }
             if reg.tenant_status is not None:
                 val["tenantStatus"] = reg.tenant_status
+            if reg.shadow_mode:
+                val["shadowMode"] = True
             return {"ok": True, "value": val}
         except MeterHoldDeniedError as err:
             return {"ok": False, "code": err.code, "status": err.status, "body": err.body}

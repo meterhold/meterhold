@@ -80,7 +80,7 @@ describe("DynamoDB ConditionExpression safety & repo decomposition", () => {
     }
   });
 
-  it("never emits unused or empty ExpressionAttributeNames/Values across reserve and settle branches", () => {
+  it("never emits unused or empty ExpressionAttributeNames/Values across reserve, shadow reserve, reclaim, and settle branches", async () => {
     const now = new Date("2026-12-21T00:00:00.000Z");
     const prepared = ReserveRequestSchema.parse({
       tenantId: "acme",
@@ -108,6 +108,7 @@ describe("DynamoDB ConditionExpression safety & repo decomposition", () => {
             seedFallback: "claude-haiku-4-5",
             cooldown: 300,
             softWarnPct: 80,
+            enforcementMode: "shadow",
           },
           prepared,
           reservationId: "res_1",
@@ -166,12 +167,18 @@ describe("DynamoDB ConditionExpression safety & repo decomposition", () => {
         },
       });
       assertExactDynamoExpressionTokens(settleTx.TransactItems ?? []);
+      const ledgerItem = settleTx.TransactItems?.[2]?.Put?.Item;
+      if (c.prevented > 0) {
+        expect(ledgerItem?.preventedMicroUsd).toBe(c.prevented);
+      } else {
+        expect(ledgerItem).not.toHaveProperty("preventedMicroUsd");
+      }
       const indices = settleClauseIndices(
         { tenantId: "acme", runId: "run-1", rootRunId: "root-1", dedupeKey: "dk_1" },
         true,
         true,
       );
-      expect(indices).toEqual({ runIndices: [3, 4], dedupeIndex: 5 });
+      expect(indices).toEqual({ runIndices: [3, 4], runIds: ["run-1", "root-1"], dedupeIndex: 5 });
       const settleDedupe = settleTx.TransactItems?.[indices.dedupeIndex ?? 0]?.Update;
       expect(settleDedupe?.Key).toEqual({ PK: "TENANT#acme#DEDUPE#dk_1", SK: "META" });
       expect(settleDedupe?.ConditionExpression).toContain("reservationId = :resId");
@@ -210,6 +217,95 @@ describe("DynamoDB ConditionExpression safety & repo decomposition", () => {
       });
       expect(withoutDedupeTx.TransactItems).toHaveLength(5);
       assertExactDynamoExpressionTokens(withoutDedupeTx.TransactItems ?? []);
+    }
+
+    const shadowUrl = new URL("../src/repo/shadow.ts", import.meta.url);
+    expect(existsSync(shadowUrl)).toBe(true);
+    const shadowMod = (await import(shadowUrl.href)) as {
+      buildShadowReserveTransact: (
+        tableName: string,
+        input: Parameters<typeof buildReserveTransact>[1] & {
+          verdict: {
+            shadowMode: true;
+            shadowDecision?: "WOULD_DENY" | "WOULD_DOWNGRADE";
+            shadowReason?: "BUDGET_EXCEEDED" | "CAP_OVERFLOW_DOWNGRADE";
+            suggestedModel?: string;
+            emitBreachAlert: boolean;
+          };
+        },
+      ) => ReturnType<typeof buildReserveTransact>;
+    };
+    const verdicts = [
+      { shadowMode: true as const, emitBreachAlert: false },
+      {
+        shadowMode: true as const,
+        shadowDecision: "WOULD_DENY" as const,
+        shadowReason: "BUDGET_EXCEEDED" as const,
+        emitBreachAlert: true,
+      },
+      {
+        shadowMode: true as const,
+        shadowDecision: "WOULD_DOWNGRADE" as const,
+        shadowReason: "CAP_OVERFLOW_DOWNGRADE" as const,
+        suggestedModel: "claude-haiku-4-5",
+        emitBreachAlert: false,
+      },
+    ];
+    for (const seedCap of [0, 1_000]) {
+      for (const seedFallback of [undefined, "claude-haiku-4-5"]) {
+        for (const warnAt of [undefined, 200]) {
+          for (const verdict of verdicts) {
+            const shadowTx = shadowMod.buildShadowReserveTransact("caps", {
+              ctx: {
+                now,
+                period: "2026-12",
+                nowEpoch: 1_797_811_200,
+                rateCard: DEFAULT_RATE_CARD,
+                seedCap,
+                seedFallback,
+                cooldown: 300,
+                softWarnPct: 80,
+                enforcementMode: "shadow",
+              },
+              prepared,
+              reservationId: "res_sh_1",
+              fingerprint: "fp_sh_1",
+              approvedModel: prepared.model,
+              est: 50,
+              allowThrottled: true,
+              window: ["ab".repeat(8)],
+              warnAt,
+              verdict,
+            });
+            assertExactDynamoExpressionTokens(shadowTx.TransactItems ?? []);
+            const resItem = shadowTx.TransactItems?.[1]?.Put?.Item;
+            expect(resItem?.shadowMode).toBe(true);
+          }
+        }
+      }
+    }
+
+    const reclaimMod = await import("../src/repo/reclaim.js");
+    for (const requireLeaseElapsed of [true, false]) {
+      const expireTx = reclaimMod.buildExpireReservationTransact({
+        tableName: "caps",
+        reservationId: "res_exp_1",
+        tenantId: "acme",
+        period: "2026-12",
+        est: 50,
+        ctx: {
+          now,
+          period: "2026-12",
+          nowEpoch: 1_797_811_200,
+          rateCard: DEFAULT_RATE_CARD,
+          seedCap: 1_000,
+          cooldown: 300,
+          softWarnPct: 80,
+          enforcementMode: "enforce",
+        },
+        requireLeaseElapsed,
+      });
+      assertExactDynamoExpressionTokens(expireTx.TransactItems ?? []);
     }
   });
 });

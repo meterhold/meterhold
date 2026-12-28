@@ -80,7 +80,7 @@ class TestPackagingAndRateCard(unittest.TestCase):
         self.assertEqual(pyproject["build-system"]["build-backend"], "setuptools.build_meta")
         project = pyproject["project"]
         self.assertEqual(project["name"], "meterhold")
-        self.assertEqual(project["version"], "0.5.1")
+        self.assertEqual(project["version"], "0.6.0")
         self.assertEqual(project["license"], "MIT")
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project["dependencies"], [])
@@ -89,7 +89,7 @@ class TestPackagingAndRateCard(unittest.TestCase):
         self.assertTrue((PY_PACKAGE_ROOT / "src" / "meterhold" / "py.typed").is_file())
         self.assertTrue((PY_PACKAGE_ROOT / "LICENSE").is_file())
         self.assertTrue((PY_PACKAGE_ROOT / "README.md").is_file())
-        self.assertEqual(meterhold.__version__, "0.5.1")
+        self.assertEqual(meterhold.__version__, "0.6.0")
         urls = project["urls"]
         self.assertEqual(urls["Homepage"], "https://github.com/meterhold/meterhold")
         self.assertEqual(urls["Repository"], "https://github.com/meterhold/meterhold")

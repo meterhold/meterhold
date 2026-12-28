@@ -11,6 +11,7 @@ import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DynamoBudgetRepository } from "../src/dynamo-budget-repo.js";
 import { ledgerPk } from "../src/keys.js";
+import { dropFailedSettleClauses, settleClauseIndices } from "../src/repo/clauses.js";
 import { canceled, conditional, harness, pair } from "./support.js";
 
 const openItem = {
@@ -590,5 +591,136 @@ describe("DynamoBudgetRepository settle", () => {
       status: "IN_FLIGHT",
       reservationId: "res_2",
     });
+  });
+
+  it("persists preventedMicroUsd on TX# LEDGER item when > 0", async () => {
+    mock.on(GetCommand).resolves({
+      Item: {
+        reservationId: "res_downgraded",
+        tenantId: "acme",
+        period: "2026-12",
+        requestedModel: "flagship",
+        approvedModel: "cheap",
+        estMicroUsd: 10,
+        status: "OPEN",
+        costCategory: "COGS",
+        createdAt: "2026-12-17T00:00:00.000Z",
+      },
+    });
+    mock.on(TransactWriteCommand).resolves({});
+
+    const settled = await repo.settle({
+      reservationId: "res_downgraded",
+      inputTokens: 100,
+      outputTokens: 0,
+      outcome: "COMPLETED",
+    });
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    // flagship (100 tokens @ 1M/1M = 100) - cheap (100 tokens @ 100K/1M = 10) = 90 prevented
+    expect(settled.receipt.preventedMicroUsd).toBe(90);
+    const ledgerItem = mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[2]?.Put?.Item;
+    expect(ledgerItem?.preventedMicroUsd).toBe(90);
+
+    mock.reset();
+    mock.on(GetCommand).resolves({ Item: openItem });
+    mock.on(TransactWriteCommand).resolves({});
+    const noSavings = await repo.settle({
+      reservationId: "res_open",
+      actualMicroUsd: 12,
+      outcome: "COMPLETED",
+    });
+    expect(noSavings.ok).toBe(true);
+    const plainLedgerItem =
+      mock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[2]?.Put?.Item;
+    expect(plainLedgerItem).not.toHaveProperty("preventedMicroUsd");
+  });
+
+  it("dropFailedSettleClauses drops only TTL-expired rootRunId while keeping surviving runId release intact", async () => {
+    const dualRunItem = {
+      ...openItem,
+      runId: "child-1",
+      rootRunId: "root-1",
+      dedupeKey: "dk_1",
+    };
+    const indices = settleClauseIndices(dualRunItem, true, true);
+    const droppedRootOnly = dropFailedSettleClauses(
+      [
+        { Code: "None" },
+        { Code: "None" },
+        { Code: "None" },
+        { Code: "None" },
+        { Code: "ConditionalCheckFailed" },
+        { Code: "None" },
+      ],
+      indices,
+    );
+    expect(droppedRootOnly?.dropDedupe).toBe(false);
+    expect(droppedRootOnly?.dropRunIds).toEqual(new Set(["root-1"]));
+
+    // End-to-end settle: root-1 TTL-expired (slot 4 fails), retry drops ONLY root-1 while still releasing child-1 and settling dedupe
+    mock.on(GetCommand).resolves({ Item: dualRunItem });
+    let calls = 0;
+    mock.on(TransactWriteCommand).callsFake((input: TransactWriteCommandInput) => {
+      calls += 1;
+      const items = input.TransactItems ?? [];
+      if (calls === 1) {
+        expect(items).toHaveLength(6);
+        throw canceled([
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "None" },
+        ]);
+      }
+      expect(items).toHaveLength(5);
+      const updatePks = items.map((entry) => entry.Update?.Key?.PK).filter(Boolean);
+      expect(updatePks).toContain("TENANT#acme#RUN#child-1");
+      expect(updatePks).not.toContain("TENANT#acme#RUN#root-1");
+      expect(updatePks).toContain("TENANT#acme#DEDUPE#dk_1");
+      return {};
+    });
+
+    const settled = await repo.settle({
+      reservationId: "res_open",
+      actualMicroUsd: 15,
+      outcome: "COMPLETED",
+    });
+    expect(settled.ok).toBe(true);
+    expect(calls).toBe(2);
+
+    // Symmetric case: child-1 TTL-expired (slot 3 fails), retry drops ONLY child-1 while still releasing root-1
+    mock.reset();
+    mock.on(GetCommand).resolves({ Item: dualRunItem });
+    calls = 0;
+    mock.on(TransactWriteCommand).callsFake((input: TransactWriteCommandInput) => {
+      calls += 1;
+      const items = input.TransactItems ?? [];
+      if (calls === 1) {
+        throw canceled([
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "None" },
+          { Code: "None" },
+        ]);
+      }
+      expect(items).toHaveLength(5);
+      const updatePks = items.map((entry) => entry.Update?.Key?.PK).filter(Boolean);
+      expect(updatePks).not.toContain("TENANT#acme#RUN#child-1");
+      expect(updatePks).toContain("TENANT#acme#RUN#root-1");
+      return {};
+    });
+
+    const settledChildExpired = await repo.settle({
+      reservationId: "res_open",
+      actualMicroUsd: 15,
+      outcome: "COMPLETED",
+    });
+    expect(settledChildExpired.ok).toBe(true);
+    expect(calls).toBe(2);
   });
 });

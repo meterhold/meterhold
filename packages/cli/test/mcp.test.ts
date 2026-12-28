@@ -22,7 +22,7 @@ const operator: McpOperator = {
 describe("meterhold mcp", () => {
   it("lists tools and returns a tenant status", async () => {
     const initRes = await handleMcpMessage({ jsonrpc: "2.0", id: 0, method: "initialize" }, operator);
-    expect(JSON.stringify(initRes)).toContain('"version":"0.5.1"');
+    expect(JSON.stringify(initRes)).toContain('"version":"0.6.0"');
     const listed = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, operator);
     expect(JSON.stringify(listed)).toContain("meterhold_tenant_status");
     const called = await handleMcpMessage(
@@ -118,5 +118,88 @@ describe("meterhold mcp", () => {
       id: null,
       error: { code: -32700, message: "Parse error" },
     });
+  });
+
+  it("accepts SHADOW in meterhold_set_tenant_state and strictly validates model, estMicroUsd, and token counts in meterhold_simulate_hold", async () => {
+    const setStateSpy = vi.fn(async (tenantId: string, state: string) => ({ tenantId, state }));
+    const simulateSpy = vi.fn(async (input: Record<string, unknown>) => ({ estMicroUsd: 42, ...input }));
+    const spyOperator: McpOperator = {
+      ...operator,
+      setState: setStateSpy as McpOperator["setState"],
+      simulateHold: simulateSpy,
+    };
+
+    const writeToolsRes = (await handleMcpMessage(
+      { jsonrpc: "2.0", id: 30, method: "tools/list" },
+      spyOperator,
+      { allowWrite: true },
+    )) as {
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema?: { properties?: { state?: { enum?: string[] } } };
+        }>;
+      };
+    };
+    const stateTool = writeToolsRes.result.tools.find((t) => t.name === "meterhold_set_tenant_state");
+    expect(stateTool?.inputSchema?.properties?.state?.enum).toContain("SHADOW");
+
+    const shadowCall = (await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 31,
+        method: "tools/call",
+        params: { name: "meterhold_set_tenant_state", arguments: { tenantId: "acme", state: "SHADOW" } },
+      },
+      spyOperator,
+      { allowWrite: true },
+    )) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    expect(shadowCall.result.isError).toBe(false);
+    expect(setStateSpy).toHaveBeenCalledWith("acme", "SHADOW");
+
+    for (const invalidSimArgs of [
+      {},
+      { model: "" },
+      { model: "../invalid model" },
+      { model: 123 },
+      { model: "gpt-5.2", estMicroUsd: -1 },
+      { model: "gpt-5.2", estMicroUsd: 1.5 },
+      { model: "gpt-5.2", estMicroUsd: "100" },
+      { model: "gpt-5.2", inputTokens: -10 },
+      { model: "gpt-5.2", outputTokens: 3.14 },
+      { model: "gpt-5.2", cacheReadTokens: "50" },
+      { model: "gpt-5.2", cacheWriteTokens: -1 },
+      { model: "gpt-5.2", reasoningTokens: 100_000_001 },
+    ]) {
+      const res = (await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 32,
+          method: "tools/call",
+          params: { name: "meterhold_simulate_hold", arguments: invalidSimArgs },
+        },
+        spyOperator,
+      )) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(res.result.isError).toBe(true);
+      expect(JSON.parse(res.result.content[0]?.text ?? "{}")).toMatchObject({
+        error: "VALIDATION_ERROR",
+      });
+    }
+    expect(simulateSpy).not.toHaveBeenCalled();
+
+    const validSim = (await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 33,
+        method: "tools/call",
+        params: {
+          name: "meterhold_simulate_hold",
+          arguments: { model: "gpt-5.2", inputTokens: 1000, outputTokens: 200 },
+        },
+      },
+      spyOperator,
+    )) as { result: { isError: boolean } };
+    expect(validSim.result.isError).toBe(false);
+    expect(simulateSpy).toHaveBeenCalledTimes(1);
   });
 });

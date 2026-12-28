@@ -3,7 +3,12 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startDevServer } from "../packages/cli/dist/commands/dev.js";
-import { MeterHoldClient } from "../packages/sdk/dist/index.js";
+import { MeterHoldClient, MeterHoldDeniedError } from "../packages/sdk/dist/index.js";
+import {
+  AsyncLocalContextProvider,
+  withMeterHoldContext,
+  withRequestContext,
+} from "../packages/sdk/dist/node/index.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pythonSrcDir = path.join(repoRoot, "packages", "python", "src");
@@ -425,6 +430,198 @@ with MeterHoldClient(endpoint) as gate:
     )
 `;
 
+const PYTHON_SHADOW_AND_ASGI_HARNESS = String.raw`
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+
+from meterhold import (
+    MeterHoldAsgiMiddleware,
+    MeterHoldClient,
+    MeterHoldDeniedError,
+    get_current_lease_view,
+    get_typed_meterhold_context,
+    guard_agent_step,
+)
+
+shadow_endpoint = os.environ["METERHOLD_SHADOW_ENDPOINT"]
+enforce_endpoint = os.environ["METERHOLD_ENFORCE_ENDPOINT"]
+shadow_tenant = os.environ["METERHOLD_SHADOW_TENANT"]
+asgi_tenant = os.environ["METERHOLD_ASGI_TENANT"]
+loop_fp = "b" * 16
+
+with MeterHoldClient(shadow_endpoint) as shadow_gate:
+    # 1. Direct over-cap reserve in Shadow Mode admits 200 with WOULD_DENY / BUDGET_EXCEEDED
+    over = shadow_gate.reserve(
+        tenant_id=shadow_tenant,
+        kind="action",
+        action_name="exa.deep_search",
+        est_micro_usd=80_000,
+        max_output_tokens=0,
+        cost_category="COGS",
+    )
+    assert over.shadow_mode is True, f"expected shadow_mode=True, got {over.shadow_mode}"
+    assert over.shadow_decision == "WOULD_DENY", f"expected WOULD_DENY, got {over.shadow_decision}"
+    assert over.shadow_reason == "BUDGET_EXCEEDED", f"expected BUDGET_EXCEEDED, got {over.shadow_reason}"
+    shadow_gate.settle(
+        reservation_id=over.reservation_id,
+        actual_micro_usd=80_000,
+        outcome="COMPLETED",
+    )
+
+    # 2. Python RunTranche in Shadow Mode runs past 3-turn loop & run_hard_cap without 429 or downgrade
+    py_shadow_models = []
+    with shadow_gate.tranche(
+        tenant_id=shadow_tenant,
+        run_id="py-shadow-tranche-1",
+        run_hard_cap_micro_usd=20_000,
+        tranche_micro_usd=100_000,
+        cost_category="COGS",
+    ) as shadow_tranche:
+        for idx in range(4):
+            res = shadow_tranche.with_step(
+                {
+                    "model": "gpt-5.2",
+                    "estimated_input_tokens": 2_000,
+                    "max_output_tokens": 1_000,
+                    "step_fingerprint": loop_fp,
+                },
+                lambda view, i=idx: (
+                    py_shadow_models.append((view.approved_model, view.downgraded)),
+                    {"output": f"py-shadow-{i}", "input_tokens": 1_200, "output_tokens": 500},
+                )[1],
+            )
+            assert res.output == f"py-shadow-{idx}"
+
+    assert py_shadow_models == [("gpt-5.2", False)] * 4, f"unexpected shadow models: {py_shadow_models}"
+
+    st = shadow_gate.status(shadow_tenant)
+    assert st.status == "ACTIVE", f"shadow soft-warn must not mutate ACTIVE status, got {st.status}"
+    assert st.remaining_micro_usd < 0
+    assert (st.would_block_micro_usd or 0) >= 80_000
+    assert (st.shadow_denied_count or 0) >= 1
+
+
+# 3. Pure-ASGI MeterHoldAsgiMiddleware + @guard_agent_step parity against live enforce server
+async def run_asgi_checks() -> dict[str, object]:
+    with MeterHoldClient(enforce_endpoint) as enforce_gate:
+        @guard_agent_step(
+            enforce_gate,
+            step_name="asgi_chat_node",
+            model="gpt-5.2-mini",
+            estimated_input_tokens=300,
+            max_output_tokens=128,
+        )
+        def chat_step() -> dict[str, int]:
+            view = get_current_lease_view()
+            assert view is not None
+            view.record_usage(input_tokens=250, output_tokens=80)
+            return {"ok": 1}
+
+        async def inner_app(scope, receive, send):
+            ctx = get_typed_meterhold_context()
+            if scope.get("path") == "/public":
+                # Unauthenticated pass-through must bind zero tenant_id
+                assert ctx.tenant_id is None, f"expected None tenant_id, got {ctx.tenant_id}"
+                denied_code = None
+                try:
+                    chat_step()
+                except MeterHoldDeniedError as err:
+                    denied_code = err.code
+                body = json.dumps({"tenant": ctx.tenant_id, "denied": denied_code}).encode("utf-8")
+            else:
+                # Authenticated route omits tenant_id; hydrates tenant_id + cost_category + baggage root_run_id
+                chat_step()
+                st_after = enforce_gate.status(asgi_tenant)
+                body = json.dumps(
+                    {
+                        "tenant": ctx.tenant_id,
+                        "rootRunId": ctx.root_run_id,
+                        "maxRootRunMicroUsd": ctx.max_root_run_micro_usd,
+                        "actualMicroUsd": st_after.cogs_spent_micro_usd or 0,
+                    }
+                ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+
+        def extract_tenant(scope):
+            for k, v in scope.get("headers") or ():
+                if k.lower() == b"x-tenant-id":
+                    return v.decode("utf-8").strip() or None
+            return None
+
+        mw = MeterHoldAsgiMiddleware(inner_app, extract_tenant=extract_tenant, cost_category="COGS")
+
+        async def invoke(path: str, headers: list[tuple[bytes, bytes]]) -> tuple[int, dict[str, object]]:
+            captured: list[dict[str, object]] = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                captured.append(dict(msg))
+
+            await mw({"type": "http", "method": "POST", "path": path, "headers": headers}, receive, send)
+            start_msg = next(m for m in captured if m["type"] == "http.response.start")
+            body_bytes = b"".join(m.get("body", b"") for m in captured if m["type"] == "http.response.body")
+            return int(start_msg["status"]), json.loads(body_bytes.decode("utf-8"))
+
+        # A. Authenticated request + matching W3C baggage hydrates context & settles COGS spend
+        ok_status, ok_body = await invoke(
+            "/chat",
+            [
+                (b"x-tenant-id", asgi_tenant.encode("utf-8")),
+                (
+                    b"baggage",
+                    f"meterhold-tenant={asgi_tenant}, meterhold-root-run=wf-asgi-1, meterhold-root-cap=250000".encode(
+                        "utf-8"
+                    ),
+                ),
+            ],
+        )
+        assert ok_status == 200, f"expected 200, got {ok_status}: {ok_body}"
+        assert ok_body["tenant"] == asgi_tenant
+        assert ok_body["rootRunId"] == "wf-asgi-1"
+        assert ok_body["maxRootRunMicroUsd"] == 250_000
+        assert int(ok_body["actualMicroUsd"]) > 0
+
+        # B. Conflicting baggage meterhold-tenant short-circuits with HTTP 400 VALIDATION_ERROR
+        bad_status, bad_body = await invoke(
+            "/chat",
+            [
+                (b"x-tenant-id", asgi_tenant.encode("utf-8")),
+                (b"baggage", b"meterhold-tenant=spoofed-other-tenant"),
+            ],
+        )
+        assert bad_status == 400, f"expected 400 on baggage conflict, got {bad_status}"
+        assert bad_body["error"] == "VALIDATION_ERROR"
+
+        # C. Unauthenticated request passes through with zero context bound (never hydrating from baggage)
+        pub_status, pub_body = await invoke(
+            "/public",
+            [(b"baggage", b"meterhold-tenant=spoofed-from-baggage")],
+        )
+        assert pub_status == 200
+        assert pub_body["tenant"] is None
+        assert pub_body["denied"] == "VALIDATION_ERROR"
+
+        asgi_st = enforce_gate.status(asgi_tenant)
+        assert (asgi_st.cogs_spent_micro_usd or 0) == int(ok_body["actualMicroUsd"])
+        return {"asgiActualMicroUsd": ok_body["actualMicroUsd"]}
+
+
+asgi_summary = asyncio.run(run_asgi_checks())
+print(json.dumps({"ok": True, **asgi_summary}))
+`;
+
 function runPythonAsync(bin, args, options) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
@@ -455,14 +652,14 @@ async function main() {
   try {
     const endpoint = `http://127.0.0.1:${server.port}`;
 
-    // 1. Verify /health reports v0.5.1 and run TypeScript RunTranche (@meterhold/sdk)
+    // 1. Verify /health reports v0.6.0 and run TypeScript RunTranche (@meterhold/sdk)
     const healthRes = await fetch(`${endpoint}/health`);
     assert.equal(healthRes.status, 200);
     const healthBody = await healthRes.json();
     assert.deepEqual(healthBody, {
       ok: true,
       service: "meterhold",
-      version: "0.5.1",
+      version: "0.6.0",
     });
 
     const tsClient = new MeterHoldClient({ endpoint });
@@ -603,8 +800,230 @@ async function main() {
       `Ledger sum (${ledgerSum}) !== spentMicroUsd (${statusBody.spentMicroUsd})`,
     );
 
+    // 4. Node @meterhold/sdk/node AsyncLocalStorage middleware & cross-tenant isolation parity
+    const nodeTenant = "ctx-node-tenant";
+    const isolatedProvider = new AsyncLocalContextProvider();
+    const contextualTsClient = new MeterHoldClient({
+      endpoint,
+      contextProvider: isolatedProvider,
+    });
+    const fetchHandler = withRequestContext(
+      {
+        contextProvider: isolatedProvider,
+        costCategory: "COGS",
+        extractTenant: (req) => req.headers.get("x-tenant-id"),
+      },
+      async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === "/public") {
+          let code = "";
+          try {
+            await contextualTsClient.withCap(
+              { model: "gpt-5.2-mini", maxTokens: 64 },
+              async () => ({ output: "unreachable", inputTokens: 1, outputTokens: 1 }),
+            );
+          } catch (err) {
+            assert.ok(err instanceof MeterHoldDeniedError);
+            code = err.code;
+          }
+          return new Response(JSON.stringify({ denied: code }), { status: 200 });
+        }
+        const capRes = await contextualTsClient.withCap(
+          { model: "gpt-5.2-mini", estimatedInputTokens: 300, maxTokens: 128 },
+          async () => ({ output: "node-ctx-ok", inputTokens: 250, outputTokens: 80 }),
+        );
+        return new Response(
+          JSON.stringify({
+            output: capRes.output,
+            actualMicroUsd: capRes.receipt.actualMicroUsd,
+          }),
+          { status: 200 },
+        );
+      },
+    );
+
+    const okNodeRes = await fetchHandler(
+      new Request("http://meterhold.local/chat", {
+        method: "POST",
+        headers: {
+          "x-tenant-id": nodeTenant,
+          baggage: `meterhold-tenant=${nodeTenant}, meterhold-root-run=wf-node-1, meterhold-root-cap=250000`,
+        },
+      }),
+    );
+    assert.equal(okNodeRes.status, 200);
+    const okNodeBody = await okNodeRes.json();
+    assert.equal(okNodeBody.output, "node-ctx-ok");
+    assert.ok(okNodeBody.actualMicroUsd > 0);
+
+    const conflictNodeRes = await fetchHandler(
+      new Request("http://meterhold.local/chat", {
+        method: "POST",
+        headers: {
+          "x-tenant-id": nodeTenant,
+          baggage: "meterhold-tenant=evil-other-tenant",
+        },
+      }),
+    );
+    assert.equal(conflictNodeRes.status, 400);
+    assert.equal((await conflictNodeRes.json()).error, "VALIDATION_ERROR");
+
+    const publicNodeRes = await fetchHandler(
+      new Request("http://meterhold.local/public", {
+        method: "POST",
+        headers: {
+          baggage: "meterhold-tenant=spoofed-baggage-tenant",
+        },
+      }),
+    );
+    assert.equal(publicNodeRes.status, 200);
+    assert.equal((await publicNodeRes.json()).denied, "VALIDATION_ERROR");
+
+    await assert.rejects(
+      () =>
+        withMeterHoldContext({ tenantId: nodeTenant }, async () => {
+          const defaultClient = new MeterHoldClient({ endpoint });
+          return defaultClient.reserve({
+            tenantId: "mismatched-tenant",
+            model: "gpt-5.2-mini",
+            maxOutputTokens: 64,
+          });
+        }),
+      (err) => err instanceof MeterHoldDeniedError && err.status === 400 && err.code === "VALIDATION_ERROR",
+    );
+
+    // 5. Live Shadow Mode server: direct reserves, paid-action dedupe preservation, and TS + Python RunTranche shadow parity
+    const shadowServer = await startDevServer({
+      port: 0,
+      enforcementMode: "shadow",
+      defaultHardCapMicroUsd: 50_000,
+      softWarnPct: 80,
+      autoThrottleOnSoftWarn: true,
+    });
+    try {
+      const shadowEndpoint = `http://127.0.0.1:${shadowServer.port}`;
+      const shadowClient = new MeterHoldClient({ endpoint: shadowEndpoint });
+      const tsShadowTenant = "shadow-ts-tenant";
+      const pyShadowTenant = "shadow-py-tenant";
+
+      // Direct over-cap action reserve in TS + paid-action dedupe preservation
+      const firstAction = await shadowClient.reserve({
+        tenantId: tsShadowTenant,
+        kind: "action",
+        actionName: "stripe.charge_preview",
+        actionId: "act-dedupe-1",
+        args: { invoiceId: "inv_42" },
+        estMicroUsd: 80_000,
+        maxOutputTokens: 0,
+        costCategory: "COGS",
+        idempotency: { mode: "run" },
+        runId: "ts-shadow-dedupe-run",
+        runHardCapMicroUsd: 200_000,
+      });
+      assert.equal(firstAction.shadowMode, true);
+      assert.equal(firstAction.shadowDecision, "WOULD_DENY");
+      assert.equal(firstAction.shadowReason, "BUDGET_EXCEEDED");
+      await shadowClient.settle({
+        reservationId: firstAction.reservationId,
+        actualMicroUsd: 80_000,
+        outcome: "COMPLETED",
+      });
+
+      const dedupedReplay = await shadowClient.reserve({
+        tenantId: tsShadowTenant,
+        kind: "action",
+        actionName: "stripe.charge_preview",
+        actionId: "act-dedupe-1",
+        args: { invoiceId: "inv_42" },
+        estMicroUsd: 80_000,
+        maxOutputTokens: 0,
+        costCategory: "COGS",
+        idempotency: { mode: "run" },
+        runId: "ts-shadow-dedupe-run",
+        runHardCapMicroUsd: 200_000,
+      });
+      assert.equal(dedupedReplay.decision, "DEDUPED_REPLAY");
+
+      // TS RunTranche in Shadow Mode runs past 3-turn loop & runHardCapMicroUsd without 429 or downgrade
+      const tsShadowTranche = await shadowClient.openTranche({
+        tenantId: tsShadowTenant,
+        runId: "ts-shadow-tranche-1",
+        runHardCapMicroUsd: 20_000,
+        trancheMicroUsd: 100_000,
+        costCategory: "COGS",
+      });
+      const tsLoopFp = "a".repeat(16);
+      for (let i = 0; i < 4; i += 1) {
+        const stepOut = await tsShadowTranche.withStep(
+          {
+            model: "gpt-5.2",
+            estimatedInputTokens: 2_000,
+            maxOutputTokens: 1_000,
+            stepFingerprint: tsLoopFp,
+          },
+          async (view) => {
+            assert.equal(view.approvedModel, "gpt-5.2");
+            assert.equal(view.downgraded, false);
+            return { output: `ts-shadow-${i}`, inputTokens: 1_200, outputTokens: 500 };
+          },
+        );
+        assert.equal(stepOut.output, `ts-shadow-${i}`);
+      }
+      await tsShadowTranche.close();
+
+      // Run Python Shadow Mode + Pure-ASGI MeterHoldAsgiMiddleware suite
+      const pyShadowRes = await runPythonAsync(pythonBin, ["-c", PYTHON_SHADOW_AND_ASGI_HARNESS], {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          PYTHONPATH: pythonPath,
+          METERHOLD_SHADOW_ENDPOINT: shadowEndpoint,
+          METERHOLD_ENFORCE_ENDPOINT: endpoint,
+          METERHOLD_SHADOW_TENANT: pyShadowTenant,
+          METERHOLD_ASGI_TENANT: "ctx-py-tenant",
+        },
+      });
+      if (pyShadowRes.status !== 0) {
+        throw new Error(
+          `Python shadow/ASGI harness failed (exit ${pyShadowRes.status}):\nSTDOUT:\n${pyShadowRes.stdout}\nSTDERR:\n${pyShadowRes.stderr}`,
+        );
+      }
+      assert.equal(JSON.parse(pyShadowRes.stdout.trim()).ok, true);
+
+      // Verify integer conservation & meterhold.tranche.v1 shadow telemetry on both TS & Python shadow tenants
+      for (const shadowTenant of [tsShadowTenant, pyShadowTenant]) {
+        const shStatusRes = await fetch(
+          `${shadowEndpoint}/v1/tenants/${encodeURIComponent(shadowTenant)}/status`,
+        );
+        assert.equal(shStatusRes.status, 200);
+        const shStatus = await shStatusRes.json();
+        assert.equal(shStatus.status, "ACTIVE");
+        assert.equal(shStatus.reservedMicroUsd, 0);
+        assert.ok(shStatus.remainingMicroUsd < 0);
+        assert.equal(
+          shStatus.spentMicroUsd + shStatus.reservedMicroUsd + shStatus.remainingMicroUsd,
+          shStatus.hardCapMicroUsd,
+        );
+        assert.ok((shStatus.wouldBlockMicroUsd ?? 0) >= 80_000);
+        assert.ok((shStatus.shadowDeniedCount ?? 0) >= 1);
+
+        const shLedgerRows = shadowServer.repo
+          .debugState()
+          .ledger.filter((r) => r.tenantId === shadowTenant && r.receiptSummary !== undefined);
+        assert.equal(shLedgerRows.length, 1);
+        const shTrancheSummary = JSON.parse(shLedgerRows[0].receiptSummary);
+        assert.equal(shTrancheSummary.kind, "meterhold.tranche.v1");
+        assert.equal(shTrancheSummary.stepsCompleted, 4);
+        assert.equal(shTrancheSummary.downgradedSteps, 0);
+        assert.equal(shTrancheSummary.shadowMode, true);
+        assert.ok((shTrancheSummary.shadowWouldDenySteps ?? 0) >= 2);
+      }
+    } finally {
+      await shadowServer.close();
+    }
+
     console.log(
-      `polyglot contract ok: spent=${statusBody.spentMicroUsd} micro-USD (COGS=${statusBody.cogsSpentMicroUsd}, R_AND_D=${statusBody.rndSpentMicroUsd}, EVAL=${statusBody.evalSpentMicroUsd}, unclassified=${statusBody.unclassifiedSpentMicroUsd}), reserved=${statusBody.reservedMicroUsd}, trancheReceipts=${trancheLedgerRows.length}`,
+      `polyglot contract ok: spent=${statusBody.spentMicroUsd} micro-USD (COGS=${statusBody.cogsSpentMicroUsd}, R_AND_D=${statusBody.rndSpentMicroUsd}, EVAL=${statusBody.evalSpentMicroUsd}, unclassified=${statusBody.unclassifiedSpentMicroUsd}), reserved=${statusBody.reservedMicroUsd}, trancheReceipts=${trancheLedgerRows.length}, shadowAndContext=verified`,
     );
   } finally {
     await server.close();

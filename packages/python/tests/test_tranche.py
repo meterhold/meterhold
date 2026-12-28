@@ -81,11 +81,13 @@ class FakeLedgerBackend:
         *,
         hard_cap_micro_usd: int = 5_000_000,
         tenant_status: str = "ACTIVE",
+        shadow_mode: bool = False,
         fail_settle_attempt: int | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.hard_cap_micro_usd = hard_cap_micro_usd
         self.tenant_status = tenant_status
+        self.shadow_mode = shadow_mode or tenant_status == "SHADOW"
         self.fail_settle_attempt = fail_settle_attempt
         self.reserves: list[dict[str, Any]] = []
         self.settles: list[dict[str, Any]] = []
@@ -126,7 +128,7 @@ class FakeLedgerBackend:
 
             run_id = body.get("runId")
             run_cap = body.get("runHardCapMicroUsd")
-            if isinstance(run_id, str) and isinstance(run_cap, int):
+            if not self.shadow_mode and isinstance(run_id, str) and isinstance(run_cap, int):
                 r_key = (tenant_id, run_id)
                 r_used = self.run_spent.get(r_key, 0) + self.run_reserved.get(r_key, 0)
                 if r_used + est > run_cap:
@@ -147,7 +149,7 @@ class FakeLedgerBackend:
 
             root_id = body.get("rootRunId")
             root_cap = body.get("maxRootRunMicroUsd")
-            if isinstance(root_id, str) and isinstance(root_cap, int):
+            if not self.shadow_mode and isinstance(root_id, str) and isinstance(root_cap, int):
                 rt_key = (tenant_id, root_id)
                 rt_used = self.run_spent.get(rt_key, 0) + self.run_reserved.get(rt_key, 0)
                 if rt_used + est > root_cap:
@@ -171,7 +173,7 @@ class FakeLedgerBackend:
             t_spent = self.tenant_spent.get(tenant_id, 0)
             t_res = self.tenant_reserved.get(tenant_id, 0)
             remaining = self.hard_cap_micro_usd - t_spent - t_res
-            if est > remaining:
+            if not self.shadow_mode and est > remaining:
                 return {
                     "ok": False,
                     "code": "BUDGET_EXCEEDED",
@@ -206,21 +208,21 @@ class FakeLedgerBackend:
                 "settled": False,
                 "receipt": None,
             }
-            return {
-                "ok": True,
-                "value": {
-                    "reservationId": res_id,
-                    "tenantId": tenant_id,
-                    "period": "2026-12",
-                    "requestedModel": requested_model,
-                    "approvedModel": requested_model,
-                    "estMicroUsd": est,
-                    "downgraded": False,
-                    "tenantStatus": self.tenant_status,
-                    "expiresAt": "2026-12-22T15:05:00.000Z",
-                    "idempotent": False,
-                },
+            val_payload: dict[str, Any] = {
+                "reservationId": res_id,
+                "tenantId": tenant_id,
+                "period": "2026-12",
+                "requestedModel": requested_model,
+                "approvedModel": requested_model,
+                "estMicroUsd": est,
+                "downgraded": False,
+                "tenantStatus": self.tenant_status,
+                "expiresAt": "2026-12-22T15:05:00.000Z",
+                "idempotent": False,
             }
+            if self.shadow_mode:
+                val_payload["shadowMode"] = True
+            return {"ok": True, "value": val_payload}
 
     def settle(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -356,6 +358,10 @@ class TestRunTrancheSync(unittest.TestCase):
         self.assertEqual(
             lookup_sdk_rate(merged, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
             custom_versioned,
+        )
+        self.assertEqual(
+            lookup_sdk_rate(merged, "eu.anthropic.claude-sonnet-4-5-20250929-v2:0"),
+            DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
         )
         self.assertIsNone(lookup_sdk_rate(merged, "us.unknown.model-20260101-v1:0"))
         for forbidden in ("constructor", "__proto__", "prototype", "us.constructor-20260101-v1:0"):
@@ -1643,6 +1649,105 @@ class TestAsyncRunTranche(unittest.IsolatedAsyncioTestCase):
             actual_micro_usd=3_100,
         )
         self.assertEqual((await unk_tranche.aclose())[0].actual_micro_usd, 3_100)
+
+    async def test_tranche_shadow_parity_sync_and_async(self) -> None:
+        fp = hash_step("crm.search", {"q": "acme"})
+
+        # Sync RunTranche against THROTTLED tenant under global shadow_mode=True
+        sync_backend = FakeLedgerBackend(
+            hard_cap_micro_usd=50_000,
+            tenant_status="THROTTLED",
+            shadow_mode=True,
+        )
+        sync_client = MeterHoldClient(transport=sync_backend)
+        with sync_client.tranche(
+            tenant_id="pilot",
+            run_id="run-py-shadow-sync",
+            run_hard_cap_micro_usd=20_000,
+            tranche_micro_usd=10_000,
+            max_unflushed_micro_usd=100_000,
+            max_refills=1,
+        ) as tranche:
+            for idx in (1, 2):
+                res = tranche.with_step(
+                    {
+                        "model": "gpt-5.2",
+                        "est_micro_usd": 8_000,
+                        "max_output_tokens": 200,
+                        "step_fingerprint": fp,
+                        "on_loop_or_run_cap": "salvage-final-answer",
+                    },
+                    lambda view, i=idx: (
+                        self.assertEqual(view.approved_model, "gpt-5.2")
+                        or self.assertFalse(view.downgraded)
+                        or self.assertFalse(view.is_salvage_turn)
+                        or {"output": f"s-{i}", "actual_micro_usd": 8_000}
+                    ),
+                )
+                self.assertEqual(res.output, f"s-{idx}")
+
+            # 3rd identical fingerprint + over run_hard_cap + over max_refills
+            res3 = tranche.with_step(
+                {
+                    "model": "gpt-5.2",
+                    "est_micro_usd": 12_000,
+                    "max_output_tokens": 200,
+                    "step_fingerprint": fp,
+                    "on_loop_or_run_cap": "salvage-final-answer",
+                },
+                lambda view: (
+                    self.assertEqual(view.approved_model, "gpt-5.2")
+                    or self.assertFalse(view.is_salvage_turn)
+                    or {"output": "s-3", "actual_micro_usd": 12_000}
+                ),
+            )
+            self.assertEqual(res3.output, "s-3")
+
+            act = tranche.hold_action(
+                {"action": "exa.search", "est_micro_usd": 15_000, "actual_micro_usd": 10_000},
+                lambda: "action-ok",
+            )
+            self.assertEqual(act.value, "action-ok")
+
+        self.assertEqual(sync_backend.tenant_spent["pilot"], 38_000)
+        raw_summary = str(sync_backend.settles[-1]["receiptSummary"])
+        self.assertLessEqual(len(raw_summary.encode("utf-8")), 1_024)
+        summary = json.loads(raw_summary)
+        self.assertEqual(summary["kind"], "meterhold.tranche.v1")
+        self.assertEqual(summary["stepsCompleted"], 4)
+        self.assertEqual(summary["downgradedSteps"], 0)
+        self.assertFalse(summary["salvaged"])
+        self.assertTrue(summary["shadowMode"])
+        self.assertEqual(summary["shadowWouldDowngradeSteps"], 2)
+        self.assertEqual(summary["shadowWouldDenySteps"], 2)
+
+        # Async AsyncRunTranche against per-tenant SHADOW status
+        async_backend = FakeLedgerBackend(
+            hard_cap_micro_usd=20_000,
+            tenant_status="SHADOW",
+        )
+        async_client = AsyncMeterHoldClient(async_transport=async_backend.async_transport())
+        async with async_client.atranche(
+            tenant_id="pilot-async",
+            run_id="run-py-shadow-async",
+            run_hard_cap_micro_usd=10_000,
+            tranche_micro_usd=10_000,
+            max_unflushed_micro_usd=100_000,
+            max_refills=0,
+        ) as atranche:
+            for _ in range(3):
+                await atranche.with_step(
+                    {
+                        "model": "gpt-5.2",
+                        "est_micro_usd": 8_000,
+                        "max_output_tokens": 200,
+                        "step_fingerprint": fp,
+                    },
+                    lambda _v: {"output": "ok", "actual_micro_usd": 8_000},
+                )
+        async_summary = json.loads(str(async_backend.settles[-1]["receiptSummary"]))
+        self.assertTrue(async_summary["shadowMode"])
+        self.assertGreaterEqual(async_summary["shadowWouldDenySteps"], 1)
 
 
 if __name__ == "__main__":

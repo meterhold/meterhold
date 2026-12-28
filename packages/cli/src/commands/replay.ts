@@ -1,11 +1,7 @@
-import { createReadStream } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import {
-  CostCategorySchema,
   DEFAULT_RATE_CARD,
-  STEP_FINGERPRINT_PATTERN,
   applyReserve,
   applySettle,
   capMapKey,
@@ -16,9 +12,7 @@ import {
   periodOf,
   runMapKey,
   scaleLongContext,
-  sha256Hex,
   totalContextInputTokens,
-  type CostCategory,
   type EngineConfig,
   type MemoryDb,
   type RateCard,
@@ -26,8 +20,71 @@ import {
   type TenantCapSeed,
   type TokenCounts,
 } from "@meterhold/core";
+import {
+  AnthropicUsageParser,
+  GenericSpendLogParser,
+  LangfuseObservationParser,
+  LogRecordNormalizerChain,
+  OpenAiUsageParser,
+  normalizeModelId,
+  parseCsvLine,
+  parseUtcTimestamp,
+  type LogFormatParser,
+  type NormalizedRecord,
+} from "./replay-parsers.js";
+import {
+  HtmlReplayRenderer,
+  JsonReplayRenderer,
+  MarkdownReplayRenderer,
+  TextReplayRenderer,
+  escapeHtml,
+  renderReplayHtml,
+  renderReplayMarkdown,
+  type ReplayReportRenderer,
+} from "./replay-renderers.js";
+import { buildSampleReplayRecords } from "./replay-sample.js";
+import {
+  CsvRecordSource,
+  JsonArrayRecordSource,
+  JsonlRecordSource,
+  MAX_JSON_ARRAY_BYTES,
+  SampleRecordSource,
+  createFileRecordSource,
+  type ReplayRecordSource,
+  type ReplaySourceOutcome,
+} from "./replay-sources.js";
 
-const MAX_JSON_ARRAY_BYTES = 64 * 1024 * 1024;
+export {
+  AnthropicUsageParser,
+  CsvRecordSource,
+  GenericSpendLogParser,
+  HtmlReplayRenderer,
+  JsonArrayRecordSource,
+  JsonReplayRenderer,
+  JsonlRecordSource,
+  LangfuseObservationParser,
+  LogRecordNormalizerChain,
+  MAX_JSON_ARRAY_BYTES,
+  MarkdownReplayRenderer,
+  OpenAiUsageParser,
+  SampleRecordSource,
+  TextReplayRenderer,
+  buildSampleReplayRecords,
+  createFileRecordSource,
+  escapeHtml,
+  normalizeModelId,
+  parseUtcTimestamp,
+  renderReplayHtml,
+  renderReplayMarkdown,
+};
+export type {
+  LogFormatParser,
+  NormalizedRecord,
+  ReplayRecordSource,
+  ReplayReportRenderer,
+  ReplaySourceOutcome,
+};
+
 const RUN_PRUNE_INTERVAL = 10_000;
 const DEFAULT_UNIT_REVENUE_USD = 99;
 const DEFAULT_CAP_USD = 99;
@@ -87,7 +144,8 @@ export interface ReplayReport {
 }
 
 export interface ReplayOptions {
-  file: string;
+  file?: string;
+  sample?: boolean;
   unitRevenueUsd?: number;
   seatUsd?: number;
   revenueMapPath?: string;
@@ -97,31 +155,21 @@ export interface ReplayOptions {
   fallback?: string;
   softWarnPct?: number;
   json?: boolean;
+  markdown?: boolean;
+  htmlPath?: string;
+  html?: string;
   rateCard?: RateCard;
+  source?: ReplayRecordSource;
+  normalizer?: LogRecordNormalizerChain;
+  renderer?: ReplayReportRenderer;
 }
 
 export interface ReplayResult {
   exitCode: number;
   text: string;
+  htmlPath?: string;
   report?: ReplayReport;
   internalDbSizes?: { reservations: number; ledger: number; runs: number };
-}
-
-interface NormalizedRecord {
-  timestamp: Date;
-  tenantId: string;
-  model: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  reasoningTokens: number;
-  explicitMicroUsd?: number;
-  hasTokens: boolean;
-  runId?: string;
-  runHardCapMicroUsd?: number;
-  stepFingerprint?: string;
-  costCategory?: CostCategory;
 }
 
 interface TenantMonthStats {
@@ -148,22 +196,17 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
     revenueOverrides = loaded.map;
   }
 
-  let fileSize = 0;
-  try {
-    const st = await stat(options.file);
-    if (!st.isFile()) return { exitCode: 1, text: `Replay input is not a file: ${options.file}\n` };
-    fileSize = st.size;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    return { exitCode: 1, text: `Failed to read replay file ${options.file}: ${msg}\n` };
-  }
-
-  const ext = path.extname(options.file).toLowerCase();
-  if (ext === ".json" && fileSize > MAX_JSON_ARRAY_BYTES) {
-    return {
-      exitCode: 1,
-      text: `JSON array replay file exceeds 64 MB limit (${fileSize} bytes); stream .jsonl or .csv instead\n`,
-    };
+  let recordSource: ReplayRecordSource;
+  if (options.source !== undefined) {
+    recordSource = options.source;
+  } else if (options.sample === true) {
+    recordSource = new SampleRecordSource();
+  } else {
+    const created = await createFileRecordSource(validated.filePath ?? "");
+    if (!created.ok) {
+      return { exitCode: 1, text: created.error };
+    }
+    recordSource = created.source;
   }
 
   const state = createSimulationState({
@@ -174,25 +217,18 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
     rateCard,
   });
 
+  const normalizer = options.normalizer ?? new LogRecordNormalizerChain();
   try {
-    if (ext === ".csv") {
-      await streamCsvFile(options.file, rateCard, (record) => processRecord(state, record), () => {
+    const streamed = await recordSource.stream(
+      rateCard,
+      (record) => processRecord(state, record),
+      () => {
         state.skippedLines += 1;
-      });
-    } else if (ext === ".json") {
-      const ok = await processJsonArrayFile(
-        options.file,
-        rateCard,
-        (record) => processRecord(state, record),
-        () => {
-          state.skippedLines += 1;
-        },
-      );
-      if (!ok.ok) return { exitCode: 1, text: ok.error };
-    } else {
-      await streamJsonlFile(options.file, rateCard, (record) => processRecord(state, record), () => {
-        state.skippedLines += 1;
-      });
+      },
+      normalizer,
+    );
+    if (!streamed.ok) {
+      return { exitCode: 1, text: streamed.error };
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -204,11 +240,40 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
   }
 
   const report = buildReport(state, revenueOverrides);
-  const text = options.json ? JSON.stringify(report, null, 2) : formatReplayReport(report);
+
+  if (validated.htmlOutputPath !== undefined) {
+    try {
+      const htmlContent = renderReplayHtml(report);
+      const resolvedHtml = path.resolve(validated.htmlOutputPath);
+      await mkdir(path.dirname(resolvedHtml), { recursive: true });
+      await writeFile(validated.htmlOutputPath, htmlContent, "utf8");
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        exitCode: 1,
+        text: `Failed to write HTML replay report to ${validated.htmlOutputPath}: ${msg}\n`,
+      };
+    }
+  }
+
+  const renderer: ReplayReportRenderer =
+    options.renderer ??
+    (options.json
+      ? new JsonReplayRenderer()
+      : options.markdown
+        ? new MarkdownReplayRenderer()
+        : new TextReplayRenderer());
+
+  const rendered = renderer.render(report);
+  const text =
+    validated.htmlOutputPath !== undefined && renderer.format !== "json"
+      ? `${rendered}\n\nWrote HTML report: ${validated.htmlOutputPath}`
+      : rendered;
 
   return {
     exitCode: 0,
     text,
+    ...(validated.htmlOutputPath === undefined ? {} : { htmlPath: validated.htmlOutputPath }),
     report,
     internalDbSizes: {
       reservations: state.db.reservations.size,
@@ -220,6 +285,8 @@ export async function replay(options: ReplayOptions): Promise<ReplayResult> {
 
 interface ValidatedConfig {
   ok: true;
+  filePath?: string;
+  htmlOutputPath?: string;
   unitRevenueMicroUsd: number;
   capMicroUsd: number;
   softWarnPct: number;
@@ -231,6 +298,32 @@ function validateOptions(
   options: ReplayOptions,
   rateCard: RateCard,
 ): ValidatedConfig | { ok: false; error: string } {
+  const hasFile = typeof options.file === "string" && options.file.trim().length > 0;
+  const hasSample = options.sample === true;
+  if (options.source === undefined) {
+    if (hasFile && hasSample) {
+      return {
+        ok: false,
+        error: "Cannot combine a replay <file> path with --sample; pass one or the other\n",
+      };
+    }
+    if (!hasFile && !hasSample) {
+      return { ok: false, error: "replay requires a log file path or --sample\n" };
+    }
+  }
+
+  if (options.json === true && options.markdown === true) {
+    return {
+      ok: false,
+      error: "Cannot combine --json and --markdown; choose one stdout format\n",
+    };
+  }
+
+  const rawHtml = options.htmlPath ?? options.html;
+  if (rawHtml !== undefined && rawHtml.trim().length === 0) {
+    return { ok: false, error: "--html requires a non-empty output file path\n" };
+  }
+
   if (options.unitRevenueUsd !== undefined && options.seatUsd !== undefined) {
     if (!Number.isFinite(options.unitRevenueUsd) || !Number.isFinite(options.seatUsd)) {
       return { ok: false, error: "--unit-revenue-usd and --seat-usd must be finite numbers\n" };
@@ -278,8 +371,11 @@ function validateOptions(
   }
 
   const revenueMapFile = options.revenueMapPath ?? options.revenueMap;
+  const htmlOutputPath = rawHtml?.trim();
   return {
     ok: true,
+    ...(hasFile && options.file !== undefined ? { filePath: options.file } : {}),
+    ...(htmlOutputPath !== undefined ? { htmlOutputPath } : {}),
     unitRevenueMicroUsd: Math.round(unitRevenueUsd * 1_000_000),
     capMicroUsd,
     softWarnPct: Math.round(softWarnPct),
@@ -469,7 +565,6 @@ function processRecord(state: SimulationState, record: NormalizedRecord): void {
     tm.baselineCogsMicroUsd += baselineMicroUsd;
   }
 
-  // If this run already tripped a loop and completed single-shot salvage, suppress remaining retry turns
   if (record.runId !== undefined) {
     const rKey = runMapKey(record.tenantId, record.runId);
     const salvageExpiry = state.salvagedRuns.get(rKey);
@@ -498,7 +593,8 @@ function simulateKnownLlmHold(
   period: string,
   nowEpoch: number,
 ): number {
-  const runCap = record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
+  const runCap =
+    record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
   const reserveReq: ReserveRequest = {
     tenantId: record.tenantId,
     model: record.model,
@@ -557,7 +653,8 @@ function simulateSpendOnlyActionHold(
   nowEpoch: number,
   baselineMicroUsd: number,
 ): number {
-  const runCap = record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
+  const runCap =
+    record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
   const downgradedEst = downgradedSpendOnlyMicroUsd(
     baselineMicroUsd,
     record.model,
@@ -570,7 +667,9 @@ function simulateSpendOnlyActionHold(
   const shouldDowngrade =
     downgradedEst < baselineMicroUsd &&
     (existingCap?.status === "THROTTLED" ||
-      (existingCap?.status !== "FROZEN" && baselineMicroUsd > headroom && downgradedEst <= headroom));
+      (existingCap?.status !== "FROZEN" &&
+        baselineMicroUsd > headroom &&
+        downgradedEst <= headroom));
 
   const chosenEst = shouldDowngrade ? downgradedEst : baselineMicroUsd;
   const actionModel = `action:${record.model}`;
@@ -655,7 +754,8 @@ function handleLoopSalvage(
         : record.model;
 
   const cappedOutput = Math.min(record.outputTokens, 512);
-  const runCap = record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
+  const runCap =
+    record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
   const salvageReq: ReserveRequest = {
     tenantId: record.tenantId,
     model: rescueModel,
@@ -718,7 +818,8 @@ function handleActionLoopSalvage(
   state.salvagedRuns.set(rKey, nowEpoch + 86_400);
   state.clustersDetected += 1;
 
-  const runCap = record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
+  const runCap =
+    record.runHardCapMicroUsd ?? Math.max(state.capMicroUsd, UNBOUNDED_RUN_CAP_MICRO_USD);
   const salvageReq: ReserveRequest = {
     tenantId: record.tenantId,
     kind: "action",
@@ -917,150 +1018,6 @@ function computeMarginPct(revenueMicroUsd: number, cogsMicroUsd: number): number
   return Math.round(((revenueMicroUsd - cogsMicroUsd) / revenueMicroUsd) * 10_000) / 100;
 }
 
-function formatReplayReport(report: ReplayReport): string {
-  const usd = (micro: number): string => `$${(micro / 1_000_000).toFixed(2)}`;
-  const pct = (val: number | null): string => (val === null ? "N/A" : `${val.toFixed(2)}%`);
-
-  const lines = [
-    "MeterHold AI Gross-Margin & Blast-Radius Replay",
-    "===============================================",
-    `Records: ${report.totalRecords} processed | ${report.skippedLines} skipped | ${report.outOfOrderTimestamps} out-of-order | ${report.unmappedSpendRecords} unmapped spend SKUs`,
-    `Active Tenant-Months: ${report.baseline.activeTenantMonths} (Default Seat/Unit Rev: ${usd(report.config.unitRevenueMicroUsd)}, Monthly Cap: ${usd(report.config.capMicroUsd)}, Soft-Warn: ${report.config.softWarnPct}%)`,
-    "",
-    "Baseline GAAP Spend Breakdown:",
-    `  Total Spend:        ${usd(report.baseline.totalMicroUsd)}`,
-    `  Customer COGS:      ${usd(report.baseline.cogsMicroUsd)}`,
-    `  Unclassified:       ${usd(report.baseline.unclassifiedMicroUsd)}`,
-    `  Internal R&D:       ${usd(report.baseline.rndMicroUsd)} (excluded from customer gross margin)`,
-    `  Internal Eval:      ${usd(report.baseline.evalMicroUsd)} (excluded from customer gross margin)`,
-    `  Baseline Margin:    ${pct(report.baseline.grossMarginPct)} (${report.baseline.negativeMarginTenantMonths} negative-margin tenant-months)`,
-    "",
-    "Projected with MeterHold In-Account Controls:",
-    `  Protected COGS:     ${usd(report.projected.protectedCogsMicroUsd)}`,
-    `  Recoverable Margin: ${usd(report.projected.recoverableMarginMicroUsd)}`,
-    `  Projected Margin:   ${pct(report.projected.grossMarginPct)}`,
-    `  Interventions:      ${report.projected.downgradedCalls} downgraded | ${report.projected.salvagedLoops} salvaged loops | ${report.projected.suppressedRetryCalls} suppressed retries | ${report.projected.monthlyCapDenials} cap denials`,
-    "",
-    `Long-Context Cliffs (>200k): ${report.longContextCliffs.calls} calls (${usd(report.longContextCliffs.baselineMicroUsd)})`,
-    `Loop Telemetry: ${report.loops.observability} (${report.loops.clustersDetected} loop clusters)`,
-  ];
-
-  if (report.topNegativeMarginTenantMonths.length > 0) {
-    lines.push("", "Top Negative-Margin Tenant-Months:");
-    for (const row of report.topNegativeMarginTenantMonths) {
-      lines.push(
-        `  ${row.tenantId} (${row.period}): Rev ${usd(row.revenueMicroUsd)} | Baseline COGS ${usd(row.baselineCogsMicroUsd)} (${pct(row.baselineMarginPct)}) -> Projected ${usd(row.projectedCogsMicroUsd)} (${pct(row.projectedMarginPct)})`,
-      );
-    }
-  }
-
-  lines.push("", `Disclaimer: ${report.disclaimer}`);
-  return lines.join("\n");
-}
-
-async function streamJsonlFile(
-  filePath: string,
-  rateCard: RateCard,
-  onRecord: (record: NormalizedRecord) => void,
-  onSkip: () => void,
-): Promise<void> {
-  const rl = createInterface({
-    input: createReadStream(filePath, { encoding: "utf8" }),
-    crlfDelay: Infinity,
-  });
-  for await (const rawLine of rl) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed) as unknown;
-    } catch {
-      onSkip();
-      continue;
-    }
-    const normalized = normalizeLogRecord(parsed, rateCard);
-    if (!normalized) {
-      onSkip();
-      continue;
-    }
-    onRecord(normalized);
-  }
-}
-
-async function processJsonArrayFile(
-  filePath: string,
-  rateCard: RateCard,
-  onRecord: (record: NormalizedRecord) => void,
-  onSkip: () => void,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const raw = await readFile(filePath, "utf8");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return { ok: false, error: `Invalid JSON file: ${filePath}\n` };
-  }
-  const items: unknown[] = Array.isArray(parsed)
-    ? parsed
-    : isRecord(parsed) && Array.isArray(parsed.records)
-      ? parsed.records
-      : isRecord(parsed) && Array.isArray(parsed.logs)
-        ? parsed.logs
-        : [parsed];
-
-  for (const item of items) {
-    const normalized = normalizeLogRecord(item, rateCard);
-    if (!normalized) {
-      onSkip();
-      continue;
-    }
-    onRecord(normalized);
-  }
-  return { ok: true };
-}
-
-async function streamCsvFile(
-  filePath: string,
-  rateCard: RateCard,
-  onRecord: (record: NormalizedRecord) => void,
-  onSkip: () => void,
-): Promise<void> {
-  const rl = createInterface({
-    input: createReadStream(filePath, { encoding: "utf8" }),
-    crlfDelay: Infinity,
-  });
-  let headers: string[] | undefined;
-  let isFirstLine = true;
-  for await (const rawLine of rl) {
-    const line = isFirstLine ? rawLine.replace(/^\uFEFF/, "") : rawLine;
-    isFirstLine = false;
-    const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    const cols = parseCsvLine(line);
-    if (!cols) {
-      onSkip();
-      continue;
-    }
-    if (!headers) {
-      headers = cols.map((col) => col.trim());
-      continue;
-    }
-    const rowObj: Record<string, unknown> = {};
-    for (let i = 0; i < headers.length; i += 1) {
-      const key = headers[i];
-      if (key && key.length > 0) {
-        rowObj[key] = cols[i] ?? "";
-      }
-    }
-    const normalized = normalizeLogRecord(rowObj, rateCard);
-    if (!normalized) {
-      onSkip();
-      continue;
-    }
-    onRecord(normalized);
-  }
-}
-
 async function loadRevenueMap(
   filePath: string,
 ): Promise<{ ok: true; map: Map<string, number> } | { ok: false; error: string }> {
@@ -1086,7 +1043,6 @@ async function loadRevenueMap(
     const revStr = (cols[1] ?? "").trim();
     const revNum = Number(revStr);
     if (rowIndex === 1 && Number.isNaN(revNum)) {
-      // Header row such as "tenantId,monthlyRevenueUsd"
       continue;
     }
     if (tenant.length === 0 || !Number.isFinite(revNum) || revNum < 0) {
@@ -1098,366 +1054,4 @@ async function loadRevenueMap(
     map.set(tenant, Math.round(revNum * 1_000_000));
   }
   return { ok: true, map };
-}
-
-function parseCsvLine(line: string): string[] | null {
-  const result: string[] = [];
-  let current = "";
-  let inQuotes = false;
-  let i = 0;
-  while (i < line.length) {
-    const ch = line[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') {
-          current += '"';
-          i += 2;
-          continue;
-        }
-        inQuotes = false;
-        i += 1;
-        continue;
-      }
-      current += ch;
-      i += 1;
-    } else {
-      if (ch === '"' && current.length === 0) {
-        inQuotes = true;
-        i += 1;
-        continue;
-      }
-      if (ch === ",") {
-        result.push(current);
-        current = "";
-        i += 1;
-        continue;
-      }
-      if (ch === "\r") {
-        i += 1;
-        continue;
-      }
-      current += ch;
-      i += 1;
-    }
-  }
-  if (inQuotes) return null;
-  result.push(current);
-  return result;
-}
-
-function normalizeLogRecord(raw: unknown, rateCard: RateCard): NormalizedRecord | null {
-  if (!isRecord(raw)) return null;
-  const metadata = extractMetadata(raw.metadata);
-
-  const timestamp = parseUtcTimestamp(
-    raw.timestamp ?? raw.startTime ?? raw.start_time ?? raw.created_at ?? raw.time,
-  );
-  if (!timestamp) return null;
-
-  const identityObj = isRecord(raw.identity) ? raw.identity : undefined;
-  const tenantId = firstNonEmptyString([
-    raw.tenantId,
-    raw.tenant_id,
-    raw.team_id,
-    metadata.user_api_key_team_id,
-    metadata.tenantId,
-    metadata.tenant_id,
-    raw.end_user,
-    raw.user,
-    metadata.user_api_key_user_id,
-    typeof raw.identity === "string" ? raw.identity : identityObj?.arn,
-    raw.accountId,
-    raw.account_id,
-  ]);
-  if (!tenantId) return null;
-
-  const rawModel = firstNonEmptyString([raw.model, raw.modelId, raw.model_id]);
-  if (!rawModel) return null;
-  const model = normalizeModelId(rawModel, rateCard);
-
-  const inputObj = isRecord(raw.input) ? raw.input : undefined;
-  const outputObj = isRecord(raw.output) ? raw.output : undefined;
-  const detailsObj = isRecord(raw.completion_tokens_details)
-    ? raw.completion_tokens_details
-    : undefined;
-
-  const inTok = parseOptionalInt(
-    firstDefined([
-      raw.inputTokens,
-      raw.prompt_tokens,
-      raw.input_tokens,
-      inputObj?.inputTokenCount,
-    ]),
-  );
-  const outTok = parseOptionalInt(
-    firstDefined([
-      raw.outputTokens,
-      raw.completion_tokens,
-      raw.output_tokens,
-      outputObj?.outputTokenCount,
-    ]),
-  );
-  const cacheRead = parseOptionalInt(
-    firstDefined([
-      raw.cacheReadTokens,
-      raw.cache_read_input_tokens,
-      inputObj?.cacheReadInputTokenCount,
-      metadata.cache_read_input_tokens,
-    ]),
-  );
-  const cacheWrite = parseOptionalInt(
-    firstDefined([
-      raw.cacheWriteTokens,
-      raw.cache_creation_input_tokens,
-      raw.cache_write_input_tokens,
-      inputObj?.cacheWriteInputTokenCount,
-      metadata.cache_creation_input_tokens,
-    ]),
-  );
-  const reasoning = parseOptionalInt(
-    firstDefined([raw.reasoningTokens, raw.reasoning_tokens, detailsObj?.reasoning_tokens]),
-  );
-
-  if (
-    inTok === "invalid" ||
-    outTok === "invalid" ||
-    cacheRead === "invalid" ||
-    cacheWrite === "invalid" ||
-    reasoning === "invalid"
-  ) {
-    return null;
-  }
-
-  const actualMicro = parseOptionalInt(firstDefined([raw.actualMicroUsd, raw.actual_micro_usd]));
-  const spendFloat = parseOptionalFloat(firstDefined([raw.spendUsd, raw.spend_usd, raw.spend]));
-  if (actualMicro === "invalid" || spendFloat === "invalid") return null;
-
-  const explicitMicroUsd =
-    actualMicro !== undefined
-      ? actualMicro
-      : spendFloat !== undefined
-        ? Math.round(spendFloat * 1_000_000)
-        : undefined;
-
-  const hasKnownRate = lookupRate(rateCard, model) !== undefined;
-  const hasAnyTokenField =
-    inTok !== undefined ||
-    outTok !== undefined ||
-    cacheRead !== undefined ||
-    cacheWrite !== undefined ||
-    reasoning !== undefined;
-
-  if (!hasKnownRate && explicitMicroUsd === undefined) {
-    return null;
-  }
-  if (hasKnownRate && !hasAnyTokenField && explicitMicroUsd === undefined) {
-    return null;
-  }
-
-  const runId = firstNonEmptyString([
-    raw.runId,
-    raw.run_id,
-    raw.session_id,
-    metadata.runId,
-    metadata.run_id,
-    metadata.session_id,
-  ]);
-
-  const rawRunCap = parseOptionalInt(
-    firstDefined([raw.runHardCapMicroUsd, metadata.runHardCapMicroUsd]),
-  );
-  if (rawRunCap === "invalid") return null;
-
-  const rawStep = firstNonEmptyString([
-    raw.stepFingerprint,
-    raw.step_fingerprint,
-    metadata.stepFingerprint,
-    metadata.step_fingerprint,
-    metadata.tool_call_fingerprint,
-    raw.toolName,
-    metadata.tool_name,
-  ]);
-  const stepFingerprint =
-    rawStep === undefined
-      ? undefined
-      : STEP_FINGERPRINT_PATTERN.test(rawStep)
-        ? rawStep
-        : sha256Hex(rawStep).slice(0, 32);
-
-  const rawCategory = firstNonEmptyString([
-    raw.costCategory,
-    raw.cost_category,
-    metadata.costCategory,
-    metadata.cost_category,
-  ]);
-  let costCategory: CostCategory | undefined;
-  if (rawCategory !== undefined) {
-    const catParsed = CostCategorySchema.safeParse(rawCategory.toUpperCase());
-    if (catParsed.success) {
-      costCategory = catParsed.data;
-    }
-  }
-
-  return {
-    timestamp,
-    tenantId,
-    model,
-    inputTokens: inTok ?? 0,
-    outputTokens: outTok ?? 0,
-    cacheReadTokens: cacheRead ?? 0,
-    cacheWriteTokens: cacheWrite ?? 0,
-    reasoningTokens: reasoning ?? 0,
-    hasTokens: hasAnyTokenField,
-    ...(explicitMicroUsd === undefined ? {} : { explicitMicroUsd }),
-    ...(runId === undefined ? {} : { runId }),
-    ...(rawRunCap !== undefined && rawRunCap > 0 ? { runHardCapMicroUsd: rawRunCap } : {}),
-    ...(stepFingerprint === undefined ? {} : { stepFingerprint }),
-    ...(costCategory === undefined ? {} : { costCategory }),
-  };
-}
-
-function hasOwnRate(rateCard: RateCard, model: string): boolean {
-  return Object.hasOwn(rateCard, model) && rateCard[model] !== undefined;
-}
-
-export function normalizeModelId(rawModel: string, rateCard: RateCard): string {
-  const trimmed = rawModel.trim();
-  if (hasOwnRate(rateCard, trimmed)) return trimmed;
-
-  let candidate = trimmed;
-  // Strip Bedrock ARN prefix (foundation-model/... or inference-profile/...)
-  if (candidate.startsWith("arn:aws:") && candidate.includes("/")) {
-    candidate = candidate.slice(candidate.lastIndexOf("/") + 1);
-    if (hasOwnRate(rateCard, candidate)) return candidate;
-  }
-
-  // Progressively strip provider / router slash prefixes (e.g. openai/gpt-5.2, openrouter/anthropic/..., bedrock/converse/...)
-  let slashCandidate = candidate;
-  while (slashCandidate.includes("/")) {
-    slashCandidate = slashCandidate.slice(slashCandidate.indexOf("/") + 1);
-    if (slashCandidate.length === 0) break;
-    if (hasOwnRate(rateCard, slashCandidate)) return slashCandidate;
-    const nextAttempt = resolveBedrockCandidate(slashCandidate, rateCard);
-    if (nextAttempt !== undefined) return nextAttempt;
-  }
-
-  const resolved = resolveBedrockCandidate(candidate, rateCard);
-  return resolved ?? trimmed;
-}
-
-function resolveBedrockCandidate(candidate: string, rateCard: RateCard): string | undefined {
-  let current = candidate.replace(/^(?:us|eu|apac|global)\./, "");
-  if (hasOwnRate(rateCard, current)) return current;
-
-  current = current.replace(/-v\d+:\d+$/, "").replace(/:\d+$/, "");
-  if (hasOwnRate(rateCard, current)) return current;
-
-  current = current.replace(/-\d{4}-\d{2}-\d{2}$/, "").replace(/-\d{8}$/, "");
-  if (hasOwnRate(rateCard, current)) return current;
-
-  const dotIdx = current.indexOf(".");
-  if (dotIdx > 0) {
-    const withoutVendor = current.slice(dotIdx + 1);
-    if (hasOwnRate(rateCard, withoutVendor)) return withoutVendor;
-  }
-  return undefined;
-}
-
-export function parseUtcTimestamp(raw: unknown): Date | null {
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw <= 0) return null;
-    const ms = raw < 1e11 ? raw * 1000 : raw;
-    const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-    const num = Number(trimmed);
-    if (!Number.isFinite(num) || num <= 0) return null;
-    const ms = num < 1e11 ? num * 1000 : num;
-    const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-
-  let normalized = trimmed;
-  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/i.test(normalized)) {
-    normalized = normalized.replace(/^(\d{4}-\d{2}-\d{2})[T ]/i, "$1T");
-    if (!/(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(normalized)) {
-      normalized = `${normalized}Z`;
-    }
-  }
-  const d = new Date(normalized);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-function extractMetadata(raw: unknown): Record<string, unknown> {
-  if (isRecord(raw)) return raw;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (isRecord(parsed)) return parsed;
-      } catch {
-        return {};
-      }
-    }
-  }
-  return {};
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function firstDefined(values: unknown[]): unknown {
-  for (const val of values) {
-    if (val !== undefined && val !== null && val !== "") return val;
-  }
-  return undefined;
-}
-
-function firstNonEmptyString(values: unknown[]): string | undefined {
-  for (const val of values) {
-    if (typeof val === "string") {
-      const trimmed = val.trim();
-      if (trimmed.length > 0) return trimmed;
-    }
-  }
-  return undefined;
-}
-
-function parseOptionalInt(raw: unknown): number | undefined | "invalid" {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0) return "invalid";
-    return Math.round(raw);
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) return undefined;
-    const num = Number(trimmed);
-    if (!Number.isFinite(num) || num < 0) return "invalid";
-    return Math.round(num);
-  }
-  return "invalid";
-}
-
-function parseOptionalFloat(raw: unknown): number | undefined | "invalid" {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0) return "invalid";
-    return raw;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) return undefined;
-    const num = Number(trimmed);
-    if (!Number.isFinite(num) || num < 0) return "invalid";
-    return num;
-  }
-  return "invalid";
 }

@@ -1,5 +1,5 @@
 import { createMeterHold, resolveSharedKey } from "@meterhold/aws";
-import { rateCardFromJson, tenantCapsFromJson } from "@meterhold/core";
+import { rateCardFromJson, tenantCapsFromJson, type EnforcementMode } from "@meterhold/core";
 import { createHandler, type HandlerDeps } from "./handler.js";
 import type { HttpEvent, HttpResponse } from "./types.js";
 
@@ -33,6 +33,10 @@ void sharedRuntime().catch(() => {
   // The next invoke calls sharedRuntime again. A failed INIT must not stick.
 });
 
+export function resolveEnforcementMode(raw: string | undefined): EnforcementMode {
+  return raw === "shadow" ? "shadow" : "enforce";
+}
+
 async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
   const controlPlane =
     process.env.CONTROL_PLANE_EVENT_BUS_ARN || process.env.CONTROL_PLANE_EVENT_BUS_NAME || undefined;
@@ -48,6 +52,7 @@ async function loadHandler(): Promise<ReturnType<typeof createHandler>> {
     breachAlertCooldownSeconds: Number(process.env.BREACH_ALERT_COOLDOWN_SECONDS ?? "300"),
     softWarnPct: Number(process.env.SOFT_WARN_PCT ?? "80"),
     autoThrottleOnSoftWarn: process.env.AUTO_THROTTLE_ON_SOFT_WARN === "true",
+    enforcementMode: resolveEnforcementMode(process.env.ENFORCEMENT_MODE),
     ...(process.env.DEFAULT_RUN_HARD_CAP_MICRO_USD
       ? { defaultRunHardCapMicroUsd: Number(process.env.DEFAULT_RUN_HARD_CAP_MICRO_USD) }
       : {}),

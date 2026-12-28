@@ -37,13 +37,21 @@ export interface CapSuccess<T> {
 }
 
 export async function openGovernedLease(client: MeterHoldClient, request: CapRequest): Promise<LeaseView> {
+  const ctx = client.getContext();
+  const hydrated = client.hydrateReserveBody(request);
+  const fallbackModel = request.fallbackModel ?? ctx?.fallbackModel;
   try {
-    return await reservedView(client, request, false);
+    return await reservedView(client, hydrated, false);
   } catch (error) {
-    if (error instanceof MeterHoldUnavailableError) return degradedView(client, request, error);
-    if (request.onLoopOrRunCap === "salvage-final-answer" && isLoopOrRunCap(error)) {
+    if (error instanceof MeterHoldUnavailableError) return degradedView(client, hydrated, error);
+    if (hydrated.onLoopOrRunCap === "salvage-final-answer" && isLoopOrRunCap(error)) {
       try {
-        return await reservedView(client, salvageReserveBody(request, error, request.fallbackModel), true, error);
+        return await reservedView(
+          client,
+          salvageReserveBody(hydrated, error, fallbackModel),
+          true,
+          error,
+        );
       } catch (salvageError) {
         if (!(salvageError instanceof MeterHoldDeniedError) && !(salvageError instanceof MeterHoldUnavailableError)) {
           throw salvageError;
@@ -70,7 +78,7 @@ async function reservedView(
   salvage: boolean,
   denied?: { body: Record<string, unknown> },
 ): Promise<LeaseView> {
-  const reserved = await client.reserve(request);
+  const reserved = await client.reserve(request, salvage ? { skipRunScope: true } : undefined);
   const prior = denied?.body.requestedMicroUsd;
   const lease = client.openLease(
     {

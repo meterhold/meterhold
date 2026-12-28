@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -101,10 +101,11 @@ describe("meterhold dev", () => {
       expect(await status.json()).toMatchObject({ tenantId: "acme-corp" });
     } finally {
       await server.close();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it("reports v0.5.1 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
+  it("reports v0.6.0 on /health and hydrates rootRunId / maxRootRunMicroUsd from W3C baggage when trustBaggageHeaders is enabled", async () => {
     const trusted = await startDevServer({
       port: 0,
       hardCapMicroUsd: 10_000_000,
@@ -120,7 +121,7 @@ describe("meterhold dev", () => {
       expect(await health.json()).toEqual({
         ok: true,
         service: "meterhold",
-        version: "0.5.1",
+        version: "0.6.0",
       });
 
       const baggage = "meterhold-tenant=acme, meterhold-root-run=wf-root-1, meterhold-root-cap=500";
@@ -301,6 +302,101 @@ describe("meterhold dev", () => {
       expect(await res.json()).toMatchObject({ tenantStatus: "THROTTLED" });
     } finally {
       await server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports enforcementMode shadow via CLI buildDevOptions and meterhold.config.json and forwards shadowMode, shadowDecision, shadowReason, and suggestedModel", async () => {
+    const cliShadowOpts = buildDevOptions({
+      port: "0",
+      "enforcement-mode": "shadow",
+    });
+    const cliShadowServer = await startDevServer({
+      ...cliShadowOpts,
+      defaultHardCapMicroUsd: 10,
+    });
+
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-dev-shadow-"));
+    await writeFile(
+      path.join(dir, "meterhold.config.json"),
+      JSON.stringify({
+        defaultHardCapMicroUsd: 500,
+        enforcementMode: "shadow",
+      }),
+      "utf8",
+    );
+    const omittedCliOpts = buildDevOptions({ port: "0" });
+    const cfgShadowServer = await startDevServer({ ...omittedCliOpts, dir });
+    const tenantShadowServer = await startDevServer({
+      port: 0,
+      defaultHardCapMicroUsd: 10,
+    });
+
+    try {
+      // Over-cap call with no rescue fit -> 200 OK with WOULD_DENY / BUDGET_EXCEEDED
+      const wouldDenyRes = await post(cliShadowServer.port, {
+        tenantId: "acme",
+        model: "gpt-5.2-mini",
+        maxOutputTokens: 0,
+        estMicroUsd: 100,
+      });
+      expect(wouldDenyRes.status).toBe(200);
+      expect(await wouldDenyRes.json()).toMatchObject({
+        requestedModel: "gpt-5.2-mini",
+        approvedModel: "gpt-5.2-mini",
+        downgraded: false,
+        shadowMode: true,
+        shadowDecision: "WOULD_DENY",
+        shadowReason: "BUDGET_EXCEEDED",
+      });
+
+      // Seed cap then transition tenant status to "SHADOW" under default "enforce" server -> forwards tenantStatus: "SHADOW"
+      await post(tenantShadowServer.port, {
+        tenantId: "shadowed",
+        model: "gpt-5.2-mini",
+        maxOutputTokens: 0,
+        estMicroUsd: 1,
+      });
+      const seededCap = [...tenantShadowServer.repo.debugState().caps.values()][0];
+      expect(seededCap).toBeDefined();
+      if (seededCap) seededCap.status = "SHADOW";
+
+      const perTenantRes = await post(tenantShadowServer.port, {
+        tenantId: "shadowed",
+        model: "gpt-5.2-mini",
+        maxOutputTokens: 0,
+        estMicroUsd: 100,
+      });
+      expect(perTenantRes.status).toBe(200);
+      expect(await perTenantRes.json()).toMatchObject({
+        tenantStatus: "SHADOW",
+        shadowMode: true,
+        shadowDecision: "WOULD_DENY",
+        shadowReason: "BUDGET_EXCEEDED",
+      });
+
+      // Primary overflows 500 micro-USD cap in config-driven shadow mode while gpt-5.2-mini rescue fits -> WOULD_DOWNGRADE
+      const wouldDowngradeRes = await post(cfgShadowServer.port, {
+        tenantId: "acme",
+        model: "gpt-5.2",
+        maxOutputTokens: 0,
+        estimatedInputTokens: 1000,
+      });
+      expect(wouldDowngradeRes.status).toBe(200);
+      expect(await wouldDowngradeRes.json()).toMatchObject({
+        requestedModel: "gpt-5.2",
+        approvedModel: "gpt-5.2",
+        downgraded: false,
+        shadowMode: true,
+        shadowDecision: "WOULD_DOWNGRADE",
+        shadowReason: "CAP_OVERFLOW_DOWNGRADE",
+        suggestedModel: "gpt-5.2-mini",
+      });
+    } finally {
+      await cliShadowServer.close();
+      await cfgShadowServer.close();
+      await tenantShadowServer.close();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

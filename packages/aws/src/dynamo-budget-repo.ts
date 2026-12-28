@@ -1,63 +1,25 @@
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
-  DEFAULT_RATE_CARD,
-  IDENTIFIER_PATTERN,
-  PERIOD_PATTERN,
-  ReserveRequestSchema,
-  SettleRequestSchema,
-  applyRunCapDefault,
-  createRandomIdGenerator,
-  fitsBudget,
-  reservationIdFor,
-  shouldRetryAfterReclaim,
-  softWarnHeadroom,
-  type BudgetRepositoryPort,
-  type IdGeneratorPort,
-  type ReserveRequest,
-  type ReserveResult,
-  type SettleRequest,
-  type SettleResult,
-  type StatusResult,
+  DEFAULT_RATE_CARD, IDENTIFIER_PATTERN, PERIOD_PATTERN, ReserveRequestSchema, SettleRequestSchema,
+  applyRunCapDefault, createRandomIdGenerator, fitsBudget, isShadowActive, reservationIdFor,
+  shouldRetryAfterReclaim, softWarnHeadroom,
+  type BudgetRepositoryPort, type IdGeneratorPort, type ReserveRequest, type ReserveResult,
+  type SettleRequest, type SettleResult, type StatusResult,
 } from "@meterhold/core";
 import { META_SK, capSk, reservationPk, runPk, tenantPk } from "./keys.js";
 import {
-  buildReserveTransact,
-  buildSettleTransact,
-  dropFailedSettleClauses,
-  reserveTransactLayout,
-  seedDeniedCap,
-  settleClauseIndices,
-  transactWithRetry,
+  buildReserveTransact, buildSettleTransact, dropFailedSettleClauses, reserveTransactLayout,
+  seedDeniedCap, settleClauseIndices, transactWithRetry,
 } from "./repo/clauses.js";
 import { dedupeLoss, gateDedupe, type DedupeDeps } from "./repo/dedupe.js";
 import { expireReservationById, reclaimExpired } from "./repo/reclaim.js";
+import { executeShadowReserve, type ShadowReserveDeps } from "./repo/shadow.js";
 import {
-  actualOf,
-  blockedCapResult,
-  budgetDeniedResult,
-  buildEngine,
-  duplicateResult,
-  fingerprintOf,
-  inFlightConflictResult,
-  internal,
-  isRootRunCancellation,
-  num,
-  preventedOf,
-  quoteModel,
-  quotePrimary,
-  receiptFrom,
-  reservedResult,
-  resolveLoopWindow,
-  runDeniedResult,
-  settledResult,
-  statusFromCapItem,
-  str,
-  suggestFallback,
-  validation,
-  type DynamoBudgetOptions,
-  type Engine,
-  type Item,
-  type PreventedBreakdown,
+  actualOf, blockedCapResult, budgetDeniedResult, buildEngine, duplicateResult, fingerprintOf,
+  inFlightConflictResult, internal, isRootRunCancellation, num, preventedOf, quoteModel, quotePrimary,
+  receiptFrom, reservedResult, resolveLoopWindow, runDeniedResult, settledResult, statusFromCapItem,
+  str, suggestFallback, tenantStatusOf, validation,
+  type DynamoBudgetOptions, type Engine, type Item, type PreventedBreakdown,
 } from "./repo/types.js";
 import { WarnProbeCache, maybeBreach } from "./repo/warn-cache.js";
 
@@ -125,6 +87,18 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     };
   }
 
+  private shadowDeps(ctx: Engine): ShadowReserveDeps {
+    return {
+      doc: this.options.doc,
+      tableName: this.options.tableName,
+      sleep: this.sleep,
+      warnCache: this.warnCache,
+      dedupeDeps: this.dedupeDeps(ctx),
+      getItem: (pk, sk) => this.getItem(pk, sk),
+      resolveDuplicate: (id, fp, tenant, cap, res) => this.resolveDuplicate(id, fp, tenant, cap, res),
+    };
+  }
+
   private async reservePrepared(
     prepared: ReserveRequest,
     retried: boolean,
@@ -148,9 +122,21 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const reservationId = prepared.idempotencyKey
       ? reservationIdFor(prepared.tenantId, prepared.idempotencyKey)
       : this.ids.newReservationId();
+    const shadowBase = { prepared, ctx, reservationId, fingerprint, primary, retried };
 
-    const loop = await resolveLoopWindow((pk, sk) => this.getItem(pk, sk), prepared, ctx, reusedWindow);
-    if (!loop.ok) return loop.result;
+    if (isShadowActive(ctx.enforcementMode)) {
+      return executeShadowReserve(this.shadowDeps(ctx), shadowBase);
+    }
+
+    const loop = await resolveLoopWindow((pk, sk) => this.getItem(pk, sk), prepared, ctx, reservationId, reusedWindow);
+    if (!loop.ok) {
+      return "duplicate" in loop
+        ? this.resolveDuplicate(reservationId, fingerprint, prepared.tenantId, undefined, loop.duplicate)
+        : loop.result;
+    }
+    if ("shadow" in loop) {
+      return executeShadowReserve(this.shadowDeps(ctx), { ...shadowBase, knownCap: loop.cap, knownRun: loop.run });
+    }
 
     const initialRescue =
       prepared.kind === "action" ? null : suggestFallback(prepared.model, ctx, undefined);
@@ -158,6 +144,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       initialRescue === null || initialRescue === prepared.model
         ? await this.getItem(tenantPk(prepared.tenantId), capSk(ctx.period))
         : undefined;
+    if (preReadCap && isShadowActive(ctx.enforcementMode, tenantStatusOf(preReadCap))) {
+      return executeShadowReserve(this.shadowDeps(ctx), { ...shadowBase, knownCap: preReadCap });
+    }
     const rescue =
       prepared.kind === "action"
         ? null
@@ -169,36 +158,17 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     const warnAt = ctx.seedCap > 0 ? softWarnHeadroom(ctx.seedCap, ctx.softWarnPct) : undefined;
     const layout = reserveTransactLayout(prepared);
     const primaryWrite = buildReserveTransact(this.options.tableName, {
-      ctx,
-      prepared,
-      reservationId,
-      fingerprint,
-      approvedModel: prepared.model,
-      est: primary,
-      allowThrottled,
-      window: loop.window,
-      warnAt,
+      ctx, prepared, reservationId, fingerprint, approvedModel: prepared.model, est: primary,
+      allowThrottled, window: loop.window, warnAt,
     });
     const primaryResult = await transactWithRetry(this.options.doc, this.sleep, primaryWrite, 0, layout);
     const loss = await dedupeLoss(deps, prepared, ctx, primaryResult, primaryWrite.TransactItems?.length ?? 0);
     if (loss) return loss;
     if (primaryResult.ok) {
-      const warn = await this.warnCache.maybeSoftWarn(
-        this.options.doc,
-        this.options.tableName,
-        prepared.tenantId,
-        ctx,
-        primary,
-      );
+      const warn = await this.warnCache.maybeSoftWarn(this.options.doc, this.options.tableName, prepared.tenantId, ctx, primary);
       return reservedResult({
-        prepared,
-        ctx,
-        reservationId,
-        approvedModel: prepared.model,
-        est: primary,
-        idempotent: false,
-        events: warn.events,
-        tenantStatus: warn.throttled ? "THROTTLED" : tenantStatus,
+        prepared, ctx, reservationId, approvedModel: prepared.model, est: primary, idempotent: false,
+        events: warn.events, tenantStatus: warn.throttled ? "THROTTLED" : tenantStatus,
       });
     }
     if (primaryResult.kind === "idempotency") {
@@ -218,7 +188,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       const isRoot = isRootRunCancellation(prepared, primaryResult.reasons, layout);
       return this.runDenied(prepared, primary, isRoot ? "root_run" : "run");
     }
-    return this.fallbackOrDeny(prepared, ctx, reservationId, fingerprint, primary, loop.window, warnAt);
+    return this.fallbackOrDeny(prepared, ctx, reservationId, fingerprint, primary, loop.window, warnAt, retried);
   }
 
   private async fallbackOrDeny(
@@ -229,20 +199,17 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     primary: number,
     window: string[] | undefined,
     warnAt: number | undefined,
+    retried: boolean,
   ): Promise<ReserveResult> {
     const cap = await this.getItem(tenantPk(prepared.tenantId), capSk(ctx.period));
+    if (cap && isShadowActive(ctx.enforcementMode, tenantStatusOf(cap))) {
+      return executeShadowReserve(this.shadowDeps(ctx), {
+        prepared, ctx, reservationId, fingerprint, primary, retried, reclaimedAlready: true, knownCap: cap,
+      });
+    }
     const blocked = blockedCapResult(prepared, ctx, cap);
     if (blocked) return blocked;
-    const downgraded = await this.writeFallback({
-      prepared,
-      ctx,
-      cap,
-      reservationId,
-      fingerprint,
-      primary,
-      window,
-      warnAt,
-    });
+    const downgraded = await this.writeFallback({ prepared, ctx, cap, reservationId, fingerprint, primary, window, warnAt });
     if (downgraded) return downgraded;
     if (!cap && ctx.seedCap > 0) {
       await seedDeniedCap(this.options.doc, this.options.tableName, prepared.tenantId, ctx);
@@ -279,42 +246,17 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
 
     const layout = reserveTransactLayout(prepared);
     const fallbackWrite = buildReserveTransact(this.options.tableName, {
-      ctx,
-      prepared,
-      reservationId,
-      fingerprint,
-      approvedModel: targetModel,
-      est: targetEst,
-      allowThrottled: true,
-      window,
-      warnAt,
+      ctx, prepared, reservationId, fingerprint, approvedModel: targetModel, est: targetEst,
+      allowThrottled: true, window, warnAt,
     });
     const fallbackResult = await transactWithRetry(this.options.doc, this.sleep, fallbackWrite, 0, layout);
-    const loss = await dedupeLoss(
-      this.dedupeDeps(ctx),
-      prepared,
-      ctx,
-      fallbackResult,
-      fallbackWrite.TransactItems?.length ?? 0,
-    );
+    const loss = await dedupeLoss(this.dedupeDeps(ctx), prepared, ctx, fallbackResult, fallbackWrite.TransactItems?.length ?? 0);
     if (loss) return loss;
     if (fallbackResult.ok) {
-      const warn = await this.warnCache.maybeSoftWarn(
-        this.options.doc,
-        this.options.tableName,
-        prepared.tenantId,
-        ctx,
-        targetEst,
-      );
+      const warn = await this.warnCache.maybeSoftWarn(this.options.doc, this.options.tableName, prepared.tenantId, ctx, targetEst);
       return reservedResult({
-        prepared,
-        ctx,
-        reservationId,
-        approvedModel: targetModel,
-        est: targetEst,
-        idempotent: false,
-        events: warn.events,
-        tenantStatus: warn.throttled ? "THROTTLED" : tenantStatus,
+        prepared, ctx, reservationId, approvedModel: targetModel, est: targetEst, idempotent: false,
+        events: warn.events, tenantStatus: warn.throttled ? "THROTTLED" : tenantStatus,
       });
     }
     if (fallbackResult.kind === "idempotency") {
@@ -333,8 +275,9 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     fingerprint: string,
     tenantId: string,
     knownCap?: Item,
+    knownReservation?: Item,
   ): Promise<ReserveResult> {
-    const item = await this.getItem(reservationPk(reservationId), META_SK);
+    const item = knownReservation ?? (await this.getItem(reservationPk(reservationId), META_SK));
     const period = str(item ?? {}, "period");
     const matchedCap =
       knownCap !== undefined && period !== undefined && str(knownCap, "period") === period
@@ -407,14 +350,14 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
     replay: boolean,
   ): Promise<true | SettleResult> {
     const base = { tableName: this.options.tableName, item, request, actual, settledAt, nowEpoch, prevented };
-    let nextRun = includeRun;
+    const droppedRuns = new Set<string>();
     let nextDedupe = str(item, "dedupeKey") !== undefined;
-    for (let step = 0; step < 3; step += 1) {
-      const indices = settleClauseIndices(item, nextRun, nextDedupe);
+    for (let step = 0; step < 4; step += 1) {
+      const indices = settleClauseIndices(item, includeRun, nextDedupe, droppedRuns);
       const outcome = await transactWithRetry(
         this.options.doc,
         this.sleep,
-        buildSettleTransact({ ...base, includeRun: nextRun, includeDedupe: nextDedupe }),
+        buildSettleTransact({ ...base, includeRun, excludedRunIds: droppedRuns, includeDedupe: nextDedupe }),
       );
       if (outcome.ok) return true;
       if (!replay && outcome.reasons?.[0]?.Code === "ConditionalCheckFailed") {
@@ -422,7 +365,7 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
       }
       const dropped = dropFailedSettleClauses(outcome.reasons, indices);
       if (!dropped) break;
-      if (dropped.dropRun) nextRun = false;
+      for (const id of dropped.dropRunIds) droppedRuns.add(id);
       if (dropped.dropDedupe) nextDedupe = false;
     }
     return {
@@ -435,12 +378,8 @@ export class DynamoBudgetRepository implements BudgetRepositoryPort {
 
   private async getItem(pk: string, sk: string): Promise<Item | undefined> {
     const result = await this.options.doc.send(
-      new GetCommand({
-        TableName: this.options.tableName,
-        Key: { PK: pk, SK: sk },
-        ConsistentRead: true,
-      }),
+      new GetCommand({ TableName: this.options.tableName, Key: { PK: pk, SK: sk }, ConsistentRead: true }),
     );
-    return result.Item;
+    return result?.Item;
   }
 }

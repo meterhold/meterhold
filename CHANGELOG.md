@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.0] — 2026-12-27
+
+> **Upgrade notes (`v0.5.1` → `v0.6.0`):**
+> - **Zero DynamoDB schema or GSI migrations:** `v0.6.0` runs on existing `v0.5.1` DynamoDB tables with zero table or GSI updates. Newly settled `TX#` `LEDGER` items persist optional `preventedMicroUsd` when `> 0`, while `meterhold export-ledger` safely treats pre-`v0.6.0` rows without `preventedMicroUsd` as `0`.
+> - **Shadow / Observe-Only Mode (`enforcement_mode = "enforce"` default):** `infra/terraform` and `terraform-aws-meterhold` add `enforcement_mode` (`"enforce" | "shadow"`, defaulting to `"enforce"`) wired to Lambda `ENFORCEMENT_MODE`, preserving 100% existing enforcement behavior unless explicitly switched to `"shadow"` or per-tenant `"SHADOW"` state.
+> - **Opt-in CloudWatch Ops Alarms (`enable_ops_alarms = false` default):** Both Terraform modules add `enable_ops_alarms` (`default = false`) provisioning 6 log metric filters and 3 alarms (`treat_missing_data = "notBreaching"`) only when opted in, keeping the `~$0/mo` idle baseline intact.
+
+### Added
+- **Shadow / Observe-Only Rollout Mode (`@meterhold/core`, `@meterhold/aws`, `@meterhold/lambda-api`, SDKs, CLI, Terraform):**
+  - Added single-source `classifyShadowVerdict` / `isShadowActive` domain policy (`packages/core/src/domain/shadow-policy.ts`), `ENFORCEMENT_MODE="shadow"` + per-tenant `SHADOW` governance status (`meterhold set-state` / `meterhold set-cap --state SHADOW` / MCP `meterhold_set_tenant_state`), and counterfactual telemetry (`shadowMode`, `shadowDecision`, `shadowReason`, `suggestedModel`, `wouldBlockMicroUsd`, `shadowDeniedCount`, `shadowDowngradedCount`) across `openapi.yaml` (`0.6.0`), `/v1/reserve`, `/v1/tenants/{id}/status`, and structured Lambda logs (`shadow_would_deny`, `shadow_would_downgrade`).
+  - Preserved exact integer ledger accounting (`spent + reserved + headroom === hardCap` via unbounded negative headroom), non-mutating soft-warn alerts during shadow rollout (`ACTIVE` stays `ACTIVE` for clean Day-8 cutover), strict paid-action dedupe (`DEDUPED_REPLAY` / `409 IN_FLIGHT_CONFLICT`), and client-side `RunTranche` local shadow parity across TypeScript and Python.
+- **CFO GAAP Ledger Export (`meterhold export-ledger`), Live State Cutover (`meterhold set-state`), CloudWatch Ops Alarms & AWS CDK Blueprint:**
+  - Added zero-`Scan` paginated `meterhold export-ledger` (`--format json|csv`, `--category COGS|R_AND_D|EVAL|UNCLASSIFIED`) with `CAP#<period>` reconciliation, RFC 4180 CSV escaping, and spreadsheet formula-injection neutralization.
+  - Added symmetric `alarms.tf` (`enable_ops_alarms`, 6 CloudWatch Logs metric filters + 3 `notBreaching` CloudWatch alarms) across `infra/terraform` and `terraform-aws-meterhold`, plus a single-page TypeScript & Python AWS CDK v2 blueprint (`docs/guides/aws-cdk-blueprint.md`).
+- **Zero-Dependency Framework & OpenTelemetry Glue (`@meterhold/sdk/node`, `@meterhold/sdk/ai`, Python ASGI/Agents/OTel):**
+  - Added Dependency-Inverted `MeterHoldContextProvider` (`NullContextProvider` in Edge-safe root `@meterhold/sdk`), encapsulated `AsyncLocalContextProvider` + `createMeterHoldMiddleware` / `withRequestContext` in `@meterhold/sdk/node`, and structural OpenTelemetry span helpers (`recordReserveAttributes`, `recordSettlementAttributes`).
+  - Added frozen immutable `MeterHoldContext`, pure-ASGI `MeterHoldAsgiMiddleware` (`__slots__`, zero FastAPI/Starlette imports), Adapter-backed & `inspect.signature`-preserving `@guard_agent_step` (LangGraph / OpenAI Agents SDK compatible), and `record_reserve_attributes` / `record_settlement_attributes` in Python `meterhold` (`dependencies = []`).
+- **Modular Executive `npx meterhold replay` Reports & Reproducible Proof Benchmarks:**
+  - Decomposed `meterhold replay` into Chain-of-Responsibility parsers (`OpenAiUsageParser` with OpenAI-only inclusive cached-token subtraction, `LangfuseObservationParser`, `AnthropicUsageParser`, `GenericSpendLogParser`), streaming `ReplayRecordSource` (`--sample` built-in 5-tenant B2B dataset), and Strategy renderers (`--html <out.html>` offline executive report with inline SVG charts + `@media print`, `--markdown`, `--json`, text).
+  - Added reproducible `benchmarks/burst-overshoot.mjs` (20-way concurrent burst vs. naive async counter) and `benchmarks/tranche-amortization.mjs` (30-step agent workflow HTTP amortization with micro-USD ledger parity).
+
+### Fixed
+- **TypeScript `MeterHoldClient.holdAction` Post-Callback Exception Safety:** Isolated `await fn()` in its own `try/catch` so `CANCELLED` / `FAILED_RETRYABLE` (`$0`) is sent strictly when `fn()` throws, retrying `settle(COMPLETED)` once on `MeterHoldUnavailableError` and never cancelling a completed paid action on settlement transport failure (100% parity with Python `client.py`).
+- **Vercel AI `@meterhold/sdk/ai` Ambient `tenantId` Hydration:** Fixed `mergeRequest` in `packages/sdk/src/ai/middleware.ts` so omitted `tenantId` stays `undefined` rather than `""` and hydrates seamlessly from `@meterhold/sdk/node` ambient context while rejecting cross-tenant conflicts with `400 VALIDATION_ERROR`.
+- **Granular Run/Root-Run Settlement Fallback, Shared Reclaim Helper & Input Validation:** Isolated `runId` vs. `rootRunId` cancellation slots in `dropFailedSettleClauses` and `isRootRunCancellation`, extracted shared `expireReservationTransact` in `reclaim.ts`, enforced strict `--state` validation on `set-cap`/`set-state` and integer/model validation on `meterhold_simulate_hold`, and hardened Terraform `lambda.tf` with `s3_key` null-gating, `trimspace(...)` preconditions, and atomic `"$ZIP_PATH.tmp"` download + `mv -f`.
+
+---
+
 ## [0.5.1] — 2026-12-27
 
 > **Upgrade notes (`v0.5.0` → `v0.5.1`):**

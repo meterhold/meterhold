@@ -1,4 +1,11 @@
-import type { BudgetRepositoryPort, DomainEvent, EventBusPort, SettlementReceipt } from "@meterhold/core";
+import type {
+  BudgetRepositoryPort,
+  DomainEvent,
+  EventBusPort,
+  SettlementReceipt,
+  ShadowDecision,
+  ShadowReason,
+} from "@meterhold/core";
 
 export type InProcessResult<T> =
   | { ok: true; value: T }
@@ -12,7 +19,11 @@ export interface InProcessReserveValue {
   approvedModel: string;
   estMicroUsd: number;
   downgraded: boolean;
-  tenantStatus?: "ACTIVE" | "THROTTLED";
+  tenantStatus?: "ACTIVE" | "THROTTLED" | "SHADOW";
+  shadowMode?: boolean;
+  shadowDecision?: ShadowDecision;
+  shadowReason?: ShadowReason;
+  suggestedModel?: string;
   expiresAt: string;
   idempotent: boolean;
   decision?: "DEDUPED_REPLAY";
@@ -62,6 +73,10 @@ export function inProcessTransport(
           estMicroUsd: result.estMicroUsd,
           downgraded: result.downgraded,
           ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
+          ...(result.shadowMode === undefined ? {} : { shadowMode: result.shadowMode }),
+          ...(result.shadowDecision === undefined ? {} : { shadowDecision: result.shadowDecision }),
+          ...(result.shadowReason === undefined ? {} : { shadowReason: result.shadowReason }),
+          ...(result.suggestedModel === undefined ? {} : { suggestedModel: result.suggestedModel }),
           expiresAt: result.expiresAt,
           idempotent: result.idempotent,
           ...(result.decision === undefined ? {} : { decision: result.decision }),

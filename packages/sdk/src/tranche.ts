@@ -46,6 +46,7 @@ export interface TrancheConfig {
   maxRootRunMicroUsd?: number;
   costCategory?: CostCategory;
   fallbackModel?: string;
+  shadowMode?: boolean;
   rateCard?: SdkRateCard;
   clock?: () => number;
 }
@@ -55,6 +56,9 @@ export interface TrancheSummaryV1 {
   stepsCompleted: number;
   downgradedSteps: number;
   salvaged: boolean;
+  shadowMode?: boolean;
+  shadowWouldDenySteps?: number;
+  shadowWouldDowngradeSteps?: number;
   models: Record<
     string,
     { calls: number; inputTokens: number; outputTokens: number; microUsd: number }
@@ -151,7 +155,10 @@ export class RunTranche implements AsyncDisposable {
   readonly #models: TrancheSummaryV1["models"] = {};
 
   #recentFingerprints: string[] = [];
-  #tenantStatus: "ACTIVE" | "THROTTLED" | undefined;
+  #tenantStatus: "ACTIVE" | "THROTTLED" | "SHADOW" | undefined;
+  #shadowMode = false;
+  #shadowWouldDenySteps = 0;
+  #shadowWouldDowngradeSteps = 0;
   #latestPeriod = "";
   #latestExpiresAt = new Date(0).toISOString();
   #subSequence = 0;
@@ -197,6 +204,7 @@ export class RunTranche implements AsyncDisposable {
         : Math.ceil(0.5 * this.#trancheMicroUsd);
     this.#ageFlushThresholdMs = AGE_FLUSH_RATIO * this.#leaseTtlSeconds * 1_000;
     this.#latestPeriod = periodFromMs(this.#clock());
+    this.#shadowMode = config.shadowMode === true;
   }
 
   async withStep<T>(
@@ -317,6 +325,7 @@ export class RunTranche implements AsyncDisposable {
               estMicroUsd: view.estMicroUsd,
               downgraded: view.downgraded,
               ...(this.#tenantStatus === undefined ? {} : { tenantStatus: this.#tenantStatus }),
+              ...(this.#shadowMode ? { shadowMode: true } : {}),
               expiresAt: view.expiresAt,
               idempotent: false,
             },
@@ -419,6 +428,13 @@ export class RunTranche implements AsyncDisposable {
       stepsCompleted: this.#stepsCompleted,
       downgradedSteps: this.#downgradedSteps,
       salvaged: this.#salvaged,
+      ...(this.#shadowMode ? { shadowMode: true } : {}),
+      ...(this.#shadowWouldDenySteps > 0
+        ? { shadowWouldDenySteps: this.#shadowWouldDenySteps }
+        : {}),
+      ...(this.#shadowWouldDowngradeSteps > 0
+        ? { shadowWouldDowngradeSteps: this.#shadowWouldDowngradeSteps }
+        : {}),
       models,
     };
   }
@@ -537,6 +553,7 @@ export class RunTranche implements AsyncDisposable {
         ? request.model
         : `action:${actionName}`;
 
+    let loopDetected = false;
     if (loopApplies(request.stepFingerprint)) {
       const verdict = evaluateTrancheLoop(
         this.#recentFingerprints,
@@ -544,21 +561,38 @@ export class RunTranche implements AsyncDisposable {
         request.maxIdenticalStepRepeats ?? 3,
       );
       if (verdict.detected) {
-        throw new MeterHoldDeniedError("LOOP_DETECTED", 429, {
-          error: "LOOP_DETECTED",
-          pattern: verdict.pattern,
-          tenantId: this.#config.tenantId,
-          runId: this.#config.runId,
-          suggestedRescueModel: null,
-        });
+        if (!this.#shadowMode) {
+          throw new MeterHoldDeniedError("LOOP_DETECTED", 429, {
+            error: "LOOP_DETECTED",
+            pattern: verdict.pattern,
+            tenantId: this.#config.tenantId,
+            runId: this.#config.runId,
+            suggestedRescueModel: null,
+          });
+        }
+        loopDetected = true;
       }
     }
 
-    if (estMicroUsd > this.#remainingLocalRunHeadroom()) {
+    const exceedsLocalRunHeadroom = estMicroUsd > this.#remainingLocalRunHeadroom();
+    const needsOverLimitRefill = this.#wouldExceedMaxRefills(estMicroUsd);
+
+    if (!this.#shadowMode && exceedsLocalRunHeadroom && this.#hasOpenedInitialBlock) {
       throw this.#runBudgetExceededError(estMicroUsd);
     }
 
+    const wasShadowBeforeBlock = this.#shadowMode;
     await this.#ensureOpenBlockCapacity(estMicroUsd, true);
+
+    if (this.#shadowMode) {
+      if (
+        loopDetected ||
+        exceedsLocalRunHeadroom ||
+        (wasShadowBeforeBlock && needsOverLimitRefill)
+      ) {
+        this.#shadowWouldDenySteps += 1;
+      }
+    }
 
     if (loopApplies(request.stepFingerprint)) {
       this.#recentFingerprints = appendFingerprint(
@@ -617,7 +651,9 @@ export class RunTranche implements AsyncDisposable {
       fallback === undefined ? undefined : quoteSdkModelTokens(tokens, fallback.entry);
 
     const suggestedRescueModel = fallback?.model ?? null;
+    const primaryHold = Math.max(1, primaryEstMicroUsd);
 
+    let loopDetected = false;
     if (loopApplies(request.stepFingerprint)) {
       const verdict = evaluateTrancheLoop(
         this.#recentFingerprints,
@@ -625,29 +661,90 @@ export class RunTranche implements AsyncDisposable {
         request.maxIdenticalStepRepeats ?? 3,
       );
       if (verdict.detected) {
-        const loopError = new MeterHoldDeniedError("LOOP_DETECTED", 429, {
-          error: "LOOP_DETECTED",
-          pattern: verdict.pattern,
-          tenantId: this.#config.tenantId,
-          runId: this.#config.runId,
-          suggestedRescueModel,
-        });
-        return this.#routeLlmLoopOrRunCapDenial(
-          request,
-          allowInlineSalvage,
-          requestedModel,
-          primaryEntry,
-          fallback,
-          tokens,
-          loopError,
-        );
+        if (!this.#shadowMode) {
+          const loopError = new MeterHoldDeniedError("LOOP_DETECTED", 429, {
+            error: "LOOP_DETECTED",
+            pattern: verdict.pattern,
+            tenantId: this.#config.tenantId,
+            runId: this.#config.runId,
+            suggestedRescueModel,
+          });
+          return this.#routeLlmLoopOrRunCapDenial(
+            request,
+            allowInlineSalvage,
+            requestedModel,
+            primaryEntry,
+            fallback,
+            tokens,
+            loopError,
+          );
+        }
+        loopDetected = true;
       }
     }
 
     const remainingRunHeadroom = this.#remainingLocalRunHeadroom();
+
+    if (this.#shadowMode) {
+      const needsOverLimitRefill = this.#wouldExceedMaxRefills(primaryHold);
+      const fallbackFitsHeadroom =
+        fallback !== undefined &&
+        fallbackEstMicroUsd !== undefined &&
+        Math.max(1, fallbackEstMicroUsd) <= remainingRunHeadroom;
+      const fallbackNeedsOverLimitRefill =
+        fallback !== undefined &&
+        fallbackEstMicroUsd !== undefined &&
+        this.#wouldExceedMaxRefills(Math.max(1, fallbackEstMicroUsd));
+
+      await this.#ensureOpenBlockCapacity(primaryHold, true);
+
+      if (loopDetected) {
+        this.#shadowWouldDenySteps += 1;
+      } else if (primaryHold > remainingRunHeadroom) {
+        if (fallbackFitsHeadroom && !fallbackNeedsOverLimitRefill) {
+          this.#shadowWouldDowngradeSteps += 1;
+        } else {
+          this.#shadowWouldDenySteps += 1;
+        }
+      } else if (needsOverLimitRefill) {
+        this.#shadowWouldDenySteps += 1;
+      } else if (
+        this.#tenantStatus === "THROTTLED" &&
+        fallback !== undefined &&
+        fallbackEstMicroUsd !== undefined
+      ) {
+        if (!fallbackFitsHeadroom || fallbackNeedsOverLimitRefill) {
+          this.#shadowWouldDenySteps += 1;
+        } else {
+          this.#shadowWouldDowngradeSteps += 1;
+        }
+      }
+
+      if (loopApplies(request.stepFingerprint)) {
+        this.#recentFingerprints = appendFingerprint(
+          this.#recentFingerprints,
+          request.stepFingerprint,
+        );
+      }
+
+      return this.#registerSubLease({
+        kind: "llm",
+        requestedModel,
+        approvedModel: requestedModel,
+        estMicroUsd: primaryEstMicroUsd,
+        scopedHoldMicroUsd: primaryHold,
+        unscopedHoldMicroUsd: 0,
+        usesUnscopedCapacity: false,
+        downgraded: false,
+        isSalvageTurn: false,
+      });
+    }
+
     let approvedModel = requestedModel;
     let estMicroUsd = primaryEstMicroUsd;
     let downgraded = false;
+    let tentativeHeadroomDowngrade = false;
+    let tentativeInitialRunOverflow = false;
 
     if (
       this.#tenantStatus === "THROTTLED" &&
@@ -658,7 +755,7 @@ export class RunTranche implements AsyncDisposable {
       estMicroUsd = fallbackEstMicroUsd;
       downgraded = true;
     } else if (
-      Math.max(1, primaryEstMicroUsd) > remainingRunHeadroom &&
+      primaryHold > remainingRunHeadroom &&
       fallback !== undefined &&
       fallbackEstMicroUsd !== undefined &&
       Math.max(1, fallbackEstMicroUsd) <= remainingRunHeadroom
@@ -666,21 +763,25 @@ export class RunTranche implements AsyncDisposable {
       approvedModel = fallback.model;
       estMicroUsd = fallbackEstMicroUsd;
       downgraded = true;
+      tentativeHeadroomDowngrade = true;
     }
 
     const effectiveHoldMicroUsd = Math.max(1, estMicroUsd);
 
     if (effectiveHoldMicroUsd > remainingRunHeadroom) {
-      const runError = this.#runBudgetExceededError(effectiveHoldMicroUsd, suggestedRescueModel);
-      return this.#routeLlmLoopOrRunCapDenial(
-        request,
-        allowInlineSalvage,
-        requestedModel,
-        primaryEntry,
-        fallback,
-        tokens,
-        runError,
-      );
+      if (this.#hasOpenedInitialBlock) {
+        const runError = this.#runBudgetExceededError(effectiveHoldMicroUsd, suggestedRescueModel);
+        return this.#routeLlmLoopOrRunCapDenial(
+          request,
+          allowInlineSalvage,
+          requestedModel,
+          primaryEntry,
+          fallback,
+          tokens,
+          runError,
+        );
+      }
+      tentativeInitialRunOverflow = true;
     }
 
     try {
@@ -703,13 +804,31 @@ export class RunTranche implements AsyncDisposable {
       throw capacityError;
     }
 
-    // Re-check THROTTLED right after the initial/refill block response updates #tenantStatus.
-    if (
+    // If the initial block response activated shadow mode, undo any tentative downgrade and count counterfactuals!
+    if (this.#shadowMode) {
+      if (tentativeInitialRunOverflow) {
+        this.#shadowWouldDenySteps += 1;
+      } else if (
+        tentativeHeadroomDowngrade ||
+        (this.#tenantStatus === "THROTTLED" &&
+          fallback !== undefined &&
+          fallbackEstMicroUsd !== undefined)
+      ) {
+        this.#shadowWouldDowngradeSteps += 1;
+      }
+      if (downgraded) {
+        approvedModel = requestedModel;
+        estMicroUsd = primaryEstMicroUsd;
+        downgraded = false;
+        await this.#ensureOpenBlockCapacity(primaryHold, true);
+      }
+    } else if (
       !downgraded &&
       this.#tenantStatus === "THROTTLED" &&
       fallback !== undefined &&
       fallbackEstMicroUsd !== undefined
     ) {
+      // Re-check THROTTLED right after the initial/refill block response updates #tenantStatus.
       const effectiveFallbackHold = Math.max(1, fallbackEstMicroUsd);
       if (effectiveFallbackHold > remainingRunHeadroom) {
         const runError = this.#runBudgetExceededError(effectiveFallbackHold, suggestedRescueModel);
@@ -1145,6 +1264,19 @@ export class RunTranche implements AsyncDisposable {
     return subReceipt;
   }
 
+  #wouldExceedMaxRefills(requiredEstMicroUsd: number): boolean {
+    const effectiveRequired = Math.max(1, requiredEstMicroUsd);
+    const netOpenAvailable = this.#netOpenAvailable(true);
+    if (this.#hasUnsettledBlock(true) && netOpenAvailable >= effectiveRequired) {
+      return false;
+    }
+    return (
+      this.#hasOpenedInitialBlock &&
+      this.#ageReplacementCredits === 0 &&
+      this.#refillsUsed >= this.#maxRefills
+    );
+  }
+
   async #ensureOpenBlockCapacity(
     requiredEstMicroUsd: number,
     includeRunScope: boolean,
@@ -1158,6 +1290,7 @@ export class RunTranche implements AsyncDisposable {
     const neededDelta = Math.max(1, effectiveRequired - netOpenAvailable);
     const isInitialBlock = !this.#hasOpenedInitialBlock;
     if (
+      !this.#shadowMode &&
       !isInitialBlock &&
       this.#ageReplacementCredits === 0 &&
       this.#refillsUsed >= this.#maxRefills
@@ -1178,15 +1311,21 @@ export class RunTranche implements AsyncDisposable {
     if (includeRunScope) {
       const backendRunHeadroom = this.#backendRunHeadroom();
       if (backendRunHeadroom < neededDelta) {
-        throw this.#runBudgetExceededError(neededDelta);
+        if (!this.#shadowMode && !isInitialBlock) {
+          throw this.#runBudgetExceededError(neededDelta);
+        }
+      } else {
+        blockMicroUsd = Math.min(blockMicroUsd, backendRunHeadroom);
       }
-      blockMicroUsd = Math.min(blockMicroUsd, backendRunHeadroom);
       if (this.#config.rootRunId !== undefined && this.#maxRootRunMicroUsd !== undefined) {
         const backendRootHeadroom = this.#backendRootRunHeadroom();
         if (backendRootHeadroom < neededDelta) {
-          throw this.#rootRunBudgetExceededError(neededDelta);
+          if (!this.#shadowMode && !isInitialBlock) {
+            throw this.#rootRunBudgetExceededError(neededDelta);
+          }
+        } else {
+          blockMicroUsd = Math.min(blockMicroUsd, backendRootHeadroom);
         }
-        blockMicroUsd = Math.min(blockMicroUsd, backendRootHeadroom);
       }
     }
 
@@ -1227,6 +1366,9 @@ export class RunTranche implements AsyncDisposable {
     if (reserved.tenantStatus !== undefined) {
       this.#tenantStatus = reserved.tenantStatus;
     }
+    if (reserved.shadowMode === true || reserved.tenantStatus === "SHADOW") {
+      this.#shadowMode = true;
+    }
     if (reserved.period.length > 0) {
       this.#latestPeriod = reserved.period;
     }
@@ -1250,7 +1392,7 @@ export class RunTranche implements AsyncDisposable {
     stepNeededMicroUsd: number,
   ): Promise<ReserveResponse> {
     try {
-      return await this.#client.reserve(body);
+      return await this.#client.reserve(body, { skipRunScope: true });
     } catch (error) {
       if (
         error instanceof MeterHoldDeniedError &&
@@ -1263,10 +1405,13 @@ export class RunTranche implements AsyncDisposable {
           remaining >= stepNeededMicroUsd &&
           remaining < blockMicroUsd
         ) {
-          return await this.#client.reserve({
-            ...body,
-            estMicroUsd: remaining,
-          });
+          return await this.#client.reserve(
+            {
+              ...body,
+              estMicroUsd: remaining,
+            },
+            { skipRunScope: true },
+          );
         }
       }
       throw error;
@@ -1639,6 +1784,12 @@ function validateTrancheConfig(config: TrancheConfig): void {
     throw new MeterHoldDeniedError("VALIDATION_ERROR", 400, {
       error: "VALIDATION_ERROR",
       message: "rootRunId must be non-empty and maxRootRunMicroUsd must be positive",
+    });
+  }
+  if (config.shadowMode !== undefined && typeof config.shadowMode !== "boolean") {
+    throw new MeterHoldDeniedError("VALIDATION_ERROR", 400, {
+      error: "VALIDATION_ERROR",
+      message: "shadowMode must be a boolean",
     });
   }
 }

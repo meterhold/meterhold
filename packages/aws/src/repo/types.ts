@@ -9,6 +9,7 @@ import {
   estimatedLoopSavingsMicroUsd,
   evaluateLoop,
   fallbackSavingsMicroUsd,
+  isShadowActive,
   lookupRate,
   loopApplies,
   periodOf,
@@ -19,6 +20,7 @@ import {
   type ClockPort,
   type CostCategory,
   type DomainEvent,
+  type EnforcementMode,
   type IdGeneratorPort,
   type RateCard,
   type ReserveRequest,
@@ -27,13 +29,15 @@ import {
   type SettleRequest,
   type SettleResult,
   type SettlementReceipt,
+  type ShadowDecision,
+  type ShadowReason,
   type StatusResult,
   type TenantCapSeed,
   type TenantStatus,
   type TokenCounts,
 } from "@meterhold/core";
-import { onlyIndexFailed, type CancellationReason, type ReserveSlotLayout } from "../cancellation-reasons.js";
-import { META_SK, runPk } from "../keys.js";
+import { type CancellationReason, type ReserveSlotLayout } from "../cancellation-reasons.js";
+import { META_SK, capSk, reservationPk, runPk, tenantPk } from "../keys.js";
 
 export type Item = Record<string, unknown>;
 
@@ -48,6 +52,7 @@ export interface DynamoBudgetOptions {
   breachAlertCooldownSeconds?: number;
   softWarnPct?: number;
   autoThrottleOnSoftWarn?: boolean;
+  enforcementMode?: EnforcementMode;
   defaultRunHardCapMicroUsd?: number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -62,6 +67,7 @@ export interface Engine {
   cooldown: number;
   softWarnPct: number;
   autoThrottleOnSoftWarn?: boolean;
+  enforcementMode: EnforcementMode;
 }
 
 export interface ReserveWrite {
@@ -90,6 +96,7 @@ export interface SettleWrite {
   settledAt: string;
   nowEpoch: number;
   includeRun: boolean;
+  excludedRunIds?: ReadonlySet<string>;
   includeDedupe?: boolean;
   prevented: PreventedBreakdown;
 }
@@ -122,14 +129,36 @@ export function costCategoryOf(item: Item): CostCategory | undefined {
 
 export function tenantStatusOf(item: Item): TenantStatus {
   const raw = str(item, "status");
-  if (raw === "THROTTLED" || raw === "FROZEN") return raw;
+  if (raw === "THROTTLED" || raw === "FROZEN" || raw === "SHADOW") return raw;
   return "ACTIVE";
 }
 
 export function activeTenantStatus(item: Item | undefined): ReserveSuccess["tenantStatus"] {
   const raw = item ? str(item, "status") : undefined;
   if (raw === "THROTTLED") return "THROTTLED";
+  if (raw === "SHADOW") return "SHADOW";
   if (raw === "ACTIVE") return "ACTIVE";
+  return undefined;
+}
+
+export function shadowDecisionOf(item: Item): ShadowDecision | undefined {
+  const raw = str(item, "shadowDecision");
+  if (raw === "WOULD_DENY" || raw === "WOULD_DOWNGRADE") return raw;
+  return undefined;
+}
+
+export function shadowReasonOf(item: Item): ShadowReason | undefined {
+  const raw = str(item, "shadowReason");
+  if (
+    raw === "BUDGET_EXCEEDED" ||
+    raw === "RUN_BUDGET_EXCEEDED" ||
+    raw === "LOOP_DETECTED" ||
+    raw === "TENANT_FROZEN" ||
+    raw === "THROTTLED_DOWNGRADE" ||
+    raw === "CAP_OVERFLOW_DOWNGRADE"
+  ) {
+    return raw;
+  }
   return undefined;
 }
 
@@ -153,15 +182,23 @@ export function buildEngine(options: DynamoBudgetOptions, tenantId: string): Eng
     cooldown: options.breachAlertCooldownSeconds ?? 300,
     softWarnPct: options.softWarnPct ?? 80,
     autoThrottleOnSoftWarn: options.autoThrottleOnSoftWarn === true,
+    enforcementMode: options.enforcementMode === "shadow" ? "shadow" : "enforce",
   };
 }
+
+export type LoopResolution =
+  | { ok: true; window?: string[] }
+  | { ok: true; shadow: true; cap: Item; run?: Item }
+  | { ok: false; duplicate: Item }
+  | { ok: false; result: ReserveResult };
 
 export async function resolveLoopWindow(
   getItem: (pk: string, sk: string) => Promise<Item | undefined>,
   prepared: ReserveRequest,
   ctx: Engine,
+  reservationId?: string,
   reusedWindow?: string[],
-): Promise<{ ok: true; window?: string[] } | { ok: false; result: ReserveResult }> {
+): Promise<LoopResolution> {
   if (reusedWindow !== undefined) return { ok: true, window: reusedWindow };
   if (!loopApplies(prepared.stepFingerprint) || !prepared.runId) return { ok: true };
   const run = await getItem(runPk(prepared.tenantId, prepared.runId), META_SK);
@@ -169,6 +206,14 @@ export async function resolveLoopWindow(
   const verdict = evaluateLoop(recent, prepared.stepFingerprint, prepared.maxIdenticalStepRepeats);
   if (!verdict.detected) {
     return { ok: true, window: appendFingerprint(recent, prepared.stepFingerprint) };
+  }
+  if (prepared.idempotencyKey !== undefined && reservationId !== undefined) {
+    const existingRes = await getItem(reservationPk(reservationId), META_SK);
+    if (existingRes) return { ok: false, duplicate: existingRes };
+  }
+  const cap = await getItem(tenantPk(prepared.tenantId), capSk(ctx.period));
+  if (cap && isShadowActive(ctx.enforcementMode, tenantStatusOf(cap))) {
+    return { ok: true, shadow: true, cap, run };
   }
   return {
     ok: false,
@@ -181,7 +226,7 @@ export async function resolveLoopWindow(
         pattern: verdict.pattern,
         tenantId: prepared.tenantId,
         runId: prepared.runId,
-        suggestedRescueModel: suggestFallback(prepared.model, ctx, undefined),
+        suggestedRescueModel: suggestFallback(prepared.model, ctx, str(cap ?? {}, "fallbackModel")),
       },
       events: [],
     },
@@ -213,9 +258,24 @@ export function isRootRunCancellation(
     return false;
   }
   const hasRun = prepared.runId !== undefined && prepared.runHardCapMicroUsd !== undefined;
+  const runIndex = layout !== undefined ? layout.runIndex : hasRun ? 2 : undefined;
   const rootIndex = layout !== undefined ? layout.rootIndex : hasRun ? 3 : 2;
-  if (rootIndex === undefined) return false;
-  return onlyIndexFailed(reasons, rootIndex);
+  const dedupeIndex =
+    layout !== undefined
+      ? layout.dedupeIndex
+      : prepared.dedupeKey !== undefined && rootIndex !== undefined
+        ? rootIndex + 1
+        : undefined;
+  if (rootIndex === undefined || !reasons || reasons.length <= rootIndex) return false;
+  if (reasons[rootIndex]?.Code !== "ConditionalCheckFailed") return false;
+  if (runIndex !== undefined && reasons[runIndex]?.Code === "ConditionalCheckFailed") return false;
+  return reasons.every(
+    (reason, position) =>
+      position === rootIndex ||
+      position === dedupeIndex ||
+      reason.Code === "None" ||
+      reason.Code === undefined,
+  );
 }
 
 export function inFlightConflictResult(retryAfterMs = 100): ReserveResult {
@@ -250,6 +310,9 @@ export function statusFromCapItem(tenantId: string, period: string, item: Item):
   const prevented = num(item, "preventedMicroUsd");
   const blockedBurst = num(item, "blockedBurstMicroUsd");
   const deniedRequests = num(item, "deniedRequestsCount");
+  const wouldBlock = num(item, "wouldBlockMicroUsd");
+  const shadowDenied = num(item, "shadowDeniedCount");
+  const shadowDowngraded = num(item, "shadowDowngradedCount");
   const cogs = num(item, "cogsSpentMicroUsd");
   const rnd = num(item, "rndSpentMicroUsd");
   const evalSpent = num(item, "evalSpentMicroUsd");
@@ -269,6 +332,9 @@ export function statusFromCapItem(tenantId: string, period: string, item: Item):
       ...(prevented === undefined ? {} : { preventedMicroUsd: prevented }),
       ...(blockedBurst === undefined ? {} : { blockedBurstMicroUsd: blockedBurst }),
       ...(deniedRequests === undefined ? {} : { deniedRequestsCount: deniedRequests }),
+      ...(wouldBlock === undefined ? {} : { wouldBlockMicroUsd: wouldBlock }),
+      ...(shadowDenied === undefined ? {} : { shadowDeniedCount: shadowDenied }),
+      ...(shadowDowngraded === undefined ? {} : { shadowDowngradedCount: shadowDowngraded }),
       ...(cogs === undefined ? {} : { cogsSpentMicroUsd: cogs }),
       ...(rnd === undefined ? {} : { rndSpentMicroUsd: rnd }),
       ...(evalSpent === undefined ? {} : { evalSpentMicroUsd: evalSpent }),
@@ -285,7 +351,11 @@ export function reservedResult(input: {
   est: number;
   idempotent: boolean;
   events: DomainEvent[];
-  tenantStatus: "ACTIVE" | "THROTTLED";
+  tenantStatus?: "ACTIVE" | "THROTTLED" | "SHADOW";
+  shadowMode?: boolean;
+  shadowDecision?: ShadowDecision;
+  shadowReason?: ShadowReason;
+  suggestedModel?: string;
 }): ReserveResult {
   const leaseSeconds =
     input.prepared.reservationLeaseTtlSeconds ?? DEFAULT_RESERVATION_LEASE_TTL_SECONDS;
@@ -299,7 +369,11 @@ export function reservedResult(input: {
     approvedModel: input.approvedModel,
     estMicroUsd: input.est,
     downgraded: input.approvedModel !== input.prepared.model,
-    tenantStatus: input.tenantStatus,
+    ...(input.tenantStatus === undefined ? {} : { tenantStatus: input.tenantStatus }),
+    ...(input.shadowMode === true ? { shadowMode: true } : {}),
+    ...(input.shadowDecision === undefined ? {} : { shadowDecision: input.shadowDecision }),
+    ...(input.shadowReason === undefined ? {} : { shadowReason: input.shadowReason }),
+    ...(input.suggestedModel === undefined ? {} : { suggestedModel: input.suggestedModel }),
     expiresAt: new Date((input.ctx.nowEpoch + leaseSeconds) * 1000).toISOString(),
     idempotent: input.idempotent,
     events: input.events,
@@ -321,6 +395,10 @@ export function duplicateResult(
     const requested = str(item, "requestedModel") ?? "";
     const expires = num(item, "expiresAtEpoch") ?? 0;
     const tenantStatus = activeTenantStatus(cap);
+    const shadowMode = bool(item, "shadowMode") === true;
+    const shadowDecision = shadowDecisionOf(item);
+    const shadowReason = shadowReasonOf(item);
+    const suggestedModel = str(item, "suggestedModel");
     return {
       ok: true,
       httpStatus: 200,
@@ -332,6 +410,10 @@ export function duplicateResult(
       estMicroUsd: est,
       downgraded: approved !== requested,
       ...(tenantStatus === undefined ? {} : { tenantStatus }),
+      ...(shadowMode ? { shadowMode: true } : {}),
+      ...(shadowDecision === undefined ? {} : { shadowDecision }),
+      ...(shadowReason === undefined ? {} : { shadowReason }),
+      ...(suggestedModel === undefined ? {} : { suggestedModel }),
       expiresAt: new Date(expires * 1000).toISOString(),
       idempotent: true,
       events: [],

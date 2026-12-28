@@ -72,11 +72,12 @@ export function meterholdMiddleware(
 
 function mergeRequest(defaults: Partial<CapRequest>, params: LanguageModelMiddlewareParams): CapRequest {
   const meterhold = params.providerOptions?.meterhold;
+  const tenantId = meterhold?.tenantId ?? defaults.tenantId;
   return {
-    tenantId: meterhold?.tenantId ?? defaults.tenantId ?? "",
     model: meterhold?.model ?? defaults.model ?? "",
     ...defaults,
     ...meterhold,
+    ...(tenantId === undefined ? {} : { tenantId }),
   };
 }
 

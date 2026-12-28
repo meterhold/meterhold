@@ -256,4 +256,73 @@ describe("inProcessTransport", () => {
     });
     await expect(bus.publish(sampleEvent)).resolves.toBeUndefined();
   });
+
+  it("forwards shadowMode, shadowDecision, shadowReason, suggestedModel, and SHADOW tenantStatus", async () => {
+    let seq = 0;
+    const repo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 50,
+      rateCard: pair,
+      enforcementMode: "enforce",
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: {
+        newReservationId: () => {
+          seq += 1;
+          return `res_inproc_sh_${seq}`;
+        },
+      },
+    });
+    repo.debugState().caps.set(capMapKey("pilot", "2026-12"), {
+      tenantId: "pilot",
+      period: "2026-12",
+      hardCapMicroUsd: 50,
+      spentMicroUsd: 35,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 15,
+      status: "SHADOW",
+      softWarnPct: 80,
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    });
+
+    const transport = inProcessTransport(repo);
+
+    // 1. Cap overflow where cheap (10) fits remaining 15 -> WOULD_DOWNGRADE + suggestedModel
+    const wouldDowngrade = await transport.reserve({
+      tenantId: "pilot",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+    });
+    expect(wouldDowngrade.ok).toBe(true);
+    if (!wouldDowngrade.ok) return;
+    expect(wouldDowngrade.value).toMatchObject({
+      reservationId: "res_inproc_sh_1",
+      tenantId: "pilot",
+      requestedModel: "flagship",
+      approvedModel: "flagship",
+      estMicroUsd: 100,
+      downgraded: false,
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DOWNGRADE",
+      shadowReason: "CAP_OVERFLOW_DOWNGRADE",
+      suggestedModel: "cheap",
+    });
+
+    // 2. Over cap where neither flagship nor cheap fits -> WOULD_DENY / BUDGET_EXCEEDED
+    const wouldDeny = await transport.reserve({
+      tenantId: "pilot",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+    });
+    expect(wouldDeny.ok).toBe(true);
+    if (!wouldDeny.ok) return;
+    expect(wouldDeny.value).toMatchObject({
+      reservationId: "res_inproc_sh_2",
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DENY",
+      shadowReason: "BUDGET_EXCEEDED",
+    });
+  });
 });

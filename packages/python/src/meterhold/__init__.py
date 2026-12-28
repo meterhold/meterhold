@@ -6,7 +6,12 @@ from ._default_rate_card import DEFAULT_RATE_CARD, RATE_CARD_AS_OF
 from ._http_pool import HttpResponse, KeepAliveHttpPool
 from .baggage import MeterHoldBaggage, format_meterhold_baggage, parse_meterhold_baggage
 from .client import AsyncMeterHoldClient, MeterHoldClient, salvage_reserve_body
-from .context import get_meterhold_context, meterhold_context
+from .context import (
+    MeterHoldContext,
+    get_meterhold_context,
+    get_typed_meterhold_context,
+    meterhold_context,
+)
 from .errors import (
     MeterHoldConfigError,
     MeterHoldDeniedError,
@@ -16,12 +21,16 @@ from .errors import (
 )
 from .hash_step import hash_step
 from .integrations import (
+    MeterHoldAsgiMiddleware,
+    get_current_lease_view,
+    guard_agent_step,
     wrap_anthropic,
     wrap_async_anthropic,
     wrap_async_openai,
     wrap_bedrock,
     wrap_openai,
 )
+from .otel import record_reserve_attributes, record_settlement_attributes
 from .lease import (
     AsyncReservationLease,
     ReservationLease,
@@ -60,13 +69,15 @@ from .types import (
     LoopPolicy,
     ReserveResponse,
     SettlementReceipt,
+    ShadowDecision,
+    ShadowReason,
     TenantStatusLiteral,
     TenantStatusResponse,
     UnavailablePolicy,
     Usage,
 )
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "ALLOWED_CONTAINER_CREDENTIAL_HOSTS",
@@ -87,9 +98,11 @@ __all__ = [
     "KeepAliveHttpPool",
     "LeaseView",
     "LoopPolicy",
+    "MeterHoldAsgiMiddleware",
     "MeterHoldBaggage",
     "MeterHoldClient",
     "MeterHoldConfigError",
+    "MeterHoldContext",
     "MeterHoldDeniedError",
     "MeterHoldError",
     "MeterHoldUnavailableError",
@@ -97,6 +110,8 @@ __all__ = [
     "ReserveResponse",
     "RunTranche",
     "SettlementReceipt",
+    "ShadowDecision",
+    "ShadowReason",
     "TenantStatusLiteral",
     "TenantStatusResponse",
     "TrancheConfig",
@@ -109,12 +124,17 @@ __all__ = [
     "estimate_tokens",
     "estimate_tokens_from_text",
     "format_meterhold_baggage",
+    "get_current_lease_view",
     "get_meterhold_context",
+    "get_typed_meterhold_context",
+    "guard_agent_step",
     "hash_step",
     "infer_aws_endpoint_target",
     "is_loop_or_run_cap",
     "meterhold_context",
     "parse_meterhold_baggage",
+    "record_reserve_attributes",
+    "record_settlement_attributes",
     "resolve_aws_credentials_provider",
     "salvage_reserve_body",
     "serialize_tranche_summary",
