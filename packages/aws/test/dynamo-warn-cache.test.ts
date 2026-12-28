@@ -139,6 +139,7 @@ describe("soft-warn probe cache", () => {
       cooldown: 300,
       softWarnPct: 80,
       autoThrottleOnSoftWarn: false,
+      enforcementMode: "enforce" as const,
     };
 
     for (let i = 0; i < 10_005; i += 1) {
@@ -189,12 +190,12 @@ describe("soft-warn probe cache", () => {
     expect(throttledRes.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
 
     const warnUpdate = throttleMock.commandCalls(UpdateCommand)[0]?.args[0]?.input;
-    expect(warnUpdate?.ConditionExpression).toContain("#status <> :frozen");
+    expect(warnUpdate?.ConditionExpression).toContain("#status = :active");
     expect(warnUpdate?.UpdateExpression).toBe("SET lastWarnAlertEpoch = :now, #status = :throttled");
     expect(warnUpdate?.ExpressionAttributeNames).toEqual({ "#status": "status" });
     expect(warnUpdate?.ExpressionAttributeValues).toMatchObject({
       ":throttled": "THROTTLED",
-      ":frozen": "FROZEN",
+      ":active": "ACTIVE",
     });
 
     // When autoThrottleOnSoftWarn is false, omits #status completely and keeps tenantStatus ACTIVE
@@ -227,5 +228,97 @@ describe("soft-warn probe cache", () => {
     expect(offUpdate?.UpdateExpression).toBe("SET lastWarnAlertEpoch = :now");
     expect(offUpdate?.ConditionExpression).not.toContain("#status");
     expect(offUpdate?.ExpressionAttributeNames).toBeUndefined();
+  });
+
+  it("maybeSoftWarn never mutates CAP.status in global shadow mode or on per-tenant SHADOW caps, while still emitting BudgetThresholdReached", async () => {
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const shadowMock = mockClient(doc);
+    shadowMock.on(TransactWriteCommand).resolves({});
+    shadowMock.on(UpdateCommand).resolves({
+      Attributes: {
+        hardCapMicroUsd: 1_000,
+        spentMicroUsd: 800,
+        reservedMicroUsd: 20,
+        softWarnPct: 80,
+        status: "ACTIVE",
+      },
+    });
+
+    const globalShadowRepo = new DynamoBudgetRepository({
+      doc,
+      tableName: "caps",
+      clock: { now: () => now },
+      ids: { newReservationId: () => "res_global_shadow_warn" },
+      rateCard: pair,
+      defaultHardCapMicroUsd: 1_000,
+      autoThrottleOnSoftWarn: true,
+      enforcementMode: "shadow",
+      sleep: async () => undefined,
+    });
+
+    const globalRes = await globalShadowRepo.reserve({ ...reserve, tenantId: "global-shadow-warn" });
+    expect(globalRes.ok).toBe(true);
+    if (!globalRes.ok) return;
+    expect(globalRes.shadowMode).toBe(true);
+    expect(globalRes.tenantStatus).toBe("ACTIVE");
+    expect(globalRes.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+
+    const globalWarnInput = shadowMock.commandCalls(UpdateCommand)[0]?.args[0]?.input;
+    expect(globalWarnInput?.UpdateExpression).toBe("SET lastWarnAlertEpoch = :now");
+    expect(globalWarnInput?.ConditionExpression).not.toContain("#status");
+    expect(globalWarnInput?.ExpressionAttributeNames).toBeUndefined();
+
+    // Direct enforce-mode fallback when ALL_OLD reveals Item.status === "SHADOW" lacking lastWarnAlertEpoch
+    shadowMock.reset();
+    let updateCalls = 0;
+    shadowMock.on(UpdateCommand).callsFake((input) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        expect(input.ConditionExpression).toContain("#status = :active");
+        throw failedWith({
+          status: "SHADOW",
+          headroomMicroUsd: 150,
+          softWarnHeadroomMicroUsd: 200,
+          hardCapMicroUsd: 1_000,
+          spentMicroUsd: 800,
+          reservedMicroUsd: 50,
+          softWarnPct: 80,
+        });
+      }
+      expect(input.UpdateExpression).toBe("SET lastWarnAlertEpoch = :now");
+      expect(input.ExpressionAttributeNames).toBeUndefined();
+      return {
+        Attributes: {
+          status: "SHADOW",
+          hardCapMicroUsd: 1_000,
+          spentMicroUsd: 800,
+          reservedMicroUsd: 50,
+          softWarnPct: 80,
+        },
+      };
+    });
+
+    const cache = new WarnProbeCache();
+    const enforceCtx = {
+      now,
+      period: "2026-12",
+      nowEpoch: Math.floor(now.getTime() / 1000),
+      rateCard: pair,
+      seedCap: 1_000,
+      cooldown: 300,
+      softWarnPct: 80,
+      autoThrottleOnSoftWarn: true,
+      enforcementMode: "enforce" as const,
+    };
+    const fallbackWarn = await cache.maybeSoftWarn(
+      doc,
+      "caps",
+      "per-tenant-shadow",
+      enforceCtx,
+      10,
+    );
+    expect(updateCalls).toBe(2);
+    expect(fallbackWarn.throttled).toBe(false);
+    expect(fallbackWarn.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
   });
 });

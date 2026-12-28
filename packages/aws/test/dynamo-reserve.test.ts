@@ -5,6 +5,7 @@ import { DEFAULT_RATE_CARD, epochSeconds, requestFingerprint } from "@meterhold/
 import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DynamoBudgetRepository } from "../src/dynamo-budget-repo.js";
+import { isRootRunCancellation } from "../src/repo/types.js";
 import { canceled, conditional, harness, pair } from "./support.js";
 
 const raw = {
@@ -768,6 +769,753 @@ describe("DynamoBudgetRepository reserve", () => {
     if (!persistentConflict.ok) {
       expect(persistentConflict.httpStatus).toBe(409);
       expect(persistentConflict.error).toBe("IN_FLIGHT_CONFLICT");
+    }
+  });
+
+  it("isRootRunCancellation returns true when rootIndex and dedupeIndex fail simultaneously without runIndex failing", () => {
+    const withBothRunsAndDedupe = {
+      tenantId: "acme",
+      model: "action:stripe.charge",
+      kind: "action" as const,
+      actionName: "stripe.charge",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      maxIdenticalStepRepeats: 3,
+      estMicroUsd: 50,
+      runId: "child-1",
+      runHardCapMicroUsd: 500,
+      rootRunId: "root-1",
+      maxRootRunMicroUsd: 100,
+      dedupeKey: "dk_1",
+    };
+    const fullLayout = { runIndex: 2, rootIndex: 3, dedupeIndex: 4 };
+
+    expect(
+      isRootRunCancellation(
+        withBothRunsAndDedupe,
+        [
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "ConditionalCheckFailed" },
+        ],
+        fullLayout,
+      ),
+    ).toBe(true);
+
+    expect(
+      isRootRunCancellation(
+        withBothRunsAndDedupe,
+        [
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "ConditionalCheckFailed" },
+        ],
+        fullLayout,
+      ),
+    ).toBe(false);
+
+    expect(
+      isRootRunCancellation(
+        withBothRunsAndDedupe,
+        [
+          { Code: "ConditionalCheckFailed" },
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "None" },
+        ],
+        fullLayout,
+      ),
+    ).toBe(false);
+
+    const rootAndDedupeOnly = {
+      tenantId: "acme",
+      model: "action:stripe.charge",
+      kind: "action" as const,
+      actionName: "stripe.charge",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      maxIdenticalStepRepeats: 3,
+      estMicroUsd: 50,
+      rootRunId: "root-1",
+      maxRootRunMicroUsd: 100,
+      dedupeKey: "dk_1",
+    };
+    expect(
+      isRootRunCancellation(
+        rootAndDedupeOnly,
+        [
+          { Code: "None" },
+          { Code: "None" },
+          { Code: "ConditionalCheckFailed" },
+          { Code: "ConditionalCheckFailed" },
+        ],
+        { rootIndex: 2, dedupeIndex: 3 },
+      ),
+    ).toBe(true);
+  });
+
+  it("shadow mode (global and per-tenant SHADOW) delegates to core classifyShadowVerdict, returns shadowMode: true, admits over-cap/frozen/run-cap/loop/downgrade requests with negative-headroom write, preserves paid-action dedupe, replays shadow metadata on idempotency, and enforces immediately on cutover", async () => {
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const liveMock = mockClient(doc);
+    let currentNow = new Date("2026-12-17T00:00:00.000Z");
+    let idSeq = 0;
+
+    const makeRepo = (extra: Partial<ConstructorParameters<typeof DynamoBudgetRepository>[0]>) =>
+      new DynamoBudgetRepository({
+        doc,
+        tableName: "caps",
+        clock: { now: () => currentNow },
+        ids: {
+          newReservationId: () => {
+            idSeq += 1;
+            return `res_sh_${idSeq}`;
+          },
+        },
+        rateCard: pair,
+        defaultHardCapMicroUsd: 100,
+        softWarnPct: 80,
+        autoThrottleOnSoftWarn: true,
+        sleep: async () => undefined,
+        ...extra,
+      });
+
+    const store = new Map<string, Record<string, unknown>>();
+    const keyOf = (key: Record<string, unknown> | undefined): string =>
+      `${String(key?.PK ?? "")}::${String(key?.SK ?? "")}`;
+
+    const applyCapUpdate = (
+      prev: Record<string, unknown>,
+      upd: string,
+      vals: Record<string, unknown>,
+    ): Record<string, unknown> => {
+      const hard = Number(prev.hardCapMicroUsd ?? vals[":seedCap"] ?? 100);
+      let reserved = Number(prev.reservedMicroUsd ?? 0);
+      let spent = Number(prev.spentMicroUsd ?? 0);
+      let headroom = Number(prev.headroomMicroUsd ?? hard);
+      let wouldBlock = prev.wouldBlockMicroUsd === undefined ? undefined : Number(prev.wouldBlockMicroUsd);
+      let shadowDenied = prev.shadowDeniedCount === undefined ? undefined : Number(prev.shadowDeniedCount);
+      let shadowDowngraded =
+        prev.shadowDowngradedCount === undefined ? undefined : Number(prev.shadowDowngradedCount);
+      let prevented = prev.preventedMicroUsd === undefined ? undefined : Number(prev.preventedMicroUsd);
+
+      if (upd.includes("reservedMicroUsd = reservedMicroUsd - :est")) {
+        reserved -= Number(vals[":est"] ?? 0);
+      } else if (upd.includes("reservedMicroUsd") && upd.includes("+ :est")) {
+        reserved += Number(vals[":est"] ?? 0);
+      }
+      if (upd.includes("spentMicroUsd = spentMicroUsd + :actual")) {
+        spent += Number(vals[":actual"] ?? 0);
+      }
+      if (upd.includes("headroomMicroUsd = headroomMicroUsd + :refund")) {
+        headroom += Number(vals[":refund"] ?? 0);
+      } else if (upd.includes("headroomMicroUsd = headroomMicroUsd + :est")) {
+        headroom += Number(vals[":est"] ?? 0);
+      } else if (upd.includes("headroomMicroUsd = headroomMicroUsd - :actual")) {
+        headroom -= Number(vals[":actual"] ?? 0);
+      } else if (upd.includes("headroomMicroUsd") && upd.includes("- :est")) {
+        headroom -= Number(vals[":est"] ?? 0);
+      }
+      if (upd.includes("wouldBlockMicroUsd")) {
+        wouldBlock = (wouldBlock ?? 0) + Number(vals[":est"] ?? 0);
+      }
+      if (upd.includes("shadowDeniedCount")) {
+        shadowDenied = (shadowDenied ?? 0) + Number(vals[":one"] ?? 1);
+      }
+      if (upd.includes("shadowDowngradedCount")) {
+        shadowDowngraded = (shadowDowngraded ?? 0) + Number(vals[":one"] ?? 1);
+      }
+      if (upd.includes("preventedMicroUsd")) {
+        prevented = (prevented ?? 0) + Number(vals[":inc"] ?? vals[":prevented"] ?? 0);
+      }
+      const next: Record<string, unknown> = {
+        ...prev,
+        hardCapMicroUsd: hard,
+        spentMicroUsd: spent,
+        reservedMicroUsd: reserved,
+        headroomMicroUsd: headroom,
+        status: (prev.status as string | undefined) ?? (vals[":active"] as string | undefined) ?? "ACTIVE",
+        softWarnPct: Number(prev.softWarnPct ?? vals[":softWarn"] ?? 80),
+        ...(prev.softWarnHeadroomMicroUsd !== undefined || vals[":warnAt"] !== undefined
+          ? { softWarnHeadroomMicroUsd: Number(prev.softWarnHeadroomMicroUsd ?? vals[":warnAt"]) }
+          : {}),
+        ...(wouldBlock === undefined ? {} : { wouldBlockMicroUsd: wouldBlock }),
+        ...(shadowDenied === undefined ? {} : { shadowDeniedCount: shadowDenied }),
+        ...(shadowDowngraded === undefined ? {} : { shadowDowngradedCount: shadowDowngraded }),
+        ...(prevented === undefined ? {} : { preventedMicroUsd: prevented }),
+      };
+      return next;
+    };
+
+    liveMock.on(GetCommand).callsFake((input) => {
+      const found = store.get(keyOf(input.Key));
+      return found ? { Item: { ...found } } : {};
+    });
+
+    liveMock.on(QueryCommand).callsFake((input) => {
+      const gsiPk = input.ExpressionAttributeValues?.[":pk"];
+      const nowEpochVal = Number(input.ExpressionAttributeValues?.[":now"] ?? 0);
+      const matches: Record<string, unknown>[] = [];
+      for (const item of store.values()) {
+        if (item.GSI1PK === gsiPk && typeof item.GSI1SK === "number" && item.GSI1SK <= nowEpochVal) {
+          matches.push({ ...item });
+        }
+      }
+      return { Items: matches };
+    });
+
+    liveMock.on(UpdateCommand).callsFake((input) => {
+      const k = keyOf(input.Key);
+      const existing = store.get(k);
+      const cond = String(input.ConditionExpression ?? "");
+      const upd = String(input.UpdateExpression ?? "");
+      const vals = input.ExpressionAttributeValues ?? {};
+
+      if (cond.includes("attribute_exists(PK)") && !existing) {
+        throw conditional();
+      }
+      if (cond.includes("attribute_not_exists(PK)") && existing) {
+        throw conditional();
+      }
+      if (cond.includes("attribute_not_exists(lastWarnAlertEpoch)")) {
+        if (
+          !existing ||
+          existing.lastWarnAlertEpoch !== undefined ||
+          existing.softWarnHeadroomMicroUsd === undefined ||
+          Number(existing.headroomMicroUsd) > Number(existing.softWarnHeadroomMicroUsd)
+        ) {
+          throw Object.assign(conditional(), existing ? { Item: { ...existing } } : {});
+        }
+        if (cond.includes("#status = :active") && existing.status !== "ACTIVE") {
+          throw Object.assign(conditional(), { Item: { ...existing } });
+        }
+        const next = {
+          ...existing,
+          lastWarnAlertEpoch: vals[":now"],
+          ...(upd.includes("#status = :throttled") ? { status: "THROTTLED" } : {}),
+        };
+        store.set(k, next);
+        return { Attributes: { ...next } };
+      }
+      if (cond.includes("lastBreachAlertEpoch")) {
+        if (
+          !existing ||
+          (existing.lastBreachAlertEpoch !== undefined &&
+            Number(existing.lastBreachAlertEpoch) > Number(vals[":cutoff"]))
+        ) {
+          throw conditional();
+        }
+        const next = { ...existing, lastBreachAlertEpoch: vals[":now"] };
+        store.set(k, next);
+        return { Attributes: { ...next } };
+      }
+      if (upd.includes("preventedMicroUsd")) {
+        if (!existing) throw conditional();
+        const next = applyCapUpdate(existing, upd, vals);
+        store.set(k, next);
+        return { Attributes: { ...next } };
+      }
+      if (cond.includes("reservedMicroUsd >= :est")) {
+        const est = Number(vals[":est"] ?? 0);
+        if (!existing || Number(existing.reservedMicroUsd ?? 0) < est) throw conditional();
+        store.set(k, {
+          ...existing,
+          reservedMicroUsd: Number(existing.reservedMicroUsd ?? 0) - est,
+          headroomMicroUsd: Number(existing.headroomMicroUsd ?? 0) + est,
+        });
+        return {};
+      }
+      if (cond === "attribute_not_exists(PK)" && upd.includes("hardCapMicroUsd = :seed")) {
+        const seeded = {
+          PK: input.Key?.PK,
+          SK: input.Key?.SK,
+          tenantId: vals[":tenant"],
+          period: vals[":period"],
+          hardCapMicroUsd: vals[":seed"],
+          spentMicroUsd: 0,
+          reservedMicroUsd: 0,
+          headroomMicroUsd: vals[":seed"],
+          status: "ACTIVE",
+          softWarnPct: vals[":pct"],
+          updatedAt: vals[":now"],
+        };
+        store.set(k, seeded);
+        return { Attributes: seeded };
+      }
+      return {};
+    });
+
+    liveMock.on(TransactWriteCommand).callsFake((input) => {
+      const txItems = input.TransactItems ?? [];
+      const reasons: { Code: string }[] = [];
+      let failed = false;
+
+      for (const entry of txItems) {
+        if (entry.Put) {
+          const k = keyOf(entry.Put.Item);
+          const existing = store.get(k);
+          const cond = String(entry.Put.ConditionExpression ?? "");
+          const vals = entry.Put.ExpressionAttributeValues ?? {};
+          let ok = true;
+          if (cond === "attribute_not_exists(PK)" && existing !== undefined) {
+            ok = false;
+          } else if (cond.includes("leaseExpiresAtEpoch") && existing !== undefined) {
+            const st = existing.status;
+            const nowVal = Number(vals[":now"] ?? 0);
+            const canOverwrite =
+              st === "RELEASED" ||
+              (st === "IN_FLIGHT" && Number(existing.leaseExpiresAtEpoch ?? 0) <= nowVal) ||
+              (st === "COMMITTED" && Number(existing.ttl ?? 0) <= nowVal);
+            if (!canOverwrite) ok = false;
+          }
+          reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
+          if (!ok) failed = true;
+          continue;
+        }
+        if (entry.Update) {
+          const k = keyOf(entry.Update.Key);
+          const existing = store.get(k);
+          const cond = String(entry.Update.ConditionExpression ?? "");
+          const vals = entry.Update.ExpressionAttributeValues ?? {};
+          let ok = true;
+          if (cond === "attribute_exists(PK)" && !existing) {
+            ok = false;
+          } else if (cond.includes("headroomMicroUsd >= :est")) {
+            const est = Number(vals[":est"] ?? 0);
+            const allowThrottled = cond.includes(":throttled");
+            if (!existing) {
+              if (!cond.includes("attribute_not_exists(PK)")) {
+                ok = false;
+              } else if (cond.includes(":est <= :seedCap") && est > Number(vals[":seedCap"] ?? 0)) {
+                ok = false;
+              }
+            } else {
+              if (cond.includes("#status = :active")) {
+                const statusOk =
+                  existing.status === "ACTIVE" || (allowThrottled && existing.status === "THROTTLED");
+                if (!statusOk) ok = false;
+              }
+              if (Number(existing.headroomMicroUsd ?? 0) < est) ok = false;
+            }
+          } else if (cond.includes("#status = :open")) {
+            if (existing?.status !== "OPEN") ok = false;
+            if (
+              cond.includes("expiresAtEpoch <= :nowEpoch") &&
+              Number(existing?.expiresAtEpoch ?? 0) > Number(vals[":nowEpoch"] ?? 0)
+            ) {
+              ok = false;
+            }
+          } else if (cond.includes("reservedMicroUsd >= :est")) {
+            if (!existing || Number(existing.reservedMicroUsd ?? 0) < Number(vals[":est"] ?? 0)) {
+              ok = false;
+            }
+          } else if (cond.includes("reservationId = :resId")) {
+            if (existing?.reservationId !== vals[":resId"]) ok = false;
+          }
+          reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
+          if (!ok) failed = true;
+          continue;
+        }
+        reasons.push({ Code: "None" });
+      }
+      if (failed) throw canceled(reasons);
+
+      for (const entry of txItems) {
+        if (entry.Put?.Item) {
+          store.set(keyOf(entry.Put.Item), { ...entry.Put.Item });
+          continue;
+        }
+        if (!entry.Update) continue;
+        const k = keyOf(entry.Update.Key);
+        const pk = String(entry.Update.Key?.PK ?? "");
+        const sk = String(entry.Update.Key?.SK ?? "");
+        const vals = entry.Update.ExpressionAttributeValues ?? {};
+        const upd = String(entry.Update.UpdateExpression ?? "");
+        const prev = store.get(k) ?? { PK: pk, SK: sk };
+
+        if (pk.startsWith("RES#")) {
+          const nextStatus = (vals[":next"] ?? vals[":expired"] ?? prev.status) as string;
+          const next: Record<string, unknown> = {
+            ...prev,
+            status: nextStatus,
+            ...(vals[":actual"] !== undefined ? { actualMicroUsd: vals[":actual"] } : {}),
+            ...(vals[":now"] !== undefined ? { settledAt: vals[":now"] } : {}),
+          };
+          if (upd.includes("REMOVE GSI1PK, GSI1SK")) {
+            delete next.GSI1PK;
+            delete next.GSI1SK;
+          }
+          store.set(k, next);
+        } else if (sk.startsWith("CAP#")) {
+          store.set(k, applyCapUpdate(prev, upd, vals));
+        } else if (pk.includes("#RUN#")) {
+          const hard = Number(prev.hardCapMicroUsd ?? vals[":runCap"] ?? 100);
+          let reserved = Number(prev.reservedMicroUsd ?? 0);
+          let spent = Number(prev.spentMicroUsd ?? 0);
+          let headroom = Number(prev.headroomMicroUsd ?? hard);
+          if (upd.includes("reservedMicroUsd = reservedMicroUsd - :est")) {
+            reserved -= Number(vals[":est"] ?? 0);
+          } else if (upd.includes("+ :est")) {
+            reserved += Number(vals[":est"] ?? 0);
+            headroom -= Number(vals[":est"] ?? 0);
+          }
+          if (upd.includes("spentMicroUsd = spentMicroUsd + :actual")) {
+            spent += Number(vals[":actual"] ?? 0);
+          }
+          if (upd.includes("headroomMicroUsd = headroomMicroUsd + :refund")) {
+            headroom += Number(vals[":refund"] ?? 0);
+          }
+          store.set(k, {
+            ...prev,
+            hardCapMicroUsd: hard,
+            reservedMicroUsd: reserved,
+            spentMicroUsd: spent,
+            headroomMicroUsd: headroom,
+            ...(vals[":window"] === undefined ? {} : { recentFingerprints: vals[":window"] }),
+          });
+        } else if (pk.includes("#DEDUPE#")) {
+          store.set(k, {
+            ...prev,
+            ...(vals[":committed"] !== undefined && upd.includes(":committed")
+              ? { status: "COMMITTED", cachedReceipt: vals[":cached"], receiptSummary: vals[":summary"] }
+              : { status: "RELEASED" }),
+            ttl: vals[":ttl"],
+          });
+        }
+      }
+      return {};
+    });
+
+    // 1. Missing cap with seedCap = 0 is NEVER shadowed (404 TENANT_CAP_NOT_FOUND)
+    const noSeedShadowRepo = makeRepo({ enforcementMode: "shadow", defaultHardCapMicroUsd: 0 });
+    const missingCap = await noSeedShadowRepo.reserve({
+      tenantId: "unseeded",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 10,
+    });
+    expect(missingCap.ok).toBe(false);
+    if (!missingCap.ok) {
+      expect(missingCap.httpStatus).toBe(404);
+      expect(missingCap.error).toBe("TENANT_CAP_NOT_FOUND");
+    }
+
+    // 2. Global shadow mode: normal within-budget request, soft-warn throttled downgrade, cap-overflow downgrade, over-cap + reclaim, idempotency replay, frozen, run-cap, loop, and paid-action dedupe
+    const globalShadowRepo = makeRepo({ enforcementMode: "shadow", defaultHardCapMicroUsd: 100 });
+
+    // 2a. Within budget (85 micro-USD crosses 80% soft warn, emits BudgetThresholdReached WITHOUT mutating CAP.status to THROTTLED)
+    const within = await globalShadowRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 85,
+      leaseTtlSeconds: 60,
+    });
+    expect(within.ok).toBe(true);
+    if (!within.ok) return;
+    expect(within.shadowMode).toBe(true);
+    expect(within.shadowDecision).toBeUndefined();
+    expect(within.approvedModel).toBe("flagship");
+    expect(within.downgraded).toBe(false);
+    expect(within.tenantStatus).toBe("ACTIVE");
+    expect(within.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+    expect(store.get("TENANT#acme::CAP#2026-12")?.status).toBe("ACTIVE");
+
+    // 2b. Soft-warn crossed in global shadow with autoThrottleOnSoftWarn: 10 micro-USD flagship fits remaining 15, cheap=1 fits -> WOULD_DOWNGRADE / THROTTLED_DOWNGRADE
+    const softWarnTierDown = await globalShadowRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 10,
+    });
+    expect(softWarnTierDown.ok).toBe(true);
+    if (!softWarnTierDown.ok) return;
+    expect(softWarnTierDown.shadowMode).toBe(true);
+    expect(softWarnTierDown.shadowDecision).toBe("WOULD_DOWNGRADE");
+    expect(softWarnTierDown.shadowReason).toBe("THROTTLED_DOWNGRADE");
+    expect(softWarnTierDown.suggestedModel).toBe("cheap");
+    expect(softWarnTierDown.approvedModel).toBe("flagship");
+    expect(softWarnTierDown.downgraded).toBe(false);
+    await globalShadowRepo.settle({
+      reservationId: softWarnTierDown.reservationId,
+      actualMicroUsd: 10,
+      outcome: "COMPLETED",
+    });
+
+    // 2c. Lazy reclaim before over-cap classification: advance past 60s so `within` (85 micro-USD) is expired!
+    // Without reclaim, 85 reserved + 10 spent + 50 primary = 145 > 100 would falsely record WOULD_DENY!
+    // With reclaim, 85 is reclaimed -> 10 spent + 50 primary = 60 <= 100 -> clean shadow admission with NO shadowDecision!
+    currentNow = new Date("2026-12-17T00:02:00.000Z");
+    const afterReclaim = await globalShadowRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 50,
+    });
+    expect(afterReclaim.ok).toBe(true);
+    if (!afterReclaim.ok) return;
+    expect(afterReclaim.shadowMode).toBe(true);
+    expect(afterReclaim.shadowDecision).toBeUndefined();
+    expect(store.get("TENANT#acme::CAP#2026-12")?.wouldBlockMicroUsd).toBeUndefined();
+
+    // 2d. Cap overflow where rescue cheap (8) fits remaining 40 (spent=10, reserved=50, cap=100), flagship (80) overflows -> WOULD_DOWNGRADE / CAP_OVERFLOW_DOWNGRADE + negative headroom (-40)
+    const overflowDowngrade = await globalShadowRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 80,
+    });
+    expect(overflowDowngrade.ok).toBe(true);
+    if (!overflowDowngrade.ok) return;
+    expect(overflowDowngrade.shadowMode).toBe(true);
+    expect(overflowDowngrade.shadowDecision).toBe("WOULD_DOWNGRADE");
+    expect(overflowDowngrade.shadowReason).toBe("CAP_OVERFLOW_DOWNGRADE");
+    expect(overflowDowngrade.suggestedModel).toBe("cheap");
+    expect(overflowDowngrade.approvedModel).toBe("flagship");
+    expect(overflowDowngrade.estMicroUsd).toBe(80);
+    expect(store.get("TENANT#acme::CAP#2026-12")?.headroomMicroUsd).toBe(-40);
+    expect(store.get("TENANT#acme::CAP#2026-12")?.shadowDowngradedCount).toBe(2);
+
+    // Settle overflowDowngrade at 70 -> spent = 80, reserved = 50, headroom = -30 (80 + 50 + (-30) === 100!)
+    const settledOverflow = await globalShadowRepo.settle({
+      reservationId: overflowDowngrade.reservationId,
+      actualMicroUsd: 70,
+      outcome: "COMPLETED",
+    });
+    expect(settledOverflow.ok).toBe(true);
+    expect(store.get("TENANT#acme::CAP#2026-12")).toMatchObject({
+      hardCapMicroUsd: 100,
+      spentMicroUsd: 80,
+      reservedMicroUsd: 50,
+      headroomMicroUsd: -30,
+    });
+
+    // 2e. Genuinely over cap (spent=80, reserved=50 -> neither flagship=100 nor cheap=10 fits) -> WOULD_DENY / BUDGET_EXCEEDED + BudgetBreached + idempotency replay
+    const overCap = await globalShadowRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+      idempotencyKey: "shadow-idem-1",
+    });
+    expect(overCap.ok).toBe(true);
+    if (!overCap.ok) return;
+    expect(overCap.shadowMode).toBe(true);
+    expect(overCap.shadowDecision).toBe("WOULD_DENY");
+    expect(overCap.shadowReason).toBe("BUDGET_EXCEEDED");
+    expect(overCap.tenantStatus).toBe("ACTIVE");
+    expect(overCap.events.map((e) => e.detailType)).toEqual(["BudgetBreached"]);
+    expect(store.get("TENANT#acme::CAP#2026-12")).toMatchObject({
+      wouldBlockMicroUsd: 100,
+      shadowDeniedCount: 1,
+      headroomMicroUsd: -130,
+    });
+
+    const overCapReplay = await globalShadowRepo.reserve({
+      tenantId: "acme",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+      idempotencyKey: "shadow-idem-1",
+    });
+    expect(overCapReplay.ok).toBe(true);
+    if (!overCapReplay.ok) return;
+    expect(overCapReplay.idempotent).toBe(true);
+    expect(overCapReplay.reservationId).toBe(overCap.reservationId);
+    expect(overCapReplay.shadowMode).toBe(true);
+    expect(overCapReplay.shadowDecision).toBe("WOULD_DENY");
+    expect(overCapReplay.shadowReason).toBe("BUDGET_EXCEEDED");
+    expect(overCapReplay.tenantStatus).toBe("ACTIVE");
+    expect(overCapReplay.events).toEqual([]);
+    expect(store.get("TENANT#acme::CAP#2026-12")?.shadowDeniedCount).toBe(1);
+    expect(store.get("TENANT#acme::CAP#2026-12")?.wouldBlockMicroUsd).toBe(100);
+
+    // 2f. FROZEN tenant under global shadow mode omits tenantStatus and keeps FROZEN intact
+    store.set("TENANT#frozen-co::CAP#2026-12", {
+      PK: "TENANT#frozen-co",
+      SK: "CAP#2026-12",
+      tenantId: "frozen-co",
+      period: "2026-12",
+      hardCapMicroUsd: 500,
+      spentMicroUsd: 0,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 500,
+      status: "FROZEN",
+      softWarnPct: 80,
+      softWarnHeadroomMicroUsd: 100,
+    });
+    const frozenShadow = await globalShadowRepo.reserve({
+      tenantId: "frozen-co",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 20,
+      idempotencyKey: "frozen-idem-1",
+    });
+    expect(frozenShadow.ok).toBe(true);
+    if (!frozenShadow.ok) return;
+    expect(frozenShadow.shadowMode).toBe(true);
+    expect(frozenShadow.shadowDecision).toBe("WOULD_DENY");
+    expect(frozenShadow.shadowReason).toBe("TENANT_FROZEN");
+    expect(frozenShadow.tenantStatus).toBeUndefined();
+    expect(store.get("TENANT#frozen-co::CAP#2026-12")?.status).toBe("FROZEN");
+
+    const frozenReplay = await globalShadowRepo.reserve({
+      tenantId: "frozen-co",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 20,
+      idempotencyKey: "frozen-idem-1",
+    });
+    expect(frozenReplay.ok).toBe(true);
+    if (!frozenReplay.ok) return;
+    expect(frozenReplay.idempotent).toBe(true);
+    expect(frozenReplay.shadowMode).toBe(true);
+    expect(frozenReplay.shadowDecision).toBe("WOULD_DENY");
+    expect(frozenReplay.shadowReason).toBe("TENANT_FROZEN");
+    expect(frozenReplay.tenantStatus).toBeUndefined();
+
+    // 2g. Run budget exceeded in shadow mode -> WOULD_DENY / RUN_BUDGET_EXCEEDED with negative RUN headroom
+    const runExceeded = await globalShadowRepo.reserve({
+      tenantId: "run-co",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 60,
+      runId: "r-over",
+      runHardCapMicroUsd: 25,
+    });
+    expect(runExceeded.ok).toBe(true);
+    if (!runExceeded.ok) return;
+    expect(runExceeded.shadowMode).toBe(true);
+    expect(runExceeded.shadowDecision).toBe("WOULD_DENY");
+    expect(runExceeded.shadowReason).toBe("RUN_BUDGET_EXCEEDED");
+    expect(store.get("TENANT#run-co#RUN#r-over::META")?.headroomMicroUsd).toBe(-35);
+
+    // 2h. Paid-action dedupe is NEVER bypassed in shadow mode (IN_FLIGHT_CONFLICT + DEDUPED_REPLAY)
+    const actionReq = {
+      tenantId: "run-co",
+      kind: "action" as const,
+      actionName: "stripe.charge",
+      estMicroUsd: 15,
+      runId: "r-act",
+      runHardCapMicroUsd: 100,
+      actionId: "charge-99",
+      idempotency: { mode: "run" as const },
+    };
+    const act1 = await globalShadowRepo.reserve(actionReq);
+    expect(act1.ok).toBe(true);
+    if (!act1.ok) return;
+    expect(act1.shadowMode).toBe(true);
+
+    const actConflict = await globalShadowRepo.reserve(actionReq);
+    expect(actConflict.ok).toBe(false);
+    if (!actConflict.ok) {
+      expect(actConflict.httpStatus).toBe(409);
+      expect(actConflict.error).toBe("IN_FLIGHT_CONFLICT");
+    }
+
+    await globalShadowRepo.settle({
+      reservationId: act1.reservationId,
+      actualMicroUsd: 15,
+      outcome: "COMPLETED",
+      receiptSummary: "charged-once",
+    });
+    const actReplay = await globalShadowRepo.reserve(actionReq);
+    expect(actReplay.ok).toBe(true);
+    if (!actReplay.ok) return;
+    expect(actReplay.decision).toBe("DEDUPED_REPLAY");
+    expect(actReplay.preventedMicroUsd).toBe(15);
+
+    // 3. Per-tenant SHADOW status under global enforcementMode: "enforce" (including 3-turn loop + over-cap + getStatus)
+    const enforceRepo = makeRepo({ enforcementMode: "enforce", defaultHardCapMicroUsd: 100 });
+    store.set("TENANT#pilot::CAP#2026-12", {
+      PK: "TENANT#pilot",
+      SK: "CAP#2026-12",
+      tenantId: "pilot",
+      period: "2026-12",
+      hardCapMicroUsd: 50,
+      spentMicroUsd: 0,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 50,
+      status: "SHADOW",
+      softWarnPct: 80,
+      softWarnHeadroomMicroUsd: 10,
+    });
+
+    const stepFp = "ab".repeat(8);
+    for (let turn = 1; turn <= 3; turn += 1) {
+      const turnRes = await enforceRepo.reserve({
+        tenantId: "pilot",
+        model: "flagship",
+        maxOutputTokens: 0,
+        estimatedInputTokens: 10,
+        runId: "loop-run",
+        runHardCapMicroUsd: 200,
+        stepFingerprint: stepFp,
+        idempotencyKey: `pilot-turn-${turn}`,
+      });
+      expect(turnRes.ok).toBe(true);
+      if (!turnRes.ok) return;
+      expect(turnRes.shadowMode).toBe(true);
+      expect(turnRes.tenantStatus).toBe("SHADOW");
+      if (turn === 3) {
+        expect(turnRes.shadowDecision).toBe("WOULD_DENY");
+        expect(turnRes.shadowReason).toBe("LOOP_DETECTED");
+        expect(turnRes.suggestedModel).toBe("cheap");
+      }
+    }
+
+    // Over-cap terminal cheap model on per-tenant SHADOW cap (preReadCap branch)
+    const pilotOver = await enforceRepo.reserve({
+      tenantId: "pilot",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 500, // est = 50 > remaining 20
+    });
+    expect(pilotOver.ok).toBe(true);
+    if (!pilotOver.ok) return;
+    expect(pilotOver.shadowMode).toBe(true);
+    expect(pilotOver.tenantStatus).toBe("SHADOW");
+    expect(pilotOver.shadowDecision).toBe("WOULD_DENY");
+    expect(pilotOver.shadowReason).toBe("BUDGET_EXCEEDED");
+
+    const pilotStatus = await enforceRepo.getStatus("pilot", "2026-12");
+    expect(pilotStatus.ok).toBe(true);
+    if (!pilotStatus.ok) return;
+    expect(pilotStatus.body).toMatchObject({
+      tenantId: "pilot",
+      period: "2026-12",
+      status: "SHADOW",
+      hardCapMicroUsd: 50,
+      reservedMicroUsd: 80,
+      remainingMicroUsd: -30,
+      wouldBlockMicroUsd: 60,
+      shadowDeniedCount: 2,
+    });
+
+    // 4. Cutover: flip pilot CAP.status from SHADOW -> ACTIVE; negative headroom (-30) immediately enforces 429 BUDGET_EXCEEDED
+    const pilotCap = store.get("TENANT#pilot::CAP#2026-12");
+    store.set("TENANT#pilot::CAP#2026-12", { ...pilotCap, status: "ACTIVE" });
+
+    const enforcedAfterCutover = await enforceRepo.reserve({
+      tenantId: "pilot",
+      model: "cheap",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 10,
+    });
+    expect(enforcedAfterCutover.ok).toBe(false);
+    if (!enforcedAfterCutover.ok) {
+      expect(enforcedAfterCutover.httpStatus).toBe(429);
+      expect(enforcedAfterCutover.error).toBe("BUDGET_EXCEEDED");
     }
   });
 });

@@ -1,7 +1,16 @@
-import { QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  QueryCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
+import { mockClient } from "aws-sdk-client-mock";
 import { beforeEach, describe, expect, it } from "vitest";
 import { openGsiPk, runPk } from "../src/keys.js";
-import { canceled, conditional, harness } from "./support.js";
+import * as reclaimModule from "../src/repo/reclaim.js";
+import { buildEngine } from "../src/repo/types.js";
+import { canceled, conditional, harness, pair } from "./support.js";
 
 describe("lazy reclaim", () => {
   const { mock, repo } = harness();
@@ -136,5 +145,86 @@ describe("lazy reclaim", () => {
     expect(result.httpStatus).toBe(200);
     expect(mock.commandCalls(QueryCommand)).toHaveLength(1);
     expect(mock.commandCalls(TransactWriteCommand)).toHaveLength(3);
+  });
+
+  it("shares expireReservationTransact across lease-elapsed GSI1 reclaims and immediate dedupe expiry", async () => {
+    const expireFn = (reclaimModule as Record<string, unknown>).expireReservationTransact;
+    expect(typeof expireFn).toBe("function");
+    if (typeof expireFn !== "function") return;
+
+    const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-east-1" }));
+    const localMock = mockClient(doc);
+    localMock.on(TransactWriteCommand).resolves({});
+    localMock.on(UpdateCommand).resolves({});
+    const ctx = buildEngine(
+      {
+        doc,
+        tableName: "caps",
+        clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+        rateCard: pair,
+      },
+      "acme",
+    );
+
+    await (
+      expireFn as (input: {
+        doc: DynamoDBDocumentClient;
+        tableName: string;
+        reservationId: string;
+        tenantId: string;
+        period: string;
+        est: number;
+        ctx: ReturnType<typeof buildEngine>;
+        requireLeaseElapsed: boolean;
+        runId?: string;
+        rootRunId?: string;
+      }) => Promise<void>
+    )({
+      doc,
+      tableName: "caps",
+      reservationId: "res_elapsed",
+      tenantId: "acme",
+      period: "2026-12",
+      est: 25,
+      ctx,
+      requireLeaseElapsed: true,
+      runId: "child-1",
+      rootRunId: "root-1",
+    });
+
+    const elapsedTx = localMock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[0]?.Update;
+    expect(elapsedTx?.ConditionExpression).toBe("#status = :open AND expiresAtEpoch <= :nowEpoch");
+    expect(elapsedTx?.ExpressionAttributeValues).toHaveProperty(":nowEpoch", ctx.nowEpoch);
+    expect(localMock.commandCalls(UpdateCommand)).toHaveLength(2);
+
+    localMock.reset();
+    localMock.on(TransactWriteCommand).resolves({});
+    localMock.on(UpdateCommand).resolves({});
+
+    await (
+      expireFn as (input: {
+        doc: DynamoDBDocumentClient;
+        tableName: string;
+        reservationId: string;
+        tenantId: string;
+        period: string;
+        est: number;
+        ctx: ReturnType<typeof buildEngine>;
+        requireLeaseElapsed: boolean;
+      }) => Promise<void>
+    )({
+      doc,
+      tableName: "caps",
+      reservationId: "res_dedupe_superseded",
+      tenantId: "acme",
+      period: "2026-12",
+      est: 30,
+      ctx,
+      requireLeaseElapsed: false,
+    });
+
+    const immediateTx = localMock.commandCalls(TransactWriteCommand)[0]?.args[0]?.input.TransactItems?.[0]?.Update;
+    expect(immediateTx?.ConditionExpression).toBe("#status = :open");
+    expect(immediateTx?.ExpressionAttributeValues).not.toHaveProperty(":nowEpoch");
   });
 });

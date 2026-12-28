@@ -4,9 +4,72 @@ import {
   TransactWriteCommand,
   UpdateCommand,
   type DynamoDBDocumentClient,
+  type TransactWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
 import { META_SK, capSk, openGsiPk, reservationPk, runPk, tenantPk } from "../keys.js";
 import { isConditionalFailure, num, str, type Engine } from "./types.js";
+
+export interface ExpireReservationInput {
+  doc: DynamoDBDocumentClient;
+  tableName: string;
+  reservationId: string;
+  tenantId: string;
+  period: string;
+  est: number;
+  ctx: Engine;
+  requireLeaseElapsed: boolean;
+  runId?: string;
+  rootRunId?: string;
+}
+
+export function buildExpireReservationTransact(
+  input: Omit<ExpireReservationInput, "doc" | "runId" | "rootRunId">,
+): TransactWriteCommandInput {
+  return {
+    TransactItems: [
+      {
+        Update: {
+          TableName: input.tableName,
+          Key: { PK: reservationPk(input.reservationId), SK: META_SK },
+          ConditionExpression: input.requireLeaseElapsed
+            ? "#status = :open AND expiresAtEpoch <= :nowEpoch"
+            : "#status = :open",
+          UpdateExpression: "SET #status = :expired, #ttl = :closedTtl REMOVE GSI1PK, GSI1SK",
+          ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
+          ExpressionAttributeValues: {
+            ":open": "OPEN",
+            ":expired": "EXPIRED",
+            ...(input.requireLeaseElapsed ? { ":nowEpoch": input.ctx.nowEpoch } : {}),
+            ":closedTtl": input.ctx.nowEpoch + 604_800,
+          },
+        },
+      },
+      {
+        Update: {
+          TableName: input.tableName,
+          Key: { PK: tenantPk(input.tenantId), SK: capSk(input.period) },
+          ConditionExpression: "reservedMicroUsd >= :est",
+          UpdateExpression:
+            "SET reservedMicroUsd = reservedMicroUsd - :est, headroomMicroUsd = headroomMicroUsd + :est, updatedAt = :nowIso",
+          ExpressionAttributeValues: {
+            ":est": input.est,
+            ":nowIso": input.ctx.now.toISOString(),
+          },
+        },
+      },
+    ],
+  };
+}
+
+export async function expireReservationTransact(input: ExpireReservationInput): Promise<void> {
+  await input.doc.send(new TransactWriteCommand(buildExpireReservationTransact(input)));
+  if (input.runId) {
+    await releaseRun(input.doc, input.tableName, input.tenantId, input.runId, input.est);
+  }
+  if (input.rootRunId && input.rootRunId !== input.runId) {
+    await releaseRun(input.doc, input.tableName, input.tenantId, input.rootRunId, input.est);
+  }
+}
 
 export async function reclaimExpired(
   doc: DynamoDBDocumentClient,
@@ -36,47 +99,19 @@ export async function reclaimExpired(
       continue;
     }
     try {
-      await doc.send(
-        new TransactWriteCommand({
-          TransactItems: [
-            {
-              Update: {
-                TableName: tableName,
-                Key: { PK: reservationPk(reservationId), SK: META_SK },
-                ConditionExpression: "#status = :open AND expiresAtEpoch <= :nowEpoch",
-                UpdateExpression: "SET #status = :expired, #ttl = :closedTtl REMOVE GSI1PK, GSI1SK",
-                ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
-                ExpressionAttributeValues: {
-                  ":open": "OPEN",
-                  ":expired": "EXPIRED",
-                  ":nowEpoch": ctx.nowEpoch,
-                  ":closedTtl": ctx.nowEpoch + 604_800,
-                },
-              },
-            },
-            {
-              Update: {
-                TableName: tableName,
-                Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
-                ConditionExpression: "reservedMicroUsd >= :est",
-                UpdateExpression:
-                  "SET reservedMicroUsd = reservedMicroUsd - :est, headroomMicroUsd = headroomMicroUsd + :est, updatedAt = :nowIso",
-                ExpressionAttributeValues: {
-                  ":est": est,
-                  ":nowIso": ctx.now.toISOString(),
-                },
-              },
-            },
-          ],
-        }),
-      );
+      await expireReservationTransact({
+        doc,
+        tableName,
+        reservationId,
+        tenantId,
+        period: str(candidate, "period") ?? ctx.period,
+        est,
+        ctx,
+        requireLeaseElapsed: true,
+        runId: str(candidate, "runId"),
+        rootRunId: str(candidate, "rootRunId"),
+      });
       reclaimedCount += 1;
-      const runId = str(candidate, "runId");
-      if (runId) await releaseRun(doc, tableName, tenantId, runId, est);
-      const rootRunId = str(candidate, "rootRunId");
-      if (rootRunId && rootRunId !== runId) {
-        await releaseRun(doc, tableName, tenantId, rootRunId, est);
-      }
     } catch (error) {
       if (!isConditionalFailure(error)) throw error;
       racedCount += 1;
@@ -105,45 +140,18 @@ export async function expireReservationById(
   const est = num(item, "estMicroUsd");
   if (!tenantId || !period || est === undefined) return;
   try {
-    await doc.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Update: {
-              TableName: tableName,
-              Key: { PK: reservationPk(reservationId), SK: META_SK },
-              ConditionExpression: "#status = :open",
-              UpdateExpression: "SET #status = :expired, #ttl = :closedTtl REMOVE GSI1PK, GSI1SK",
-              ExpressionAttributeNames: { "#status": "status", "#ttl": "ttl" },
-              ExpressionAttributeValues: {
-                ":open": "OPEN",
-                ":expired": "EXPIRED",
-                ":closedTtl": ctx.nowEpoch + 604_800,
-              },
-            },
-          },
-          {
-            Update: {
-              TableName: tableName,
-              Key: { PK: tenantPk(tenantId), SK: capSk(period) },
-              ConditionExpression: "reservedMicroUsd >= :est",
-              UpdateExpression:
-                "SET reservedMicroUsd = reservedMicroUsd - :est, headroomMicroUsd = headroomMicroUsd + :est, updatedAt = :nowIso",
-              ExpressionAttributeValues: {
-                ":est": est,
-                ":nowIso": ctx.now.toISOString(),
-              },
-            },
-          },
-        ],
-      }),
-    );
-    const runId = str(item, "runId");
-    if (runId) await releaseRun(doc, tableName, tenantId, runId, est);
-    const rootRunId = str(item, "rootRunId");
-    if (rootRunId && rootRunId !== runId) {
-      await releaseRun(doc, tableName, tenantId, rootRunId, est);
-    }
+    await expireReservationTransact({
+      doc,
+      tableName,
+      reservationId,
+      tenantId,
+      period,
+      est,
+      ctx,
+      requireLeaseElapsed: false,
+      runId: str(item, "runId"),
+      rootRunId: str(item, "rootRunId"),
+    });
   } catch (error) {
     if (!isConditionalFailure(error)) throw error;
   }

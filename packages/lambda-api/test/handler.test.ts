@@ -1,6 +1,7 @@
 import { InMemoryBudgetRepository, capMapKey, type BudgetRepositoryPort } from "@meterhold/core";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
+import * as lambdaApiIndex from "../src/index.js";
 import { createHandler, type HandlerLogEntry } from "../src/index.js";
 import type { HttpEvent } from "../src/router.js";
 
@@ -947,6 +948,189 @@ describe("lambda handler", () => {
     expect(serialized).not.toContain(leakedHugeMarker);
     expect(serialized).not.toContain(leakedReceipt);
     expect(serialized).not.toContain(unsafeTenant);
+  });
+
+  it("wires ENFORCEMENT_MODE fail-safely, forwards shadow reserve/status fields, and emits shadow_would_deny and shadow_would_downgrade JSON logs without leaking secrets", async () => {
+    const resolveMode = (lambdaApiIndex as Record<string, unknown>).resolveEnforcementMode;
+    expect(typeof resolveMode).toBe("function");
+    if (typeof resolveMode === "function") {
+      const parse = resolveMode as (raw: string | undefined) => string;
+      expect(parse("shadow")).toBe("shadow");
+      expect(parse("enforce")).toBe("enforce");
+      expect(parse(undefined)).toBe("enforce");
+      expect(parse("")).toBe("enforce");
+      expect(parse("SHADOW")).toBe("enforce");
+      expect(parse("unexpected")).toBe("enforce");
+    }
+
+    const shadowCard = {
+      flagship: {
+        inputMicroUsdPer1M: 1_000_000,
+        outputMicroUsdPer1M: 0,
+        cacheReadMicroUsdPer1M: 0,
+        cacheWriteMicroUsdPer1M: 0,
+        reasoningMicroUsdPer1M: 0,
+        fallbackModel: "cheap",
+      },
+      cheap: {
+        inputMicroUsdPer1M: 100_000,
+        outputMicroUsdPer1M: 0,
+        cacheReadMicroUsdPer1M: 0,
+        cacheWriteMicroUsdPer1M: 0,
+        reasoningMicroUsdPer1M: 0,
+      },
+    };
+    let seq = 0;
+    const repo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 50,
+      rateCard: shadowCard,
+      enforcementMode: "enforce",
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: {
+        newReservationId: () => {
+          seq += 1;
+          return `res_sh_log_${seq}`;
+        },
+      },
+    });
+    repo.debugState().caps.set(capMapKey("pilot", "2026-12"), {
+      tenantId: "pilot",
+      period: "2026-12",
+      hardCapMicroUsd: 50,
+      spentMicroUsd: 35,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 15,
+      status: "SHADOW",
+      softWarnPct: 80,
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    });
+
+    const entries: HandlerLogEntry[] = [];
+    const secretPrompt = "confidential-shadow-prompt-do-not-log";
+    const handler = createHandler({
+      repo,
+      now: () => new Date("2026-12-17T00:00:00.000Z"),
+      logger: (entry) => {
+        entries.push(entry);
+      },
+    });
+
+    // 1. Cap overflow where cheap (10) fits remaining 15, flagship (100) overflows -> 200 WOULD_DOWNGRADE + shadow_would_downgrade info log
+    const downgradeRes = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        body: JSON.stringify({
+          tenantId: "pilot",
+          model: "flagship",
+          maxOutputTokens: 0,
+          estimatedInputTokens: 100,
+          prompt: secretPrompt,
+        }),
+      }),
+    );
+    expect(downgradeRes.statusCode).toBe(200);
+    expect(JSON.parse(downgradeRes.body)).toMatchObject({
+      reservationId: "res_sh_log_1",
+      tenantId: "pilot",
+      requestedModel: "flagship",
+      approvedModel: "flagship",
+      estMicroUsd: 100,
+      downgraded: false,
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DOWNGRADE",
+      shadowReason: "CAP_OVERFLOW_DOWNGRADE",
+      suggestedModel: "cheap",
+    });
+    expect(entries).toContainEqual({
+      level: "info",
+      event: "shadow_would_downgrade",
+      statusCode: 200,
+      tenantId: "pilot",
+      reservationId: "res_sh_log_1",
+      shadowReason: "CAP_OVERFLOW_DOWNGRADE",
+      suggestedModel: "cheap",
+    });
+
+    // 2. Over cap where neither flagship (100) nor cheap (10) fits -> 200 WOULD_DENY + shadow_would_deny warn log
+    const denyRes = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        body: JSON.stringify({
+          tenantId: "pilot",
+          model: "flagship",
+          maxOutputTokens: 0,
+          estimatedInputTokens: 100,
+          idempotencyKey: "pilot-deny-1",
+          prompt: secretPrompt,
+        }),
+      }),
+    );
+    expect(denyRes.statusCode).toBe(200);
+    expect(JSON.parse(denyRes.body)).toMatchObject({
+      reservationId: expect.any(String),
+      tenantId: "pilot",
+      approvedModel: "flagship",
+      downgraded: false,
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DENY",
+      shadowReason: "BUDGET_EXCEEDED",
+      idempotent: false,
+    });
+    const denyLogsBeforeReplay = entries.filter((e) => e.event === "shadow_would_deny");
+    expect(denyLogsBeforeReplay).toHaveLength(1);
+    expect(denyLogsBeforeReplay[0]).toEqual({
+      level: "warn",
+      event: "shadow_would_deny",
+      statusCode: 200,
+      tenantId: "pilot",
+      reservationId: JSON.parse(denyRes.body).reservationId,
+      shadowReason: "BUDGET_EXCEEDED",
+    });
+
+    // 3. Idempotent retry returns shadow payload with idempotent: true without duplicating shadow_would_deny log
+    const denyReplay = await handler(
+      event({
+        requestContext: { http: { method: "POST" } },
+        rawPath: "/v1/reserve",
+        body: JSON.stringify({
+          tenantId: "pilot",
+          model: "flagship",
+          maxOutputTokens: 0,
+          estimatedInputTokens: 100,
+          idempotencyKey: "pilot-deny-1",
+        }),
+      }),
+    );
+    expect(denyReplay.statusCode).toBe(200);
+    expect(JSON.parse(denyReplay.body)).toMatchObject({
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DENY",
+      shadowReason: "BUDGET_EXCEEDED",
+      idempotent: true,
+    });
+    expect(entries.filter((e) => e.event === "shadow_would_deny")).toHaveLength(1);
+
+    // 4. GET /v1/tenants/pilot/status exposes SHADOW status and counterfactual counters
+    const statusRes = await handler(
+      event({
+        requestContext: { http: { method: "GET" } },
+        rawPath: "/v1/tenants/pilot/status",
+      }),
+    );
+    expect(statusRes.statusCode).toBe(200);
+    expect(JSON.parse(statusRes.body)).toMatchObject({
+      tenantId: "pilot",
+      status: "SHADOW",
+      wouldBlockMicroUsd: 100,
+      shadowDeniedCount: 1,
+      shadowDowngradedCount: 1,
+    });
+    expect(JSON.stringify(entries)).not.toContain(secretPrompt);
   });
 });
 

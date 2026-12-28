@@ -1,7 +1,7 @@
 import { UpdateCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { EVENT_SOURCE, type DomainEvent } from "@meterhold/core";
 import { capSk, tenantPk } from "../keys.js";
-import { isConditionalFailure, num, type Engine, type Item } from "./types.js";
+import { isConditionalFailure, num, str, type Engine, type Item } from "./types.js";
 
 type WarnMemory =
   | { kind: "fired" }
@@ -29,6 +29,7 @@ export class WarnProbeCache {
     tenantId: string,
     ctx: Engine,
     est: number,
+    inShadowMode = false,
   ): Promise<{ events: DomainEvent[]; throttled: boolean }> {
     const key = warnKey(tenantId, ctx.period);
     const nowMs = ctx.nowEpoch * 1000;
@@ -36,22 +37,60 @@ export class WarnProbeCache {
       this.debitWarnHeadroom(key, est);
       return { events: [], throttled: false };
     }
-    const autoThrottle = ctx.autoThrottleOnSoftWarn === true;
+    const shadowMode = inShadowMode || ctx.enforcementMode === "shadow";
+    const autoThrottle = !shadowMode && ctx.autoThrottleOnSoftWarn === true;
     try {
       const updated = await doc.send(
         new UpdateCommand({
           TableName: tableName,
           Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
           ConditionExpression: autoThrottle
-            ? "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd AND #status <> :frozen"
+            ? "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd AND #status = :active"
             : "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd",
           UpdateExpression: autoThrottle
             ? "SET lastWarnAlertEpoch = :now, #status = :throttled"
             : "SET lastWarnAlertEpoch = :now",
           ...(autoThrottle ? { ExpressionAttributeNames: { "#status": "status" } } : {}),
           ExpressionAttributeValues: autoThrottle
-            ? { ":now": ctx.nowEpoch, ":throttled": "THROTTLED", ":frozen": "FROZEN" }
+            ? { ":now": ctx.nowEpoch, ":throttled": "THROTTLED", ":active": "ACTIVE" }
             : { ":now": ctx.nowEpoch },
+          ReturnValues: "ALL_NEW",
+          ReturnValuesOnConditionCheckFailure: "ALL_OLD",
+        }),
+      );
+      this.setCache(key, { kind: "fired" });
+      return {
+        events: [thresholdEvent(tenantId, ctx, updated.Attributes ?? {})],
+        throttled: autoThrottle,
+      };
+    } catch (error) {
+      if (!isConditionalFailure(error)) return { events: [], throttled: false };
+      const oldItem = conditionalItem(error);
+      if (autoThrottle && shouldClaimNonActiveSoftWarn(oldItem)) {
+        return this.claimNonMutatingSoftWarn(doc, tableName, tenantId, ctx, key, nowMs);
+      }
+      this.rememberWarnFailure(key, nowMs, oldItem);
+      return { events: [], throttled: false };
+    }
+  }
+
+  private async claimNonMutatingSoftWarn(
+    doc: DynamoDBDocumentClient,
+    tableName: string,
+    tenantId: string,
+    ctx: Engine,
+    key: string,
+    nowMs: number,
+  ): Promise<{ events: DomainEvent[]; throttled: boolean }> {
+    try {
+      const updated = await doc.send(
+        new UpdateCommand({
+          TableName: tableName,
+          Key: { PK: tenantPk(tenantId), SK: capSk(ctx.period) },
+          ConditionExpression:
+            "attribute_exists(PK) AND attribute_not_exists(lastWarnAlertEpoch) AND attribute_exists(softWarnHeadroomMicroUsd) AND headroomMicroUsd <= softWarnHeadroomMicroUsd",
+          UpdateExpression: "SET lastWarnAlertEpoch = :now",
+          ExpressionAttributeValues: { ":now": ctx.nowEpoch },
           ReturnValues: "ALL_NEW",
           ReturnValuesOnConditionCheckFailure: "ALL_OLD",
         }),
@@ -59,25 +98,13 @@ export class WarnProbeCache {
       this.setCache(key, { kind: "fired" });
       const attrs = updated.Attributes ?? {};
       return {
-        events: [
-          {
-            source: EVENT_SOURCE,
-            detailType: "BudgetThresholdReached",
-            detail: {
-              tenantId,
-              period: ctx.period,
-              hardCapMicroUsd: num(attrs, "hardCapMicroUsd") ?? 0,
-              spentMicroUsd: num(attrs, "spentMicroUsd") ?? 0,
-              reservedMicroUsd: num(attrs, "reservedMicroUsd") ?? 0,
-              softWarnPct: num(attrs, "softWarnPct") ?? ctx.softWarnPct,
-            },
-          },
-        ],
-        throttled: autoThrottle,
+        events: [thresholdEvent(tenantId, ctx, attrs)],
+        throttled: str(attrs, "status") === "THROTTLED",
       };
     } catch (error) {
-      if (!isConditionalFailure(error)) return { events: [], throttled: false };
-      this.rememberWarnFailure(key, nowMs, conditionalItem(error));
+      if (isConditionalFailure(error)) {
+        this.rememberWarnFailure(key, nowMs, conditionalItem(error));
+      }
       return { events: [], throttled: false };
     }
   }
@@ -168,6 +195,29 @@ export async function maybeBreach(
   } catch {
     return [];
   }
+}
+
+function thresholdEvent(tenantId: string, ctx: Engine, attrs: Item): DomainEvent {
+  return {
+    source: EVENT_SOURCE,
+    detailType: "BudgetThresholdReached",
+    detail: {
+      tenantId,
+      period: ctx.period,
+      hardCapMicroUsd: num(attrs, "hardCapMicroUsd") ?? 0,
+      spentMicroUsd: num(attrs, "spentMicroUsd") ?? 0,
+      reservedMicroUsd: num(attrs, "reservedMicroUsd") ?? 0,
+      softWarnPct: num(attrs, "softWarnPct") ?? ctx.softWarnPct,
+    },
+  };
+}
+
+function shouldClaimNonActiveSoftWarn(item: Item | undefined): boolean {
+  if (!item || num(item, "lastWarnAlertEpoch") !== undefined) return false;
+  const headroom = num(item, "headroomMicroUsd");
+  const warnAt = num(item, "softWarnHeadroomMicroUsd");
+  if (headroom === undefined || warnAt === undefined || headroom > warnAt) return false;
+  return str(item, "status") !== "ACTIVE";
 }
 
 function warnKey(tenantId: string, period: string): string {

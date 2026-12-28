@@ -2,10 +2,28 @@ import { EventBridgeClient, PutEventsCommand } from "@aws-sdk/client-eventbridge
 import { capMapKey, EVENT_SOURCE, InMemoryBudgetRepository, type DomainEvent, type EventBusPort } from "@meterhold/core";
 import { mockClient } from "aws-sdk-client-mock";
 import { describe, expect, it } from "vitest";
-import { MeterHoldClient } from "../../sdk/src/index.js";
+import { MeterHoldClient, type MeterHoldTransport } from "../../sdk/src/index.js";
 import { EventBridgeBus } from "../src/eventbridge-bus.js";
 import { inProcessTransport } from "../src/in-process-transport.js";
 import { pair } from "./support.js";
+
+function sdkTransport(transport: ReturnType<typeof inProcessTransport>): MeterHoldTransport {
+  return {
+    async reserve(body) {
+      const res = await transport.reserve(body);
+      if (!res.ok) return res;
+      const { tenantStatus, ...rest } = res.value;
+      return {
+        ok: true,
+        value: {
+          ...rest,
+          ...(tenantStatus === "ACTIVE" || tenantStatus === "THROTTLED" ? { tenantStatus } : {}),
+        },
+      };
+    },
+    settle: (body) => transport.settle(body),
+  };
+}
 
 describe("inProcessTransport", () => {
   it("reserves and settles through the repository without HTTP", async () => {
@@ -68,7 +86,7 @@ describe("inProcessTransport", () => {
         },
       },
     });
-    const client = new MeterHoldClient({ transport: inProcessTransport(repo) });
+    const client = new MeterHoldClient({ transport: sdkTransport(inProcessTransport(repo)) });
 
     // Seed the monthly cap record, then mark it THROTTLED
     const initial = await client.reserve({
@@ -118,7 +136,7 @@ describe("inProcessTransport", () => {
         },
       },
     });
-    const client = new MeterHoldClient({ transport: inProcessTransport(repo) });
+    const client = new MeterHoldClient({ transport: sdkTransport(inProcessTransport(repo)) });
     let executions = 0;
     const actionInput = {
       tenantId: "acme",
@@ -255,5 +273,74 @@ describe("inProcessTransport", () => {
       Entries: [{ EventId: "evt-1" }, { EventId: "evt-2" }],
     });
     await expect(bus.publish(sampleEvent)).resolves.toBeUndefined();
+  });
+
+  it("forwards shadowMode, shadowDecision, shadowReason, suggestedModel, and SHADOW tenantStatus", async () => {
+    let seq = 0;
+    const repo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 50,
+      rateCard: pair,
+      enforcementMode: "enforce",
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: {
+        newReservationId: () => {
+          seq += 1;
+          return `res_inproc_sh_${seq}`;
+        },
+      },
+    });
+    repo.debugState().caps.set(capMapKey("pilot", "2026-12"), {
+      tenantId: "pilot",
+      period: "2026-12",
+      hardCapMicroUsd: 50,
+      spentMicroUsd: 35,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 15,
+      status: "SHADOW",
+      softWarnPct: 80,
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    });
+
+    const transport = inProcessTransport(repo);
+
+    // 1. Cap overflow where cheap (10) fits remaining 15 -> WOULD_DOWNGRADE + suggestedModel
+    const wouldDowngrade = await transport.reserve({
+      tenantId: "pilot",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+    });
+    expect(wouldDowngrade.ok).toBe(true);
+    if (!wouldDowngrade.ok) return;
+    expect(wouldDowngrade.value).toMatchObject({
+      reservationId: "res_inproc_sh_1",
+      tenantId: "pilot",
+      requestedModel: "flagship",
+      approvedModel: "flagship",
+      estMicroUsd: 100,
+      downgraded: false,
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DOWNGRADE",
+      shadowReason: "CAP_OVERFLOW_DOWNGRADE",
+      suggestedModel: "cheap",
+    });
+
+    // 2. Over cap where neither flagship nor cheap fits -> WOULD_DENY / BUDGET_EXCEEDED
+    const wouldDeny = await transport.reserve({
+      tenantId: "pilot",
+      model: "flagship",
+      maxOutputTokens: 0,
+      estimatedInputTokens: 100,
+    });
+    expect(wouldDeny.ok).toBe(true);
+    if (!wouldDeny.ok) return;
+    expect(wouldDeny.value).toMatchObject({
+      reservationId: "res_inproc_sh_2",
+      tenantStatus: "SHADOW",
+      shadowMode: true,
+      shadowDecision: "WOULD_DENY",
+      shadowReason: "BUDGET_EXCEEDED",
+    });
   });
 });

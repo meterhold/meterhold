@@ -365,6 +365,7 @@ export function buildSettleTransact(input: SettleWrite): TransactWriteCommandInp
           reasoningTokens: request.reasoningTokens,
           estMicroUsd: est,
           actualMicroUsd: actual,
+          ...(prevented.preventedMicroUsd > 0 ? { preventedMicroUsd: prevented.preventedMicroUsd } : {}),
           outcome: request.outcome,
           createdAt: settledAt,
           ...(costCategory === undefined ? {} : { costCategory }),
@@ -375,7 +376,12 @@ export function buildSettleTransact(input: SettleWrite): TransactWriteCommandInp
       },
     },
   ];
-  const runIds = runIdsToRelease(str(item, "runId"), str(item, "rootRunId"), includeRun);
+  const runIds = runIdsToRelease(
+    str(item, "runId"),
+    str(item, "rootRunId"),
+    includeRun,
+    input.excludedRunIds,
+  );
   for (const runId of runIds) {
     items.push(runRelease(tableName, tenantId, runId, open, est, actual, refund));
   }
@@ -390,46 +396,55 @@ export function settleClauseIndices(
   item: Item,
   includeRun: boolean,
   includeDedupe = true,
-): { runIndices: number[]; dedupeIndex?: number } {
-  const runIds = runIdsToRelease(str(item, "runId"), str(item, "rootRunId"), includeRun);
+  excludedRunIds?: ReadonlySet<string>,
+): { runIndices: number[]; runIds: string[]; dedupeIndex?: number } {
+  const runIds = runIdsToRelease(str(item, "runId"), str(item, "rootRunId"), includeRun, excludedRunIds);
   const runIndices = runIds.map((_, offset) => 3 + offset);
   const hasDedupe =
     includeDedupe && str(item, "dedupeKey") !== undefined && str(item, "tenantId") !== undefined;
   const dedupeIndex = hasDedupe ? 3 + runIds.length : undefined;
-  return dedupeIndex === undefined ? { runIndices } : { runIndices, dedupeIndex };
+  return dedupeIndex === undefined ? { runIndices, runIds } : { runIndices, runIds, dedupeIndex };
 }
 
 export function dropFailedSettleClauses(
   reasons: readonly CancellationReason[] | undefined,
-  indices: { runIndices: number[]; dedupeIndex?: number },
-): { dropRun: boolean; dropDedupe: boolean } | undefined {
+  indices: { runIndices: number[]; runIds?: readonly string[]; dedupeIndex?: number },
+): { dropRunIds: Set<string>; dropDedupe: boolean } | undefined {
   if (!reasons || reasons.length === 0) return undefined;
+  const dropRunIds = new Set<string>();
   if (indices.dedupeIndex !== undefined && onlyIndexFailed(reasons, indices.dedupeIndex)) {
-    return { dropRun: false, dropDedupe: true };
+    return { dropRunIds, dropDedupe: true };
   }
-  const runSet = new Set(indices.runIndices);
-  let dropRun = false;
+  const runIdByIndex = new Map<number, string>();
+  for (let i = 0; i < indices.runIndices.length; i += 1) {
+    const idx = indices.runIndices[i];
+    if (idx !== undefined) {
+      runIdByIndex.set(idx, indices.runIds?.[i] ?? String(idx));
+    }
+  }
   let dropDedupe = false;
   for (let pos = 0; pos < reasons.length; pos += 1) {
     const code = reasons[pos]?.Code;
     if (code === undefined || code === "None") continue;
     if (code !== "ConditionalCheckFailed") return undefined;
-    if (runSet.has(pos)) dropRun = true;
+    const runId = runIdByIndex.get(pos);
+    if (runId !== undefined) dropRunIds.add(runId);
     else if (pos === indices.dedupeIndex) dropDedupe = true;
     else return undefined;
   }
-  return dropRun || dropDedupe ? { dropRun, dropDedupe } : undefined;
+  return dropRunIds.size > 0 || dropDedupe ? { dropRunIds, dropDedupe } : undefined;
 }
 
 function runIdsToRelease(
   runId: string | undefined,
   rootRunId: string | undefined,
   includeRun: boolean,
+  excludedRunIds?: ReadonlySet<string>,
 ): string[] {
   if (!includeRun) return [];
   const ids: string[] = [];
-  if (runId) ids.push(runId);
-  if (rootRunId && rootRunId !== runId) ids.push(rootRunId);
+  if (runId && !excludedRunIds?.has(runId)) ids.push(runId);
+  if (rootRunId && rootRunId !== runId && !excludedRunIds?.has(rootRunId)) ids.push(rootRunId);
   return ids;
 }
 
