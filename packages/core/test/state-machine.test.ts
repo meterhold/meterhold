@@ -1000,4 +1000,481 @@ describe("state machine", () => {
     }
     expect(frozenDb.caps.get(capMapKey("acme", "2026-12"))?.status).toBe("FROZEN");
   });
+
+  it("autoThrottleOnSoftWarn transitions ACTIVE -> THROTTLED when soft-warn is crossed via fallbackReserve", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+    const cfg = engine(now, {
+      defaultHardCapMicroUsd: 100,
+      softWarnPct: 80,
+      autoThrottleOnSoftWarn: true,
+    });
+
+    // Spend 75 of 100 (below 80% soft-warn, so status stays ACTIVE)
+    const initial = applyReserve(db, request({ estMicroUsd: 75 }), cfg);
+    expect(initial.ok).toBe(true);
+    if (!initial.ok) return;
+    expect(initial.tenantStatus).toBe("ACTIVE");
+    expect(initial.events).toEqual([]);
+    const settled = applySettle(
+      db,
+      {
+        reservationId: initial.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        actualMicroUsd: 75,
+        outcome: "COMPLETED",
+      },
+      cfg,
+    );
+    expect(settled.ok).toBe(true);
+    expect(db.caps.get(capMapKey("acme", "2026-12"))?.status).toBe("ACTIVE");
+
+    // Primary flagship quotes 100 (> 25 headroom), fallback cheap quotes 10 (75 + 10 = 85 >= 80%)
+    const fallbackCrossed = applyReserve(db, request({ estimatedInputTokens: 100 }), cfg);
+    expect(fallbackCrossed.ok).toBe(true);
+    if (!fallbackCrossed.ok) return;
+    expect(fallbackCrossed.downgraded).toBe(true);
+    expect(fallbackCrossed.approvedModel).toBe("cheap");
+    expect(fallbackCrossed.estMicroUsd).toBe(10);
+    expect(fallbackCrossed.tenantStatus).toBe("THROTTLED");
+    expect(fallbackCrossed.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+    expect(db.caps.get(capMapKey("acme", "2026-12"))?.status).toBe("THROTTLED");
+  });
+
+  it("persists preventedMicroUsd on LedgerRecord when fallback or salvage savings > 0 and omits it when 0", () => {
+    const db = createMemoryDb();
+    const now = new Date("2026-12-21T00:00:00.000Z");
+
+    // 1. Fallback downgrade savings > 0
+    const tightCfg = engine(now, { defaultHardCapMicroUsd: 50 });
+    const downgraded = applyReserve(db, request({ estimatedInputTokens: 100 }), tightCfg);
+    expect(downgraded.ok).toBe(true);
+    if (!downgraded.ok) return;
+    expect(downgraded.downgraded).toBe(true);
+    const downgradedSettled = applySettle(
+      db,
+      {
+        reservationId: downgraded.reservationId,
+        inputTokens: 100,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+      },
+      tightCfg,
+    );
+    expect(downgradedSettled.ok).toBe(true);
+    if (!downgradedSettled.ok) return;
+    expect(downgradedSettled.receipt.preventedMicroUsd).toBe(90);
+    expect(db.ledger[0]?.preventedMicroUsd).toBe(90);
+
+    // 2. Loop salvage savings > 0
+    const roomyDb = createMemoryDb();
+    const roomyCfg = engine(now, { defaultHardCapMicroUsd: 10_000 });
+    const salvageHold = applyReserve(
+      roomyDb,
+      request({ tenantId: "beta", model: "cheap", estimatedInputTokens: 100 }),
+      roomyCfg,
+    );
+    expect(salvageHold.ok).toBe(true);
+    if (!salvageHold.ok) return;
+    const salvageSettled = applySettle(
+      roomyDb,
+      {
+        reservationId: salvageHold.reservationId,
+        inputTokens: 100,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+        isSalvageTurn: true,
+        maxExpectedLoopSteps: 10,
+        salvageTriggerStep: 3,
+        preSalvageStepEstMicroUsd: 100,
+      },
+      roomyCfg,
+    );
+    expect(salvageSettled.ok).toBe(true);
+    if (!salvageSettled.ok) return;
+    expect(salvageSettled.receipt.preventedMicroUsd).toBe(690);
+    expect(roomyDb.ledger[0]?.preventedMicroUsd).toBe(690);
+
+    // 3. Normal 0-savings settlement and CANCELLED settlement omit preventedMicroUsd
+    const normalHold = applyReserve(roomyDb, request({ tenantId: "beta", estimatedInputTokens: 100 }), roomyCfg);
+    const cancelledHold = applyReserve(roomyDb, request({ tenantId: "beta", estimatedInputTokens: 100 }), roomyCfg);
+    if (!normalHold.ok || !cancelledHold.ok) throw new Error("expected holds");
+    applySettle(
+      roomyDb,
+      {
+        reservationId: normalHold.reservationId,
+        inputTokens: 100,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+      },
+      roomyCfg,
+    );
+    applySettle(
+      roomyDb,
+      {
+        reservationId: cancelledHold.reservationId,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outcome: "CANCELLED",
+      },
+      roomyCfg,
+    );
+    expect(roomyDb.ledger[1]?.preventedMicroUsd).toBeUndefined();
+    expect("preventedMicroUsd" in (roomyDb.ledger[1] ?? {})).toBe(false);
+    expect(roomyDb.ledger[2]?.preventedMicroUsd).toBeUndefined();
+    expect("preventedMicroUsd" in (roomyDb.ledger[2] ?? {})).toBe(false);
+  });
+
+  it("shadow mode admits over-cap, frozen, run-cap, loop, and downgrade requests with shadowMode: true without mutating CAP.status, preserves paid-action dedupe and spent+reserved+headroom===hardCap across negative headroom, and enforces immediately on cutover", async () => {
+    const db = createMemoryDb();
+    let now = new Date("2026-12-21T00:00:00.000Z");
+    const period = "2026-12";
+    let seq = 0;
+    const makeCfg = (overrides: Partial<EngineConfig> = {}): EngineConfig => ({
+      defaultHardCapMicroUsd: 100,
+      rateCard: card,
+      breachAlertCooldownSeconds: 300,
+      softWarnPct: 80,
+      autoThrottleOnSoftWarn: true,
+      enforcementMode: "shadow",
+      now,
+      newReservationId: () => {
+        seq += 1;
+        return `res_shadow_${seq}`;
+      },
+      ...overrides,
+    });
+
+    const assertCapInvariant = (tenantId: string) => {
+      const cap = db.caps.get(capMapKey(tenantId, period));
+      expect(cap).toBeDefined();
+      if (!cap) return;
+      expect(cap.spentMicroUsd + cap.reservedMicroUsd + cap.headroomMicroUsd).toBe(cap.hardCapMicroUsd);
+    };
+
+    // Protocol/config errors are NEVER shadowed (UNKNOWN_MODEL -> 400, TENANT_CAP_NOT_FOUND -> 404)
+    const badModel = applyReserve(db, request({ model: "nonexistent" }), makeCfg());
+    expect(badModel.ok).toBe(false);
+    if (!badModel.ok) expect(badModel.error).toBe("UNKNOWN_MODEL");
+
+    const missingCap = applyReserve(
+      db,
+      request({ tenantId: "unseeded" }),
+      makeCfg({ defaultHardCapMicroUsd: 0 }),
+    );
+    expect(missingCap.ok).toBe(false);
+    if (!missingCap.ok) {
+      expect(missingCap.httpStatus).toBe(404);
+      expect(missingCap.error).toBe("TENANT_CAP_NOT_FOUND");
+    }
+
+    // Expired leases are reclaimed BEFORE shadow over-cap evaluation so wouldBlockMicroUsd is not inflated
+    const shortHold = applyReserve(
+      db,
+      request({ tenantId: "reclaim-tenant", estMicroUsd: 100, reservationLeaseTtlSeconds: 60 }),
+      makeCfg(),
+    );
+    expect(shortHold.ok).toBe(true);
+    now = new Date(now.getTime() + 61_000);
+    const postExpiry = applyReserve(
+      db,
+      request({ tenantId: "reclaim-tenant", estMicroUsd: 50 }),
+      makeCfg(),
+    );
+    expect(postExpiry.ok).toBe(true);
+    if (!postExpiry.ok) return;
+    expect(postExpiry.shadowMode).toBe(true);
+    expect(postExpiry.shadowDecision).toBeUndefined();
+    expect(db.caps.get(capMapKey("reclaim-tenant", period))?.wouldBlockMicroUsd).toBeUndefined();
+    assertCapInvariant("reclaim-tenant");
+
+    // 1. Soft-warn crossing under global shadow + autoThrottleOnSoftWarn emits event WITHOUT mutating status
+    const softCross = applyReserve(db, request({ estimatedInputTokens: 80 }), makeCfg());
+    expect(softCross.ok).toBe(true);
+    if (!softCross.ok) return;
+    expect(softCross.shadowMode).toBe(true);
+    expect(softCross.shadowDecision).toBeUndefined();
+    expect(softCross.tenantStatus).toBe("ACTIVE");
+    expect(softCross.events.map((e) => e.detailType)).toEqual(["BudgetThresholdReached"]);
+    expect(db.caps.get(capMapKey("acme", period))?.status).toBe("ACTIVE");
+    assertCapInvariant("acme");
+
+    // 2. Subsequent flagship request within remaining 20 headroom triggers counterfactual THROTTLED_DOWNGRADE
+    const wouldThrottleDowngrade = applyReserve(db, request({ estimatedInputTokens: 10 }), makeCfg());
+    expect(wouldThrottleDowngrade.ok).toBe(true);
+    if (!wouldThrottleDowngrade.ok) return;
+    expect(wouldThrottleDowngrade.approvedModel).toBe("flagship");
+    expect(wouldThrottleDowngrade.downgraded).toBe(false);
+    expect(wouldThrottleDowngrade.estMicroUsd).toBe(10);
+    expect(wouldThrottleDowngrade.shadowMode).toBe(true);
+    expect(wouldThrottleDowngrade.shadowDecision).toBe("WOULD_DOWNGRADE");
+    expect(wouldThrottleDowngrade.shadowReason).toBe("THROTTLED_DOWNGRADE");
+    expect(wouldThrottleDowngrade.suggestedModel).toBe("cheap");
+    assertCapInvariant("acme");
+
+    // 3. Primary overflows remaining 10 headroom (est=100), fallback cheap fits (est=10) -> CAP_OVERFLOW_DOWNGRADE
+    const wouldOverflowDowngrade = applyReserve(db, request({ estimatedInputTokens: 100 }), makeCfg());
+    expect(wouldOverflowDowngrade.ok).toBe(true);
+    if (!wouldOverflowDowngrade.ok) return;
+    expect(wouldOverflowDowngrade.approvedModel).toBe("flagship");
+    expect(wouldOverflowDowngrade.downgraded).toBe(false);
+    expect(wouldOverflowDowngrade.estMicroUsd).toBe(100);
+    expect(wouldOverflowDowngrade.shadowMode).toBe(true);
+    expect(wouldOverflowDowngrade.shadowDecision).toBe("WOULD_DOWNGRADE");
+    expect(wouldOverflowDowngrade.shadowReason).toBe("CAP_OVERFLOW_DOWNGRADE");
+    expect(wouldOverflowDowngrade.suggestedModel).toBe("cheap");
+    expect(db.caps.get(capMapKey("acme", period))?.headroomMicroUsd).toBe(-90);
+    assertCapInvariant("acme");
+
+    // 4. Both primary and fallback overflow -> WOULD_DENY / BUDGET_EXCEEDED + BudgetBreached + idempotent replay
+    const wouldDenyCap = applyReserve(
+      db,
+      request({ estimatedInputTokens: 200, idempotencyKey: "shadow-idem-1" }),
+      makeCfg(),
+    );
+    expect(wouldDenyCap.ok).toBe(true);
+    if (!wouldDenyCap.ok) return;
+    expect(wouldDenyCap.shadowMode).toBe(true);
+    expect(wouldDenyCap.shadowDecision).toBe("WOULD_DENY");
+    expect(wouldDenyCap.shadowReason).toBe("BUDGET_EXCEEDED");
+    expect(wouldDenyCap.events.map((e) => e.detailType)).toEqual(["BudgetBreached"]);
+    assertCapInvariant("acme");
+
+    const idemReplay = applyReserve(
+      db,
+      request({ estimatedInputTokens: 200, idempotencyKey: "shadow-idem-1" }),
+      makeCfg(),
+    );
+    expect(idemReplay.ok).toBe(true);
+    if (!idemReplay.ok) return;
+    expect(idemReplay.idempotent).toBe(true);
+    expect(idemReplay.shadowMode).toBe(true);
+    expect(idemReplay.shadowDecision).toBe("WOULD_DENY");
+    expect(idemReplay.shadowReason).toBe("BUDGET_EXCEEDED");
+    expect(idemReplay.tenantStatus).toBe("ACTIVE");
+    expect(db.caps.get(capMapKey("acme", period))?.wouldBlockMicroUsd).toBe(200);
+    expect(db.caps.get(capMapKey("acme", period))?.shadowDeniedCount).toBe(1);
+
+    // Settle the over-cap shadow reservation and verify terminal idempotency conflict (409) is NOT shadowed
+    const settledOverCap = applySettle(
+      db,
+      {
+        reservationId: wouldDenyCap.reservationId,
+        inputTokens: 180,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        outcome: "COMPLETED",
+      },
+      makeCfg(),
+    );
+    expect(settledOverCap.ok).toBe(true);
+    assertCapInvariant("acme");
+
+    const terminalConflict = applyReserve(
+      db,
+      request({ estimatedInputTokens: 200, idempotencyKey: "shadow-idem-1" }),
+      makeCfg(),
+    );
+    expect(terminalConflict.ok).toBe(false);
+    if (!terminalConflict.ok) {
+      expect(terminalConflict.httpStatus).toBe(409);
+      expect(terminalConflict.error).toBe("IDEMPOTENCY_CONFLICT");
+    }
+
+    // 5. Run-cap & loop counterfactuals under shadow mode preserve run invariants across negative headroom
+    const stepFp = "a".repeat(32);
+    const loop1 = applyReserve(
+      db,
+      request({ estMicroUsd: 30, runId: "run-shadow", runHardCapMicroUsd: 40, stepFingerprint: stepFp }),
+      makeCfg(),
+    );
+    expect(loop1.ok && loop1.shadowDecision).toBe("WOULD_DENY");
+    if (loop1.ok) expect(loop1.shadowReason).toBe("BUDGET_EXCEEDED");
+
+    const loop2 = applyReserve(
+      db,
+      request({ estMicroUsd: 30, runId: "run-shadow", runHardCapMicroUsd: 40, stepFingerprint: stepFp }),
+      makeCfg(),
+    );
+    expect(loop2.ok).toBe(true);
+    if (!loop2.ok) return;
+    expect(loop2.shadowDecision).toBe("WOULD_DENY");
+    expect(loop2.shadowReason).toBe("RUN_BUDGET_EXCEEDED");
+    const runRec = db.runs.get(runMapKey("acme", "run-shadow"))!;
+    expect(runRec.spentMicroUsd + runRec.reservedMicroUsd + runRec.headroomMicroUsd).toBe(
+      runRec.hardCapMicroUsd,
+    );
+    expect(runRec.headroomMicroUsd).toBe(-20);
+
+    const loop3 = applyReserve(
+      db,
+      request({ estMicroUsd: 30, runId: "run-shadow", runHardCapMicroUsd: 40, stepFingerprint: stepFp }),
+      makeCfg(),
+    );
+    expect(loop3.ok).toBe(true);
+    if (!loop3.ok) return;
+    expect(loop3.shadowDecision).toBe("WOULD_DENY");
+    expect(loop3.shadowReason).toBe("LOOP_DETECTED");
+    expect(loop3.suggestedModel).toBe("cheap");
+
+    // Root-run cap overflow under shadow mode also records RUN_BUDGET_EXCEEDED and negative root headroom
+    const rootShadow = applyReserve(
+      db,
+      request({
+        tenantId: "root-tenant",
+        estMicroUsd: 60,
+        runId: "child-a",
+        runHardCapMicroUsd: 100,
+        rootRunId: "root-a",
+        maxRootRunMicroUsd: 40,
+      }),
+      makeCfg({ defaultHardCapMicroUsd: 500 }),
+    );
+    expect(rootShadow.ok).toBe(true);
+    if (!rootShadow.ok) return;
+    expect(rootShadow.shadowDecision).toBe("WOULD_DENY");
+    expect(rootShadow.shadowReason).toBe("RUN_BUDGET_EXCEEDED");
+    const rootRec = db.runs.get(runMapKey("root-tenant", "root-a"))!;
+    expect(rootRec.headroomMicroUsd).toBe(-20);
+    expect(rootRec.spentMicroUsd + rootRec.reservedMicroUsd + rootRec.headroomMicroUsd).toBe(
+      rootRec.hardCapMicroUsd,
+    );
+
+    // 6. FROZEN cap under global shadow mode admits with TENANT_FROZEN without mutating FROZEN or lying in tenantStatus
+    db.caps.get(capMapKey("acme", period))!.status = "FROZEN";
+    const frozenShadow = applyReserve(db, request({ estMicroUsd: 10 }), makeCfg());
+    expect(frozenShadow.ok).toBe(true);
+    if (!frozenShadow.ok) return;
+    expect(frozenShadow.shadowMode).toBe(true);
+    expect(frozenShadow.shadowDecision).toBe("WOULD_DENY");
+    expect(frozenShadow.shadowReason).toBe("TENANT_FROZEN");
+    expect(frozenShadow.tenantStatus).toBeUndefined();
+    const acmeAfterFrozen = db.caps.get(capMapKey("acme", period))!;
+    expect(acmeAfterFrozen.status).toBe("FROZEN");
+    assertCapInvariant("acme");
+
+    const status = readStatus(db, "acme", period);
+    expect(status.ok).toBe(true);
+    if (status.ok) {
+      expect(status.body.wouldBlockMicroUsd).toBe(300);
+      expect(status.body.shadowDeniedCount).toBe(5);
+      expect(status.body.shadowDowngradedCount).toBe(2);
+      expect(status.body.remainingMicroUsd).toBe(acmeAfterFrozen.headroomMicroUsd);
+    }
+
+    // 7. Per-tenant SHADOW status works under enforcementMode: "enforce" while enforcing ACTIVE tenants immediately on cutover
+    db.caps.set(capMapKey("pilot", period), {
+      tenantId: "pilot",
+      period,
+      hardCapMicroUsd: 50,
+      spentMicroUsd: 0,
+      reservedMicroUsd: 0,
+      headroomMicroUsd: 50,
+      status: "SHADOW",
+      softWarnPct: 80,
+      updatedAt: now.toISOString(),
+    });
+    const pilotHold = applyReserve(
+      db,
+      request({ tenantId: "pilot", model: "cheap", estMicroUsd: 80 }),
+      makeCfg({ enforcementMode: "enforce" }),
+    );
+    expect(pilotHold.ok).toBe(true);
+    if (!pilotHold.ok) return;
+    expect(pilotHold.shadowMode).toBe(true);
+    expect(pilotHold.tenantStatus).toBe("SHADOW");
+    expect(pilotHold.shadowDecision).toBe("WOULD_DENY");
+    expect(pilotHold.shadowReason).toBe("BUDGET_EXCEEDED");
+    expect(db.caps.get(capMapKey("pilot", period))?.status).toBe("SHADOW");
+    assertCapInvariant("pilot");
+
+    // Cutover to enforce: FROZEN acme immediately denies TENANT_FROZEN; flipping acme & pilot to ACTIVE immediately denies BUDGET_EXCEEDED
+    const enforcedFrozen = applyReserve(
+      db,
+      request({ estMicroUsd: 5 }),
+      makeCfg({ enforcementMode: "enforce" }),
+    );
+    expect(enforcedFrozen.ok).toBe(false);
+    if (!enforcedFrozen.ok) expect(enforcedFrozen.error).toBe("TENANT_FROZEN");
+
+    db.caps.get(capMapKey("acme", period))!.status = "ACTIVE";
+    const enforcedOverCap = applyReserve(
+      db,
+      request({ model: "cheap", estMicroUsd: 5 }),
+      makeCfg({ enforcementMode: "enforce" }),
+    );
+    expect(enforcedOverCap.ok).toBe(false);
+    if (!enforcedOverCap.ok) expect(enforcedOverCap.error).toBe("BUDGET_EXCEEDED");
+
+    db.caps.get(capMapKey("pilot", period))!.status = "ACTIVE";
+    const pilotCutover = applyReserve(
+      db,
+      request({ tenantId: "pilot", model: "cheap", estMicroUsd: 1 }),
+      makeCfg({ enforcementMode: "enforce" }),
+    );
+    expect(pilotCutover.ok).toBe(false);
+    if (!pilotCutover.ok) expect(pilotCutover.error).toBe("BUDGET_EXCEEDED");
+
+    // 8. Paid-action idempotency (IN_FLIGHT_CONFLICT + DEDUPED_REPLAY) is NEVER bypassed in shadow mode
+    const shadowRepo = new InMemoryBudgetRepository({
+      clock: { now: () => now },
+      defaultHardCapMicroUsd: 1_000,
+      enforcementMode: "shadow",
+    });
+    const actionPayload = {
+      tenantId: "paid-tenant",
+      kind: "action",
+      actionName: "stripe.charge",
+      estMicroUsd: 5_000,
+      toolVendor: "stripe",
+      actionId: "chg-1",
+      args: { amountCents: 500 },
+    };
+    const actionFirst = await shadowRepo.reserve(actionPayload);
+    expect(actionFirst.ok).toBe(true);
+    if (!actionFirst.ok) return;
+    expect(actionFirst.shadowMode).toBe(true);
+    expect(actionFirst.shadowDecision).toBe("WOULD_DENY");
+    expect(actionFirst.shadowReason).toBe("BUDGET_EXCEEDED");
+
+    const actionConflict = await shadowRepo.reserve(actionPayload);
+    expect(actionConflict.ok).toBe(false);
+    if (!actionConflict.ok) {
+      expect(actionConflict.httpStatus).toBe(409);
+      expect(actionConflict.error).toBe("IN_FLIGHT_CONFLICT");
+    }
+
+    const actionSettled = await shadowRepo.settle({
+      reservationId: actionFirst.reservationId,
+      actualMicroUsd: 5_000,
+      outcome: "COMPLETED",
+      receiptSummary: "stripe-receipt-1",
+    });
+    expect(actionSettled.ok).toBe(true);
+
+    const actionReplay = await shadowRepo.reserve(actionPayload);
+    expect(actionReplay.ok).toBe(true);
+    if (!actionReplay.ok) return;
+    expect(actionReplay.decision).toBe("DEDUPED_REPLAY");
+    expect(actionReplay.chargedMicroUsd).toBe(0);
+    expect(actionReplay.preventedMicroUsd).toBe(5_000);
+  });
 });

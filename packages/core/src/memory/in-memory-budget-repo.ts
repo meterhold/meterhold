@@ -10,7 +10,7 @@ import {
   type MemoryDb,
   type TenantCapSeed,
 } from "../domain/state-machine.js";
-import type { RateCard, ReserveResult, SettleResult, StatusResult } from "../domain/types.js";
+import type { EnforcementMode, RateCard, ReserveResult, SettleResult, StatusResult } from "../domain/types.js";
 import type { BudgetRepositoryPort } from "../ports/budget-repo.js";
 import { systemClock, type ClockPort } from "../ports/clock.js";
 import { createRandomIdGenerator, type IdGeneratorPort } from "../ports/id-generator.js";
@@ -24,6 +24,7 @@ export interface InMemoryBudgetOptions {
   breachAlertCooldownSeconds?: number;
   softWarnPct?: number;
   autoThrottleOnSoftWarn?: boolean;
+  enforcementMode?: EnforcementMode;
   defaultRunHardCapMicroUsd?: number;
 }
 
@@ -110,6 +111,7 @@ export class InMemoryBudgetRepository implements BudgetRepositoryPort {
       breachAlertCooldownSeconds: this.options.breachAlertCooldownSeconds ?? 300,
       softWarnPct: this.options.softWarnPct ?? 80,
       autoThrottleOnSoftWarn: this.options.autoThrottleOnSoftWarn ?? false,
+      enforcementMode: this.options.enforcementMode ?? "enforce",
       now: (this.options.clock ?? systemClock).now(),
       newReservationId: () => this.ids.newReservationId(),
     };

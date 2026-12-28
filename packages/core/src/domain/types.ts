@@ -1,4 +1,13 @@
-export type TenantStatus = "ACTIVE" | "THROTTLED" | "FROZEN";
+export type TenantStatus = "ACTIVE" | "THROTTLED" | "FROZEN" | "SHADOW";
+export type EnforcementMode = "enforce" | "shadow";
+export type ShadowDecision = "WOULD_DENY" | "WOULD_DOWNGRADE";
+export type ShadowReason =
+  | "BUDGET_EXCEEDED"
+  | "RUN_BUDGET_EXCEEDED"
+  | "LOOP_DETECTED"
+  | "TENANT_FROZEN"
+  | "THROTTLED_DOWNGRADE"
+  | "CAP_OVERFLOW_DOWNGRADE";
 export type ReservationStatus = "OPEN" | "SETTLED" | "CANCELLED" | "EXPIRED";
 export type SettlementOutcome = "COMPLETED" | "CANCELLED" | "FAILED_RETRYABLE";
 export type LoopPattern = "IDENTICAL_RETRY" | "PING_PONG";
@@ -81,6 +90,9 @@ export interface CapRecord {
   preventedMicroUsd?: number;
   blockedBurstMicroUsd?: number;
   deniedRequestsCount?: number;
+  wouldBlockMicroUsd?: number;
+  shadowDeniedCount?: number;
+  shadowDowngradedCount?: number;
   cogsSpentMicroUsd?: number;
   rndSpentMicroUsd?: number;
   evalSpentMicroUsd?: number;
@@ -113,6 +125,10 @@ export interface ReservationRecord {
   costCategory?: CostCategory;
   settledAfterExpiry?: boolean;
   receiptSummary?: string;
+  shadowMode?: boolean;
+  shadowDecision?: ShadowDecision;
+  shadowReason?: ShadowReason;
+  suggestedModel?: string;
 }
 
 export interface RunRecord {
@@ -142,6 +158,7 @@ export interface LedgerRecord {
   reasoningTokens: number;
   estMicroUsd: number;
   actualMicroUsd: number;
+  preventedMicroUsd?: number;
   outcome: SettlementOutcome;
   createdAt: string;
   costCategory?: CostCategory;
@@ -175,7 +192,11 @@ export interface ReserveSuccess {
   approvedModel: string;
   estMicroUsd: number;
   downgraded: boolean;
-  tenantStatus?: "ACTIVE" | "THROTTLED";
+  tenantStatus?: "ACTIVE" | "THROTTLED" | "SHADOW";
+  shadowMode?: boolean;
+  shadowDecision?: ShadowDecision;
+  shadowReason?: ShadowReason;
+  suggestedModel?: string;
   expiresAt: string;
   idempotent: boolean;
   decision?: "DEDUPED_REPLAY";
@@ -224,6 +245,9 @@ export interface TenantStatusBody {
   preventedMicroUsd?: number;
   blockedBurstMicroUsd?: number;
   deniedRequestsCount?: number;
+  wouldBlockMicroUsd?: number;
+  shadowDeniedCount?: number;
+  shadowDowngradedCount?: number;
   cogsSpentMicroUsd?: number;
   rndSpentMicroUsd?: number;
   evalSpentMicroUsd?: number;

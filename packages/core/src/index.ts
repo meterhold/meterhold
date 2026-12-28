@@ -27,6 +27,9 @@ export {
 } from "./domain/types.js";
 export type {
   TenantStatus,
+  EnforcementMode,
+  ShadowDecision,
+  ShadowReason,
   ReservationStatus,
   SettlementOutcome,
   LoopPattern,
@@ -51,6 +54,11 @@ export type {
   TenantStatusBody,
   StatusResult,
 } from "./domain/types.js";
+export {
+  isShadowActive,
+  classifyShadowVerdict,
+} from "./domain/shadow-policy.js";
+export type { ShadowVerdictInput, ShadowVerdict } from "./domain/shadow-policy.js";
 
 export {
   ceilMicroUsd,
