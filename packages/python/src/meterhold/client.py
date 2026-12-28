@@ -503,7 +503,7 @@ class MeterHoldClient:
             downgraded=bool(response["downgraded"]),
             post_settle=self.settle,
             extras=extras,
-            tenant_status=tenant_status if tenant_status in ("ACTIVE", "THROTTLED") else None,
+            tenant_status=tenant_status if tenant_status in ("ACTIVE", "THROTTLED", "SHADOW") else None,
         )
 
     def noop_lease(self, model: str, downgraded: bool = False) -> ReservationLease:
@@ -1026,7 +1026,7 @@ class AsyncMeterHoldClient:
             downgraded=bool(response["downgraded"]),
             post_settle=self.settle,
             extras=extras,
-            tenant_status=tenant_status if tenant_status in ("ACTIVE", "THROTTLED") else None,
+            tenant_status=tenant_status if tenant_status in ("ACTIVE", "THROTTLED", "SHADOW") else None,
         )
 
     def noop_lease(self, model: str, downgraded: bool = False) -> AsyncReservationLease:

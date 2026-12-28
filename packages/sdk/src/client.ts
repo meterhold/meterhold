@@ -1,3 +1,9 @@
+import {
+  getDefaultContextProvider,
+  resolveContextualTenantId,
+  type MeterHoldContext,
+  type MeterHoldContextProvider,
+} from "./context.js";
 import type { SdkRateCard } from "./default-rate-card.generated.js";
 import { MeterHoldDeniedError, MeterHoldUnavailableError } from "./errors.js";
 import { ReservationLease, type CostCategory, type SettlementReceipt } from "./lease.js";
@@ -5,6 +11,15 @@ import { RunTranche, type TrancheConfig } from "./tranche.js";
 import { withCap, type CapFnResult, type CapRequest, type CapSuccess, type LeaseView } from "./with-cap.js";
 
 export type UnavailablePolicy = "fail-closed" | "fail-open" | { fallbackModel: string };
+
+export type ShadowDecision = "WOULD_DENY" | "WOULD_DOWNGRADE";
+export type ShadowReason =
+  | "BUDGET_EXCEEDED"
+  | "RUN_BUDGET_EXCEEDED"
+  | "LOOP_DETECTED"
+  | "TENANT_FROZEN"
+  | "THROTTLED_DOWNGRADE"
+  | "CAP_OVERFLOW_DOWNGRADE";
 
 export type TransportResult<T> =
   | { ok: true; value: T }
@@ -26,10 +41,11 @@ export interface MeterHoldClientConfig {
   onUnavailable?: UnavailablePolicy;
   onDegraded?: (error: Error) => void;
   rateCard?: SdkRateCard;
+  contextProvider?: MeterHoldContextProvider;
 }
 
 export interface ReserveBody {
-  tenantId: string;
+  tenantId?: string;
   model?: string;
   maxOutputTokens?: number;
   maxTokens?: number;
@@ -68,7 +84,11 @@ export interface ReserveResponse {
   approvedModel: string;
   estMicroUsd: number;
   downgraded: boolean;
-  tenantStatus?: "ACTIVE" | "THROTTLED";
+  tenantStatus?: "ACTIVE" | "THROTTLED" | "SHADOW";
+  shadowMode?: boolean;
+  shadowDecision?: ShadowDecision;
+  shadowReason?: ShadowReason;
+  suggestedModel?: string;
   expiresAt: string;
   idempotent: boolean;
   decision?: "DEDUPED_REPLAY";
@@ -87,12 +107,14 @@ export class MeterHoldClient {
   readonly #endpoint: string;
   readonly #headers: Record<string, string>;
   readonly #transport: MeterHoldTransport | undefined;
+  readonly #contextProvider: MeterHoldContextProvider | undefined;
 
   constructor(config: MeterHoldClientConfig) {
     if (!config.transport && (config.endpoint === undefined || config.endpoint.length === 0)) {
       throw new Error("MeterHoldClient requires an endpoint or a transport");
     }
     this.#transport = config.transport;
+    this.#contextProvider = config.contextProvider;
     this.#fetch = config.fetchImpl ?? fetch;
     this.#endpoint = (config.endpoint ?? "").replace(/\/$/, "");
     this.timeoutMs = config.timeoutMs ?? 3000;
@@ -106,9 +128,41 @@ export class MeterHoldClient {
     if (config.apiKey !== undefined) this.#headers["x-meterhold-key"] = config.apiKey;
   }
 
-  reserve(body: ReserveBody): Promise<ReserveResponse> {
-    if (this.#transport) return this.#invoke(() => this.#transport!.reserve(body));
-    return this.#request<ReserveResponse>("/v1/reserve", body);
+  getContext(): Readonly<MeterHoldContext> | undefined {
+    return (this.#contextProvider ?? getDefaultContextProvider()).getContext();
+  }
+
+  hydrateReserveBody<T extends ReserveBody>(
+    body: T,
+    options?: { skipRunScope?: boolean },
+  ): T & { tenantId: string } {
+    const ctx = this.getContext();
+    const tenantId = resolveContextualTenantId(body.tenantId, ctx);
+    const costCategory = body.costCategory ?? ctx?.costCategory;
+    const skipRunScope = options?.skipRunScope === true;
+    const runId = skipRunScope ? body.runId : (body.runId ?? ctx?.runId);
+    const rootRunId = skipRunScope ? body.rootRunId : (body.rootRunId ?? ctx?.rootRunId);
+    const maxRootRunMicroUsd = skipRunScope
+      ? body.maxRootRunMicroUsd
+      : (body.maxRootRunMicroUsd ??
+        (rootRunId !== undefined && rootRunId === ctx?.rootRunId
+          ? ctx?.maxRootRunMicroUsd
+          : undefined));
+
+    return {
+      ...body,
+      tenantId,
+      ...(costCategory === undefined ? {} : { costCategory }),
+      ...(runId === undefined ? {} : { runId }),
+      ...(rootRunId === undefined ? {} : { rootRunId }),
+      ...(maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd }),
+    };
+  }
+
+  async reserve(body: ReserveBody, options?: { skipRunScope?: boolean }): Promise<ReserveResponse> {
+    const hydrated = this.hydrateReserveBody(body, options);
+    if (this.#transport) return this.#invoke(() => this.#transport!.reserve(hydrated));
+    return this.#request<ReserveResponse>("/v1/reserve", hydrated);
   }
 
   settle(body: Record<string, unknown>): Promise<SettlementReceipt> {
@@ -139,8 +193,8 @@ export class MeterHoldClient {
 
   async holdAction<T>(
     input: {
-      tenantId: string;
-      runId: string;
+      tenantId?: string;
+      runId?: string;
       action: string;
       estMicroUsd: number;
       actualMicroUsd?: number;
@@ -171,25 +225,42 @@ export class MeterHoldClient {
     | { decision: "DEDUPED_REPLAY"; chargedMicroUsd: 0; preventedMicroUsd: number; cachedReceipt?: Record<string, unknown> }
     | { decision: "IN_FLIGHT_CONFLICT"; retryAfterMs: number }
   > {
+    const ctx = this.getContext();
+    const tenantId = resolveContextualTenantId(input.tenantId, ctx);
+    const runId = input.runId ?? ctx?.runId;
+    if (typeof runId !== "string" || runId.trim().length === 0) {
+      throw new MeterHoldDeniedError("VALIDATION_ERROR", 400, {
+        error: "VALIDATION_ERROR",
+        message: "runId is required",
+      });
+    }
+    const rootRunId = input.rootRunId ?? ctx?.rootRunId;
+    const maxRootRunMicroUsd =
+      input.maxRootRunMicroUsd ??
+      (rootRunId !== undefined && rootRunId === ctx?.rootRunId
+        ? ctx?.maxRootRunMicroUsd
+        : undefined);
+    const costCategory = input.costCategory ?? ctx?.costCategory;
+
     const estMicroUsd = actionEstimate(input);
     let reserved: ReserveResponse;
     try {
       reserved = await this.reserve({
-        tenantId: input.tenantId,
+        tenantId,
         kind: "action",
         actionName: input.action,
         estMicroUsd,
         maxOutputTokens: 0,
-        runId: input.runId,
+        runId,
         runHardCapMicroUsd: input.maxRunMicroUsd ?? estMicroUsd,
-        ...(input.rootRunId === undefined ? {} : { rootRunId: input.rootRunId }),
-        ...(input.maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd: input.maxRootRunMicroUsd }),
+        ...(rootRunId === undefined ? {} : { rootRunId }),
+        ...(maxRootRunMicroUsd === undefined ? {} : { maxRootRunMicroUsd }),
         ...(input.stepFingerprint === undefined ? {} : { stepFingerprint: input.stepFingerprint }),
         ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
         ...(input.actionId === undefined ? {} : { actionId: input.actionId }),
         ...(input.toolVendor === undefined ? {} : { toolVendor: input.toolVendor }),
         ...(input.args === undefined ? {} : { args: input.args }),
-        ...(input.costCategory === undefined ? {} : { costCategory: input.costCategory }),
+        ...(costCategory === undefined ? {} : { costCategory }),
         ...(input.leaseTtlSeconds === undefined ? {} : { leaseTtlSeconds: input.leaseTtlSeconds }),
         ...(input.idempotency === undefined ? {} : { idempotency: input.idempotency }),
       });
@@ -208,20 +279,34 @@ export class MeterHoldClient {
         ...(reserved.cachedReceipt === undefined ? {} : { cachedReceipt: reserved.cachedReceipt }),
       };
     }
+
+    let value: T;
     try {
-      const value = await fn();
-      const receipt = await this.settle({
-        reservationId: reserved.reservationId,
-        actualMicroUsd: input.actualMicroUsd ?? estMicroUsd,
-        outcome: "COMPLETED",
-        ...(input.receiptSummary === undefined ? {} : { receiptSummary: input.receiptSummary }),
-      });
-      return { decision: "HELD", value, receipt, chargedMicroUsd: input.actualMicroUsd ?? estMicroUsd };
+      value = await fn();
     } catch (error) {
       const outcome = input.retryableOnThrow ? "FAILED_RETRYABLE" : "CANCELLED";
       await this.settle({ reservationId: reserved.reservationId, actualMicroUsd: 0, outcome }).catch(() => undefined);
       throw error;
     }
+
+    const chargedMicroUsd = input.actualMicroUsd ?? estMicroUsd;
+    const settleBody: Record<string, unknown> = {
+      reservationId: reserved.reservationId,
+      actualMicroUsd: chargedMicroUsd,
+      outcome: "COMPLETED",
+      ...(input.receiptSummary === undefined ? {} : { receiptSummary: input.receiptSummary }),
+    };
+    let receipt: SettlementReceipt;
+    try {
+      receipt = await this.settle(settleBody);
+    } catch (settleError) {
+      if (settleError instanceof MeterHoldUnavailableError) {
+        receipt = await this.settle(settleBody);
+      } else {
+        throw settleError;
+      }
+    }
+    return { decision: "HELD", value, receipt, chargedMicroUsd };
   }
 
   noopLease(model: string, downgraded = false): ReservationLease {

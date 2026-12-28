@@ -51,7 +51,7 @@ export class ReservationLease implements AsyncDisposable {
     readonly downgraded: boolean,
     private readonly postSettle: (body: Record<string, unknown>) => Promise<SettlementReceipt>,
     private readonly extras: Record<string, unknown> = {},
-    readonly tenantStatus?: "ACTIVE" | "THROTTLED",
+    readonly tenantStatus?: "ACTIVE" | "THROTTLED" | "SHADOW",
   ) {}
 
   settle(usage: Usage = {}): Promise<SettlementReceipt> {

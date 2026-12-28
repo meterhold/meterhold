@@ -9,7 +9,7 @@ import json
 import math
 import re
 import time
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from ._default_rate_card import DEFAULT_RATE_CARD
 from .errors import MeterHoldConfigError, MeterHoldDeniedError, MeterHoldUnavailableError
@@ -54,6 +54,9 @@ class TrancheSummaryV1(TypedDict):
     stepsCompleted: int
     downgradedSteps: int
     salvaged: bool
+    shadowMode: NotRequired[bool]
+    shadowWouldDenySteps: NotRequired[int]
+    shadowWouldDowngradeSteps: NotRequired[int]
     models: dict[str, TrancheModelStats]
 
 
@@ -72,6 +75,7 @@ class TrancheConfig:
     max_root_run_micro_usd: int | None = None
     cost_category: CostCategory | None = None
     fallback_model: str | None = None
+    shadow_mode: bool | None = None
     rate_card: Mapping[str, Mapping[str, Any]] | None = None
     clock: Callable[[], float | int | datetime] | None = None
 
@@ -120,6 +124,7 @@ def coerce_tranche_config(
                 "maxRootRunMicroUsd": config.max_root_run_micro_usd,
                 "costCategory": config.cost_category,
                 "fallbackModel": config.fallback_model,
+                "shadowMode": config.shadow_mode,
                 "rateCard": config.rate_card,
                 "clock": config.clock,
             }
@@ -159,6 +164,7 @@ def coerce_tranche_config(
         max_root_run_micro_usd=merged.get("maxRootRunMicroUsd"),
         cost_category=merged.get("costCategory"),
         fallback_model=merged.get("fallbackModel"),
+        shadow_mode=merged.get("shadowMode"),
         rate_card=merged.get("rateCard"),
         clock=merged.get("clock"),
     )
@@ -250,6 +256,12 @@ def validate_tranche_config(config: TrancheConfig) -> None:
                 "error": "VALIDATION_ERROR",
                 "message": "rootRunId must be non-empty and maxRootRunMicroUsd must be positive",
             },
+        )
+    if config.shadow_mode is not None and not isinstance(config.shadow_mode, bool):
+        raise MeterHoldDeniedError(
+            "VALIDATION_ERROR",
+            400,
+            {"error": "VALIDATION_ERROR", "message": "shadowMode must be a boolean"},
         )
 
 
@@ -511,6 +523,17 @@ def serialize_tranche_summary(summary: Mapping[str, Any]) -> str:
         reverse=True,
     )
 
+    extra_shadow_fields: dict[str, Any] = {}
+    if summary.get("shadowMode") is True:
+        extra_shadow_fields["shadowMode"] = True
+    if _is_strict_int(summary.get("shadowWouldDenySteps")) and int(summary["shadowWouldDenySteps"]) > 0:
+        extra_shadow_fields["shadowWouldDenySteps"] = int(summary["shadowWouldDenySteps"])
+    if (
+        _is_strict_int(summary.get("shadowWouldDowngradeSteps"))
+        and int(summary["shadowWouldDowngradeSteps"]) > 0
+    ):
+        extra_shadow_fields["shadowWouldDowngradeSteps"] = int(summary["shadowWouldDowngradeSteps"])
+
     for keep in range(len(entries) - 1, -1, -1):
         kept_models: dict[str, Any] = {}
         for idx in range(keep):
@@ -530,6 +553,7 @@ def serialize_tranche_summary(summary: Mapping[str, Any]) -> str:
             "stepsCompleted": int(summary.get("stepsCompleted", 0)),
             "downgradedSteps": int(summary.get("downgradedSteps", 0)),
             "salvaged": bool(summary.get("salvaged", False)),
+            **extra_shadow_fields,
             "models": kept_models,
         }
         encoded = json.dumps(candidate, separators=(",", ":"), ensure_ascii=False)
@@ -541,6 +565,7 @@ def serialize_tranche_summary(summary: Mapping[str, Any]) -> str:
         "stepsCompleted": int(summary.get("stepsCompleted", 0)),
         "downgradedSteps": int(summary.get("downgradedSteps", 0)),
         "salvaged": bool(summary.get("salvaged", False)),
+        **extra_shadow_fields,
         "models": {},
     }
     return json.dumps(fallback_summary, separators=(",", ":"), ensure_ascii=False)
@@ -680,6 +705,7 @@ class _RegisteredSubLease:
     expires_at: str
     tenant_status: ActiveTenantStatusLiteral | None
     period: str
+    shadow_mode: bool = False
 
 
 class _TrancheCore:
@@ -723,6 +749,9 @@ class _TrancheCore:
 
         self._recent_fingerprints: list[str] = []
         self._tenant_status: ActiveTenantStatusLiteral | None = None
+        self._shadow_mode: bool = bool(config.shadow_mode is True)
+        self._shadow_would_deny_steps: int = 0
+        self._shadow_would_downgrade_steps: int = 0
         self._latest_period: str = _period_from_seconds(self._now_s())
         self._latest_expires_at: str = "1970-01-01T00:00:00.000Z"
         self._sub_sequence = 0
@@ -761,13 +790,20 @@ class _TrancheCore:
             }
             for k, v in self._models.items()
         }
-        return {
+        summary: TrancheSummaryV1 = {
             "kind": "meterhold.tranche.v1",
             "stepsCompleted": self._steps_completed,
             "downgradedSteps": self._downgraded_steps,
             "salvaged": self._salvaged,
             "models": models_copy,
         }
+        if self._shadow_mode:
+            summary["shadowMode"] = True
+        if self._shadow_would_deny_steps > 0:
+            summary["shadowWouldDenySteps"] = self._shadow_would_deny_steps
+        if self._shadow_would_downgrade_steps > 0:
+            summary["shadowWouldDowngradeSteps"] = self._shadow_would_downgrade_steps
+        return summary
 
     def checkpoint(self) -> Generator[_IoCmd, Any, None]:
         yield from self._flush_eligible_open_blocks()
@@ -930,26 +966,40 @@ class _TrancheCore:
         )
 
         fp = request.get("stepFingerprint")
+        loop_detected = False
         if isinstance(fp, str) and len(fp) > 0:
             repeats = int(request.get("maxIdenticalStepRepeats", 3))
             pattern = _evaluate_tranche_loop(self._recent_fingerprints, fp, repeats)
             if pattern is not None:
-                raise MeterHoldDeniedError(
-                    "LOOP_DETECTED",
-                    429,
-                    {
-                        "error": "LOOP_DETECTED",
-                        "pattern": pattern,
-                        "tenantId": self.config.tenant_id,
-                        "runId": self.config.run_id,
-                        "suggestedRescueModel": None,
-                    },
-                )
+                if not self._shadow_mode:
+                    raise MeterHoldDeniedError(
+                        "LOOP_DETECTED",
+                        429,
+                        {
+                            "error": "LOOP_DETECTED",
+                            "pattern": pattern,
+                            "tenantId": self.config.tenant_id,
+                            "runId": self.config.run_id,
+                            "suggestedRescueModel": None,
+                        },
+                    )
+                loop_detected = True
 
-        if est_micro_usd > self._remaining_local_run_headroom():
+        exceeds_local_headroom = est_micro_usd > self._remaining_local_run_headroom()
+        needs_over_limit_refill = self._would_exceed_max_refills(est_micro_usd)
+
+        if not self._shadow_mode and exceeds_local_headroom and self._has_opened_initial_block:
             raise self._run_budget_exceeded_error(est_micro_usd)
 
+        was_shadow_before_block = self._shadow_mode
         yield from self._ensure_open_block_capacity(est_micro_usd, include_run_scope=True)
+
+        if self._shadow_mode and (
+            loop_detected
+            or exceeds_local_headroom
+            or (was_shadow_before_block and needs_over_limit_refill)
+        ):
+            self._shadow_would_deny_steps += 1
 
         if isinstance(fp, str) and len(fp) > 0:
             self._recent_fingerprints = _append_fingerprint(self._recent_fingerprints, fp)
@@ -1011,39 +1061,95 @@ class _TrancheCore:
             None if fallback is None else quote_sdk_model_tokens(tokens, fallback.entry)
         )
         suggested_rescue_model = fallback.model if fallback is not None else None
+        primary_hold = max(1, primary_est_micro_usd)
 
         fp = request.get("stepFingerprint")
+        loop_detected = False
         if isinstance(fp, str) and len(fp) > 0:
             repeats = int(request.get("maxIdenticalStepRepeats", 3))
             pattern = _evaluate_tranche_loop(self._recent_fingerprints, fp, repeats)
             if pattern is not None:
-                loop_err = MeterHoldDeniedError(
-                    "LOOP_DETECTED",
-                    429,
-                    {
-                        "error": "LOOP_DETECTED",
-                        "pattern": pattern,
-                        "tenantId": self.config.tenant_id,
-                        "runId": self.config.run_id,
-                        "suggestedRescueModel": suggested_rescue_model,
-                    },
-                )
-                return (
-                    yield from self._route_llm_loop_or_run_cap_denial(
-                        request,
-                        allow_inline_salvage,
-                        requested_model,
-                        primary_entry,
-                        fallback,
-                        tokens,
-                        loop_err,
+                if not self._shadow_mode:
+                    loop_err = MeterHoldDeniedError(
+                        "LOOP_DETECTED",
+                        429,
+                        {
+                            "error": "LOOP_DETECTED",
+                            "pattern": pattern,
+                            "tenantId": self.config.tenant_id,
+                            "runId": self.config.run_id,
+                            "suggestedRescueModel": suggested_rescue_model,
+                        },
                     )
-                )
+                    return (
+                        yield from self._route_llm_loop_or_run_cap_denial(
+                            request,
+                            allow_inline_salvage,
+                            requested_model,
+                            primary_entry,
+                            fallback,
+                            tokens,
+                            loop_err,
+                        )
+                    )
+                loop_detected = True
 
         remaining_run_headroom = self._remaining_local_run_headroom()
+
+        if self._shadow_mode:
+            needs_over_limit_refill = self._would_exceed_max_refills(primary_hold)
+            fb_fits_headroom = (
+                fallback is not None
+                and fallback_est_micro_usd is not None
+                and max(1, fallback_est_micro_usd) <= remaining_run_headroom
+            )
+            fb_needs_over_limit_refill = (
+                fallback is not None
+                and fallback_est_micro_usd is not None
+                and self._would_exceed_max_refills(max(1, fallback_est_micro_usd))
+            )
+
+            yield from self._ensure_open_block_capacity(primary_hold, include_run_scope=True)
+
+            if loop_detected:
+                self._shadow_would_deny_steps += 1
+            elif primary_hold > remaining_run_headroom:
+                if fb_fits_headroom and not fb_needs_over_limit_refill:
+                    self._shadow_would_downgrade_steps += 1
+                else:
+                    self._shadow_would_deny_steps += 1
+            elif needs_over_limit_refill:
+                self._shadow_would_deny_steps += 1
+            elif (
+                self._tenant_status == "THROTTLED"
+                and fallback is not None
+                and fallback_est_micro_usd is not None
+            ):
+                if not fb_fits_headroom or fb_needs_over_limit_refill:
+                    self._shadow_would_deny_steps += 1
+                else:
+                    self._shadow_would_downgrade_steps += 1
+
+            if isinstance(fp, str) and len(fp) > 0:
+                self._recent_fingerprints = _append_fingerprint(self._recent_fingerprints, fp)
+
+            return self._register_sub_lease(
+                kind="llm",
+                requested_model=requested_model,
+                approved_model=requested_model,
+                est_micro_usd=primary_est_micro_usd,
+                scoped_hold_micro_usd=primary_hold,
+                unscoped_hold_micro_usd=0,
+                uses_unscoped_capacity=False,
+                downgraded=False,
+                is_salvage_turn=False,
+            )
+
         approved_model = requested_model
         est_micro_usd = primary_est_micro_usd
         downgraded = False
+        tentative_headroom_downgrade = False
+        tentative_initial_run_overflow = False
 
         if (
             self._tenant_status == "THROTTLED"
@@ -1054,7 +1160,7 @@ class _TrancheCore:
             est_micro_usd = fallback_est_micro_usd
             downgraded = True
         elif (
-            max(1, primary_est_micro_usd) > remaining_run_headroom
+            primary_hold > remaining_run_headroom
             and fallback is not None
             and fallback_est_micro_usd is not None
             and max(1, fallback_est_micro_usd) <= remaining_run_headroom
@@ -1062,24 +1168,31 @@ class _TrancheCore:
             approved_model = fallback.model
             est_micro_usd = fallback_est_micro_usd
             downgraded = True
+            tentative_headroom_downgrade = True
 
         effective_hold_micro_usd = max(1, est_micro_usd)
         if effective_hold_micro_usd > remaining_run_headroom:
-            run_err = self._run_budget_exceeded_error(effective_hold_micro_usd, suggested_rescue_model)
-            return (
-                yield from self._route_llm_loop_or_run_cap_denial(
-                    request,
-                    allow_inline_salvage,
-                    requested_model,
-                    primary_entry,
-                    fallback,
-                    tokens,
-                    run_err,
+            if self._has_opened_initial_block:
+                run_err = self._run_budget_exceeded_error(
+                    effective_hold_micro_usd, suggested_rescue_model
                 )
-            )
+                return (
+                    yield from self._route_llm_loop_or_run_cap_denial(
+                        request,
+                        allow_inline_salvage,
+                        requested_model,
+                        primary_entry,
+                        fallback,
+                        tokens,
+                        run_err,
+                    )
+                )
+            tentative_initial_run_overflow = True
 
         try:
-            yield from self._ensure_open_block_capacity(effective_hold_micro_usd, include_run_scope=True)
+            yield from self._ensure_open_block_capacity(
+                effective_hold_micro_usd, include_run_scope=True
+            )
         except MeterHoldDeniedError as cap_err:
             if cap_err.code == "RUN_BUDGET_EXCEEDED":
                 return (
@@ -1095,13 +1208,27 @@ class _TrancheCore:
                 )
             raise
 
-        # Re-check THROTTLED right after initial/refill block response updates _tenant_status
-        if (
+        if self._shadow_mode:
+            if tentative_initial_run_overflow:
+                self._shadow_would_deny_steps += 1
+            elif tentative_headroom_downgrade or (
+                self._tenant_status == "THROTTLED"
+                and fallback is not None
+                and fallback_est_micro_usd is not None
+            ):
+                self._shadow_would_downgrade_steps += 1
+            if downgraded:
+                approved_model = requested_model
+                est_micro_usd = primary_est_micro_usd
+                downgraded = False
+                yield from self._ensure_open_block_capacity(primary_hold, include_run_scope=True)
+        elif (
             not downgraded
             and self._tenant_status == "THROTTLED"
             and fallback is not None
             and fallback_est_micro_usd is not None
         ):
+            # Re-check THROTTLED right after initial/refill block response updates _tenant_status
             effective_fb_hold = max(1, fallback_est_micro_usd)
             if effective_fb_hold > remaining_run_headroom:
                 run_err = self._run_budget_exceeded_error(effective_fb_hold, suggested_rescue_model)
@@ -1362,6 +1489,7 @@ class _TrancheCore:
             expires_at=expires_at,
             tenant_status=self._tenant_status,
             period=self._latest_period,
+            shadow_mode=self._shadow_mode,
         )
 
     def settle_sub_lease(
@@ -1518,6 +1646,17 @@ class _TrancheCore:
 
         return sub_receipt
 
+    def _would_exceed_max_refills(self, required_est_micro_usd: int) -> bool:
+        effective_required = max(1, required_est_micro_usd)
+        net_open_available = self._net_open_available(include_run_scope=True)
+        if self._has_unsettled_block(include_run_scope=True) and net_open_available >= effective_required:
+            return False
+        return (
+            self._has_opened_initial_block
+            and self._age_replacement_credits == 0
+            and self._refills_used >= self._max_refills
+        )
+
     def _ensure_open_block_capacity(
         self,
         required_est_micro_usd: int,
@@ -1535,7 +1674,8 @@ class _TrancheCore:
         needed_delta = max(1, effective_required - net_open_available)
         is_initial_block = not self._has_opened_initial_block
         if (
-            not is_initial_block
+            not self._shadow_mode
+            and not is_initial_block
             and self._age_replacement_credits == 0
             and self._refills_used >= self._max_refills
         ):
@@ -1558,13 +1698,17 @@ class _TrancheCore:
         if include_run_scope:
             backend_run_headroom = self._backend_run_headroom()
             if backend_run_headroom < needed_delta:
-                raise self._run_budget_exceeded_error(needed_delta)
-            block_micro_usd = min(block_micro_usd, backend_run_headroom)
+                if not self._shadow_mode and not is_initial_block:
+                    raise self._run_budget_exceeded_error(needed_delta)
+            else:
+                block_micro_usd = min(block_micro_usd, backend_run_headroom)
             if self.config.root_run_id is not None and self.config.max_root_run_micro_usd is not None:
                 backend_root_headroom = self._backend_root_run_headroom()
                 if backend_root_headroom < needed_delta:
-                    raise self._root_run_budget_exceeded_error(needed_delta)
-                block_micro_usd = min(block_micro_usd, int(backend_root_headroom))
+                    if not self._shadow_mode and not is_initial_block:
+                        raise self._root_run_budget_exceeded_error(needed_delta)
+                else:
+                    block_micro_usd = min(block_micro_usd, int(backend_root_headroom))
 
         reserve_body: dict[str, Any] = {
             "tenantId": self.config.tenant_id,
@@ -1599,6 +1743,8 @@ class _TrancheCore:
         ts = reserved.tenant_status
         if ts is not None:
             self._tenant_status = ts
+        if reserved.get("shadowMode") is True or ts == "SHADOW":
+            self._shadow_mode = True
         period = str(reserved.get("period", ""))
         if period:
             self._latest_period = period

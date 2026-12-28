@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { meterholdMiddleware } from "../src/ai/index.js";
+import { MeterHoldDeniedError } from "../src/errors.js";
+import { withMeterHoldContext } from "../src/node/index.js";
 import { clientWith, jsonResponse, receipt, reserveOk } from "./support.js";
 
 describe("@meterhold/sdk/ai", () => {
@@ -290,5 +292,91 @@ describe("@meterhold/sdk/ai", () => {
     expect(normSettle).toMatchObject({ outcome: "COMPLETED", outputTokens: 4 });
     expect(normSettle?.inputTokens).toBeUndefined();
     expect(normSettle?.cacheReadTokens).toBeUndefined();
+  });
+
+  it("hydrates omitted tenantId from active @meterhold/sdk/node context and fails closed with VALIDATION_ERROR when no tenantId is bound", async () => {
+    const { client, calls } = clientWith(async (input) => {
+      if (String(input).endsWith("/v1/settle")) return jsonResponse(200, { receipt });
+      return jsonResponse(200, reserveOk);
+    });
+    const middleware = meterholdMiddleware(client, { model: "flagship", maxOutputTokens: 256 });
+
+    // Outside context: omitted tenantId fails closed with 400 VALIDATION_ERROR before fetch or model execution
+    let invokedOutside = false;
+    await expect(
+      middleware.wrapGenerate?.({
+        doGenerate: async () => {
+          invokedOutside = true;
+          return { text: "never" };
+        },
+        params: {},
+      }),
+    ).rejects.toMatchObject({
+      name: "MeterHoldDeniedError",
+      code: "VALIDATION_ERROR",
+      status: 400,
+      body: { error: "VALIDATION_ERROR", message: "tenantId is required" },
+    });
+    expect(invokedOutside).toBe(false);
+    expect(calls).toHaveLength(0);
+
+    await expect(
+      middleware.wrapStream?.({
+        doStream: async () => ({
+          stream: (async function* () {
+            yield { type: "text-delta", textDelta: "never" };
+          })(),
+        }),
+        params: {},
+      }),
+    ).rejects.toBeInstanceOf(MeterHoldDeniedError);
+    expect(calls).toHaveLength(0);
+
+    // Inside @meterhold/sdk/node context: hydrates tenantId, costCategory, rootRunId, maxRootRunMicroUsd
+    await withMeterHoldContext(
+      {
+        tenantId: "acme",
+        costCategory: "COGS",
+        rootRunId: "root-ai-ctx",
+        maxRootRunMicroUsd: 150_000,
+      },
+      async () => {
+        const out = await middleware.wrapGenerate?.({
+          doGenerate: async () => ({
+            text: "ambient-ok",
+            usage: { inputTokens: 20, outputTokens: 10 },
+          }),
+          params: {},
+        });
+        expect(out).toEqual({
+          text: "ambient-ok",
+          usage: { inputTokens: 20, outputTokens: 10 },
+        });
+        expect(calls[0]?.body).toMatchObject({
+          tenantId: "acme",
+          model: "flagship",
+          maxOutputTokens: 256,
+          costCategory: "COGS",
+          rootRunId: "root-ai-ctx",
+          maxRootRunMicroUsd: 150_000,
+        });
+
+        // Conflicting per-call providerOptions.meterhold.tenantId fails closed
+        await expect(
+          middleware.wrapGenerate?.({
+            doGenerate: async () => ({ text: "conflict" }),
+            params: { providerOptions: { meterhold: { tenantId: "intruder", model: "flagship" } } },
+          }),
+        ).rejects.toMatchObject({
+          name: "MeterHoldDeniedError",
+          code: "VALIDATION_ERROR",
+          status: 400,
+          body: {
+            error: "VALIDATION_ERROR",
+            message: "tenantId conflicts with active MeterHold context",
+          },
+        });
+      },
+    );
   });
 });

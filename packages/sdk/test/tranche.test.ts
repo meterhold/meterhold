@@ -30,6 +30,7 @@ interface TransportHistory {
 function createRepoHarness(options?: {
   now?: () => Date;
   defaultHardCapMicroUsd?: number;
+  enforcementMode?: "enforce" | "shadow";
   tenantCaps?: Record<string, { hardCapMicroUsd: number; fallbackModel?: string }>;
   failSettleAttempt?: number;
 }) {
@@ -37,6 +38,7 @@ function createRepoHarness(options?: {
   const repo = new InMemoryBudgetRepository({
     clock: { now: nowFn },
     defaultHardCapMicroUsd: options?.defaultHardCapMicroUsd ?? 5_000_000,
+    ...(options?.enforcementMode === undefined ? {} : { enforcementMode: options.enforcementMode }),
     ...(options?.tenantCaps === undefined ? {} : { tenantCaps: options.tenantCaps }),
   });
   const history: TransportHistory = { reserves: [], settles: [] };
@@ -63,6 +65,10 @@ function createRepoHarness(options?: {
         estMicroUsd: result.estMicroUsd,
         downgraded: result.downgraded,
         ...(result.tenantStatus === undefined ? {} : { tenantStatus: result.tenantStatus }),
+        ...(result.shadowMode === undefined ? {} : { shadowMode: result.shadowMode }),
+        ...(result.shadowDecision === undefined ? {} : { shadowDecision: result.shadowDecision }),
+        ...(result.shadowReason === undefined ? {} : { shadowReason: result.shadowReason }),
+        ...(result.suggestedModel === undefined ? {} : { suggestedModel: result.suggestedModel }),
         expiresAt: result.expiresAt,
         idempotent: result.idempotent,
       };
@@ -2206,11 +2212,113 @@ describe("RunTranche", () => {
       expect(lookupSdkRate(merged, "us.anthropic.claude-sonnet-4-5-20250929-v1:0")).toEqual(
         customVersioned,
       );
+      expect(lookupSdkRate(merged, "eu.anthropic.claude-sonnet-4-5-20250929-v2:0")).toEqual(
+        DEFAULT_RATE_CARD["anthropic.claude-sonnet-4-5"],
+      );
       expect(lookupSdkRate(merged, "us.unknown.model-20260101-v1:0")).toBeUndefined();
       expect(lookupSdkRate(merged, "constructor")).toBeUndefined();
       expect(lookupSdkRate(merged, "__proto__")).toBeUndefined();
       expect(lookupSdkRate(merged, "prototype")).toBeUndefined();
       expect(lookupSdkRate(merged, "us.constructor-20260101-v1:0")).toBeUndefined();
+    });
+
+    it("mirrors server shadowMode: true locally — does not throw LOOP_DETECTED, RUN_BUDGET_EXCEEDED, or maxRefills, does not downgrade THROTTLED models, and records shadowWouldDenySteps/shadowWouldDowngradeSteps in tranche receiptSummary", async () => {
+      const { repo, client, history } = createRepoHarness({
+        enforcementMode: "shadow",
+        defaultHardCapMicroUsd: 50_000,
+      });
+      // Seed tenant as THROTTLED under global shadow mode to prove THROTTLED model tier-down is also observed-only
+      repo.debugState().caps.set(capMapKey("pilot", "2026-12"), {
+        tenantId: "pilot",
+        period: "2026-12",
+        hardCapMicroUsd: 50_000,
+        spentMicroUsd: 0,
+        reservedMicroUsd: 0,
+        headroomMicroUsd: 50_000,
+        status: "THROTTLED",
+        softWarnPct: 80,
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      });
+
+      const tranche = await client.openTranche({
+        tenantId: "pilot",
+        runId: "run-shadow-parity",
+        runHardCapMicroUsd: 20_000,
+        trancheMicroUsd: 10_000,
+        maxUnflushedMicroUsd: 100_000,
+        maxRefills: 1,
+      });
+
+      const fp = hashStep({ toolName: "crm.search", canonicalArgs: { q: "acme" } });
+
+      // Steps 1 & 2: THROTTLED tenant with fallback gpt-5.2-mini available -> under shadow mode, MUST NOT downgrade!
+      for (let i = 1; i <= 2; i += 1) {
+        const step = await tranche.withStep(
+          {
+            model: "gpt-5.2",
+            estMicroUsd: 8_000,
+            maxOutputTokens: 200,
+            stepFingerprint: fp,
+            onLoopOrRunCap: "salvage-final-answer",
+          },
+          async (view) => {
+            expect(view.approvedModel).toBe("gpt-5.2");
+            expect(view.downgraded).toBe(false);
+            expect(view.isSalvageTurn).toBe(false);
+            expect(view.disableTools).toBe(false);
+            return { output: `ok-${i}`, actualMicroUsd: 8_000 };
+          },
+        );
+        expect(step.output).toBe(`ok-${i}`);
+      }
+
+      // Step 3: 3rd identical fingerprint AND total spend (24_000 > 20_000 runHardCapMicroUsd) AND refill #2 (> maxRefills=1)
+      // Under shadow mode, MUST NOT throw LOOP_DETECTED or RUN_BUDGET_EXCEEDED or rewrite into salvage!
+      const step3 = await tranche.withStep(
+        {
+          model: "gpt-5.2",
+          estMicroUsd: 12_000,
+          maxOutputTokens: 200,
+          stepFingerprint: fp,
+          onLoopOrRunCap: "salvage-final-answer",
+        },
+        async (view) => {
+          expect(view.approvedModel).toBe("gpt-5.2");
+          expect(view.downgraded).toBe(false);
+          expect(view.isSalvageTurn).toBe(false);
+          return { output: "ok-3", actualMicroUsd: 12_000 };
+        },
+      );
+      expect(step3.output).toBe("ok-3");
+
+      // Step 4: distinct fingerprint past runHardCapMicroUsd & maxRefills -> would deny on run cap, still admitted!
+      const step4 = await tranche.holdAction(
+        {
+          action: "exa.search",
+          estMicroUsd: 15_000,
+          actualMicroUsd: 10_000,
+        },
+        async () => "action-ok",
+      );
+      expect(step4.value).toBe("action-ok");
+
+      const receipts = await tranche.close();
+      const totalSettled = receipts.reduce((sum, r) => sum + r.actualMicroUsd, 0);
+      expect(totalSettled).toBe(38_000);
+
+      const finalSettle = history.settles[history.settles.length - 1];
+      const rawSummary = String(finalSettle?.receiptSummary ?? "");
+      expect(new TextEncoder().encode(rawSummary).byteLength).toBeLessThanOrEqual(1_024);
+      const summary = JSON.parse(rawSummary) as TrancheSummaryV1;
+      expect(summary).toMatchObject({
+        kind: "meterhold.tranche.v1",
+        stepsCompleted: 4,
+        downgradedSteps: 0,
+        salvaged: false,
+        shadowMode: true,
+        shadowWouldDowngradeSteps: 2,
+        shadowWouldDenySteps: 2,
+      });
     });
   });
 });

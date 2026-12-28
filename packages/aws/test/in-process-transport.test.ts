@@ -2,28 +2,10 @@ import { EventBridgeClient, PutEventsCommand } from "@aws-sdk/client-eventbridge
 import { capMapKey, EVENT_SOURCE, InMemoryBudgetRepository, type DomainEvent, type EventBusPort } from "@meterhold/core";
 import { mockClient } from "aws-sdk-client-mock";
 import { describe, expect, it } from "vitest";
-import { MeterHoldClient, type MeterHoldTransport } from "../../sdk/src/index.js";
+import { MeterHoldClient } from "../../sdk/src/index.js";
 import { EventBridgeBus } from "../src/eventbridge-bus.js";
 import { inProcessTransport } from "../src/in-process-transport.js";
 import { pair } from "./support.js";
-
-function sdkTransport(transport: ReturnType<typeof inProcessTransport>): MeterHoldTransport {
-  return {
-    async reserve(body) {
-      const res = await transport.reserve(body);
-      if (!res.ok) return res;
-      const { tenantStatus, ...rest } = res.value;
-      return {
-        ok: true,
-        value: {
-          ...rest,
-          ...(tenantStatus === "ACTIVE" || tenantStatus === "THROTTLED" ? { tenantStatus } : {}),
-        },
-      };
-    },
-    settle: (body) => transport.settle(body),
-  };
-}
 
 describe("inProcessTransport", () => {
   it("reserves and settles through the repository without HTTP", async () => {
@@ -86,7 +68,7 @@ describe("inProcessTransport", () => {
         },
       },
     });
-    const client = new MeterHoldClient({ transport: sdkTransport(inProcessTransport(repo)) });
+    const client = new MeterHoldClient({ transport: inProcessTransport(repo) });
 
     // Seed the monthly cap record, then mark it THROTTLED
     const initial = await client.reserve({
@@ -136,7 +118,7 @@ describe("inProcessTransport", () => {
         },
       },
     });
-    const client = new MeterHoldClient({ transport: sdkTransport(inProcessTransport(repo)) });
+    const client = new MeterHoldClient({ transport: inProcessTransport(repo) });
     let executions = 0;
     const actionInput = {
       tenantId: "acme",
