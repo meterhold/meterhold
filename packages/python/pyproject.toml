@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meterhold"
-version = "0.5.1"
+version = "0.6.0"
 description = "Zero-dependency Python 3.11+ SDK for MeterHold pre-execution LLM and tool budget enforcement."
 readme = "README.md"
 license = "MIT"

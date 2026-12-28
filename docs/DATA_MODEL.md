@@ -10,10 +10,10 @@ MeterHold stores all monthly tenant caps, per-run/root-run envelopes, open/settl
 
 | Entity | Partition Key (`PK`) | Sort Key (`SK`) | Sparse `GSI1` (`GSI1PK` / `GSI1SK`) | TTL (`ttl` epoch) | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Monthly Tenant Cap** | `TENANT#<tenantId>` | `CAP#<YYYY-MM>` | — | None (permanent) | Monthly `hardCapMicroUsd`, `spentMicroUsd`, `reservedMicroUsd`, `headroomMicroUsd`, `status` (`ACTIVE` / `THROTTLED` / `FROZEN`), GAAP buckets, `preventedMicroUsd` |
+| **Monthly Tenant Cap** | `TENANT#<tenantId>` | `CAP#<YYYY-MM>` | — | None (permanent) | Monthly `hardCapMicroUsd`, `spentMicroUsd`, `reservedMicroUsd`, `headroomMicroUsd`, `status` (`ACTIVE` / `THROTTLED` / `FROZEN` / `SHADOW`), GAAP buckets, `preventedMicroUsd`, and optional shadow counterfactuals (`wouldBlockMicroUsd`, `shadowDeniedCount`, `shadowDowngradedCount`) |
 | **Per-Run / Root-Run Cap** | `TENANT#<tenantId>#RUN#<runId>` | `META` | — | `now + 86,400s` (24h sliding) | `runHardCapMicroUsd` / `maxRootRunMicroUsd`, `spentMicroUsd`, `reservedMicroUsd`, `headroomMicroUsd`, 6-step `recentFingerprints` loop window |
-| **Reservation Hold** | `RES#<reservationId>` | `META` | Present **only while `status = "OPEN"`**: `GSI1PK = TENANT#<tenantId>#<YYYY-MM>#OPEN`, `GSI1SK = expiresAtEpoch` | `max(expiresAt + 3600, endOfMonth + 3600)` while `OPEN`; `now + 604,800s` (7d) after settle | Two-phase hold state (`OPEN` → `SETTLED` / `CANCELLED` / `EXPIRED`), idempotency `requestFingerprint`, `estMicroUsd`, `actualMicroUsd`, `settledAfterExpiry` |
-| **Immutable Ledger Receipt** | `TENANT#<tenantId>#LEDGER#<YYYY-MM>` | `TX#<settledAtIso>#<reservationId>` | — | None (permanent audit log) | Immutable settlement receipt written atomically in `settleTransact` — ideal DynamoDB Streams source for Stripe Billing Meters & FinOps warehouses |
+| **Reservation Hold** | `RES#<reservationId>` | `META` | Present **only while `status = "OPEN"`**: `GSI1PK = TENANT#<tenantId>#<YYYY-MM>#OPEN`, `GSI1SK = expiresAtEpoch` | `max(expiresAt + 3600, endOfMonth + 3600)` while `OPEN`; `now + 604,800s` (7d) after settle | Two-phase hold state (`OPEN` → `SETTLED` / `CANCELLED` / `EXPIRED`), idempotency `requestFingerprint`, `estMicroUsd`, `actualMicroUsd`, `settledAfterExpiry`, plus optional `shadowMode`, `shadowDecision`, `shadowReason`, `suggestedModel` |
+| **Immutable Ledger Receipt** | `TENANT#<tenantId>#LEDGER#<YYYY-MM>` | `TX#<settledAtIso>#<reservationId>` | — | None (permanent audit log) | Immutable settlement receipt written atomically in `settleTransact` (including optional `preventedMicroUsd` when `> 0`) — queried via `PK` pagination by `meterhold export-ledger` and streamed via DynamoDB Streams |
 | **Paid-Action Dedupe Lock** | `TENANT#<tenantId>#DEDUPE#<dedupeKey>` | `META` | — | Lease TTL while in flight; `receiptTtlSeconds` after settlement | Tenant-isolated lock preventing duplicate paid tool executions (`exa.search`, `firecrawl`, `x402`) under retries or concurrent fan-out (guarded by `reservationId` on settle) |
 
 ### `GSI1` Projection (`INCLUDE`)
@@ -42,9 +42,13 @@ remainingMicroUsd === hardCapMicroUsd - spentMicroUsd - reservedMicroUsd
 
 *(Zero-spend and `CANCELLED` settlements omit `#costBucket` updates completely.)*
 
+### Shadow / Observe-Only Accounting Invariant
+
+When global `ENFORCEMENT_MODE="shadow"` or per-tenant `CAP#<YYYY-MM>.status === "SHADOW"` governs an admission, MeterHold still commits normal `RES#`, `CAP#`, `RUN#`, and `LEDGER` items while allowing `headroomMicroUsd` (`remainingMicroUsd`) to go negative (`< 0`). This preserves exact two-phase integer conservation (`spentMicroUsd + reservedMicroUsd + headroomMicroUsd === hardCapMicroUsd`) and non-negative `reservedMicroUsd` across concurrent holds, expired-lease reclamation, and cutover to `"enforce"` with **zero DynamoDB schema or item migration**. Counterfactual overages increment `wouldBlockMicroUsd` / `shadowDeniedCount` (`WOULD_DENY`) or `shadowDowngradedCount` (`WOULD_DOWNGRADE`) on `CAP#<YYYY-MM>` and persist `shadowMode: true` (+ `shadowDecision`, `shadowReason`, `suggestedModel`) on `RES#<reservationId>` for idempotent replay fidelity.
+
 ---
 
-## 3. Immutable `LEDGER` Item Example (DynamoDB Streams `NEW_IMAGE`)
+## 3. Immutable `LEDGER` Item Example (DynamoDB Streams `NEW_IMAGE` & `export-ledger`)
 
 When `enable_ledger_stream = true` (`stream_view_type = "NEW_AND_OLD_IMAGES"`), downstream consumers receive `INSERT` events for every settled call or closed `RunTranche`:
 
@@ -64,6 +68,7 @@ When `enable_ledger_stream = true` (`stream_view_type = "NEW_AND_OLD_IMAGES"`), 
   "reasoningTokens": 0,
   "estMicroUsd": 250000,
   "actualMicroUsd": 62700,
+  "preventedMicroUsd": 18400,
   "outcome": "COMPLETED",
   "costCategory": "COGS",
   "createdAt": "2026-12-22T16:30:12.400Z",
@@ -71,5 +76,7 @@ When `enable_ledger_stream = true` (`stream_view_type = "NEW_AND_OLD_IMAGES"`), 
 }
 ```
 
+- **`preventedMicroUsd` on `TX#` rows & `meterhold export-ledger` reconciliation:** Starting in `v0.6.0`, newly settled `TX#` rows persist optional `preventedMicroUsd` whenever `preventedMicroUsd > 0` (model tier-down + loop-salvage savings). `meterhold export-ledger` queries `PK = TENANT#<tenantId>#LEDGER#<YYYY-MM>` (`ScanIndexForward: true`, zero `Scan`), defaults pre-`v0.6.0` rows without `preventedMicroUsd` to `0`, reconciles `ledgerSpentMicroUsd` against `CAP#<YYYY-MM>` (`spentMicroUsd` or the matching `--category` bucket), and reports `capPreventedMicroUsd` from `CAP#<YYYY-MM>` (which additionally includes `DEDUPED_REPLAY` paid-action savings).
+- **Shadow `RunTranche` telemetry:** When a `RunTranche` executes under Shadow Mode, `meterhold.tranche.v1` `receiptSummary` includes `shadowMode: true` and optional `shadowWouldDenySteps` / `shadowWouldDowngradeSteps` counters when `> 0`.
 - **Late settlements:** If the reservation expired and was reclaimed prior to `/v1/settle`, `settledAfterExpiry: true` is present on both the `RES#` and `LEDGER` items.
 - **Individual LLM calls:** For direct (non-tranche) calls, `requestedModel`, `approvedModel`, `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, and `reasoningTokens` carry exact model/token telemetry directly on the `LEDGER` item.

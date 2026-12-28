@@ -3,6 +3,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const COMPANION_ONLY_VARIABLES = new Set(["lambda_zip_url", "lambda_zip_sha256"]);
+const REQUIRED_METRIC_FILTERS = [
+  "internal_error",
+  "event_publish_failed",
+  "budget_denied",
+  "late_settlement",
+  "shadow_would_deny",
+  "shadow_would_downgrade",
+];
+const REQUIRED_METRIC_ALARMS = ["lambda_errors", "lambda_duration_p95", "internal_error_logs"];
 
 function normalizeLf(text) {
   return text.replace(/\r\n/g, "\n").trim();
@@ -76,6 +85,84 @@ function parseLambdaEnvMap(source, label) {
   return entries;
 }
 
+function parseResourceBlocks(source, resourceType, label) {
+  const blocks = new Map();
+  const lines = source.split("\n");
+  let index = 0;
+
+  while (index < lines.length) {
+    const line = lines[index].trim();
+    const headerMatch = /^resource\s+"([^"]+)"\s+"([^"]+)"\s*\{$/.exec(line);
+    if (!headerMatch || headerMatch[1] !== resourceType) {
+      index += 1;
+      continue;
+    }
+    const resourceName = headerMatch[2];
+    if (blocks.has(resourceName)) {
+      throw new Error(`duplicate ${resourceType} "${resourceName}" in ${label}`);
+    }
+    let depth = 0;
+    const collected = [];
+    while (index < lines.length) {
+      const current = lines[index];
+      collected.push(current);
+      for (const ch of current) {
+        if (ch === "{") depth += 1;
+        else if (ch === "}") depth -= 1;
+      }
+      index += 1;
+      if (depth === 0) break;
+    }
+    if (depth !== 0) {
+      throw new Error(`unclosed ${resourceType} block "${resourceName}" in ${label}`);
+    }
+    blocks.set(resourceName, collected.join("\n").trim());
+  }
+
+  return blocks;
+}
+
+function validateAlarmsTf(alarmsTf, label) {
+  if (!alarmsTf.includes('"MeterHold/${var.name_prefix}-${var.environment}"')) {
+    throw new Error(`${label} must publish custom metrics under "MeterHold/\${var.name_prefix}-\${var.environment}"`);
+  }
+
+  const filters = parseResourceBlocks(alarmsTf, "aws_cloudwatch_log_metric_filter", label);
+  if (filters.size !== REQUIRED_METRIC_FILTERS.length) {
+    throw new Error(
+      `${label} must define ${REQUIRED_METRIC_FILTERS.length} aws_cloudwatch_log_metric_filter resources (found ${filters.size})`,
+    );
+  }
+  for (const filterName of REQUIRED_METRIC_FILTERS) {
+    const block = filters.get(filterName);
+    if (!block) {
+      throw new Error(`${label} is missing aws_cloudwatch_log_metric_filter "${filterName}"`);
+    }
+    if (!/count\s*=\s*var\.enable_ops_alarms\s*\?\s*1\s*:\s*0/.test(block)) {
+      throw new Error(`${label} metric filter "${filterName}" must be gated on var.enable_ops_alarms`);
+    }
+  }
+
+  const alarms = parseResourceBlocks(alarmsTf, "aws_cloudwatch_metric_alarm", label);
+  if (alarms.size !== REQUIRED_METRIC_ALARMS.length) {
+    throw new Error(
+      `${label} must define ${REQUIRED_METRIC_ALARMS.length} aws_cloudwatch_metric_alarm resources (found ${alarms.size})`,
+    );
+  }
+  for (const alarmName of REQUIRED_METRIC_ALARMS) {
+    const block = alarms.get(alarmName);
+    if (!block) {
+      throw new Error(`${label} is missing aws_cloudwatch_metric_alarm "${alarmName}"`);
+    }
+    if (!/count\s*=\s*var\.enable_ops_alarms\s*\?\s*1\s*:\s*0/.test(block)) {
+      throw new Error(`${label} alarm "${alarmName}" must be gated on var.enable_ops_alarms`);
+    }
+    if (!/treat_missing_data\s*=\s*"notBreaching"/.test(block)) {
+      throw new Error(`${label} alarm "${alarmName}" must set treat_missing_data = "notBreaching"`);
+    }
+  }
+}
+
 function validatePrimaryTerraform(primaryDir) {
   const variablesTf = readTf(primaryDir, "variables.tf");
   const dynamodbTf = readTf(primaryDir, "dynamodb.tf");
@@ -92,6 +179,7 @@ function validatePrimaryTerraform(primaryDir) {
     "enable_ledger_stream",
     "trust_baggage_headers",
     "auto_throttle_on_soft_warn",
+    "enable_ops_alarms",
   ]) {
     const block = variables.get(requiredVar);
     if (!block) {
@@ -100,6 +188,20 @@ function validatePrimaryTerraform(primaryDir) {
     if (!/type\s*=\s*bool/.test(block) || !/default\s*=\s*false/.test(block)) {
       throw new Error(`infra/terraform/variables.tf variable "${requiredVar}" must be type = bool with default = false`);
     }
+  }
+
+  const enforcementBlock = variables.get("enforcement_mode");
+  if (!enforcementBlock) {
+    throw new Error('infra/terraform/variables.tf is missing variable "enforcement_mode"');
+  }
+  if (
+    !/type\s*=\s*string/.test(enforcementBlock) ||
+    !/default\s*=\s*"enforce"/.test(enforcementBlock) ||
+    !/contains\(\["enforce",\s*"shadow"\],\s*var\.enforcement_mode\)/.test(enforcementBlock)
+  ) {
+    throw new Error(
+      'infra/terraform/variables.tf variable "enforcement_mode" must be type = string, default = "enforce", validated against ["enforce", "shadow"]',
+    );
   }
 
   for (const nullableStrVar of ["lambda_s3_bucket", "lambda_s3_key"]) {
@@ -117,6 +219,9 @@ function validatePrimaryTerraform(primaryDir) {
       );
     }
   }
+
+  const alarmsTf = readTf(primaryDir, "alarms.tf");
+  validateAlarmsTf(alarmsTf, "infra/terraform/alarms.tf");
 
   const gsi1Match =
     /global_secondary_index\s*\{[\s\S]*?name\s*=\s*"GSI1"[\s\S]*?non_key_attributes\s*=\s*\[([\s\S]*?)\]/.exec(
@@ -146,6 +251,15 @@ function validatePrimaryTerraform(primaryDir) {
       'infra/terraform/lambda.tf must pass AUTO_THROTTLE_ON_SOFT_WARN = var.auto_throttle_on_soft_warn ? "true" : "false"',
     );
   }
+  if (envMap.get("ENFORCEMENT_MODE") !== "var.enforcement_mode") {
+    throw new Error('infra/terraform/lambda.tf must pass ENFORCEMENT_MODE = var.enforcement_mode');
+  }
+  if (!/s3_key\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*\?\s*var\.lambda_s3_key\s*:\s*null/.test(lambdaTf)) {
+    throw new Error('infra/terraform/lambda.tf must gate s3_key when var.lambda_s3_bucket is null');
+  }
+  if (!/trimspace\(/.test(lambdaTf)) {
+    throw new Error('infra/terraform/lambda.tf must validate non-whitespace S3 inputs via trimspace(...)');
+  }
 
   if (
     !/output\s+"table_stream_arn"\s*\{/.test(outputsTf) ||
@@ -154,7 +268,7 @@ function validatePrimaryTerraform(primaryDir) {
     throw new Error('infra/terraform/outputs.tf must expose output "table_stream_arn" gated on var.enable_ledger_stream');
   }
 
-  return { variablesTf, dynamodbTf, lambdaTf, outputsTf, variables, envMap };
+  return { variablesTf, dynamodbTf, lambdaTf, outputsTf, alarmsTf, variables, envMap };
 }
 
 function validateCompanionSync(primary, companionDir) {
@@ -163,6 +277,7 @@ function validateCompanionSync(primary, companionDir) {
   const companionLambdaTf = readTf(companionDir, "lambda.tf");
   const companionOutputsTf = readTf(companionDir, "outputs.tf");
   const companionIamTf = readTf(companionDir, "iam.tf");
+  const companionAlarmsTf = readTf(companionDir, "alarms.tf");
 
   if (/dynamodb:Scan/i.test(companionIamTf)) {
     throw new Error("companion iam.tf must never grant dynamodb:Scan");
@@ -174,6 +289,10 @@ function validateCompanionSync(primary, companionDir) {
 
   if (companionOutputsTf !== primary.outputsTf) {
     throw new Error("Terraform drift: outputs.tf differs between infra/terraform and companion module");
+  }
+
+  if (companionAlarmsTf !== primary.alarmsTf) {
+    throw new Error("Terraform drift: alarms.tf differs between infra/terraform and companion module");
   }
 
   const companionVariables = parseVariableBlocks(companionVariablesTf, `${companionDir}/variables.tf`);
@@ -211,6 +330,16 @@ function validateCompanionSync(primary, companionDir) {
         `Terraform drift: unexpected Lambda environment variable "${companionKey}" in companion lambda.tf`,
       );
     }
+  }
+
+  if (!/s3_key\s*=\s*var\.lambda_s3_bucket\s*!=\s*null\s*\?\s*var\.lambda_s3_key\s*:\s*null/.test(companionLambdaTf)) {
+    throw new Error("companion lambda.tf must gate s3_key when var.lambda_s3_bucket is null");
+  }
+  if (
+    !companionLambdaTf.includes('curl -fsSL -o "$ZIP_PATH.tmp" -- "$ZIP_URL"') ||
+    !companionLambdaTf.includes('mv -f "$ZIP_PATH.tmp" "$ZIP_PATH"')
+  ) {
+    throw new Error('companion lambda.tf must download atomically via "$ZIP_PATH.tmp" and mv -f');
   }
 }
 

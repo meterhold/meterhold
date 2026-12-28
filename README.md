@@ -6,10 +6,35 @@ Enforce pre-execution integer micro-USD holds (`TENANT#{id}`), automatic flagshi
 
 > Built by [Composite Logic LLC](https://www.compositelogic.com/meterhold) · MIT License
 
+```mermaid
+flowchart LR
+  App["Your App / Agent\n(TypeScript or Python)"]
+  Gate["MeterHold Lambda + DynamoDB\nAtomic Micro-USD Ledger\n(Zero Prompts / Zero API Keys)"]
+  LLM["OpenAI / Anthropic /\nBedrock / Paid Tools"]
+  FinOps["Immutable LEDGER &\nEventBridge / CloudWatch"]
+
+  App -->|"1. Reserve hold or RunTranche block"| Gate
+  Gate -->|"approvedModel (or tier-down / shadow verdict)"| App
+  App <-->|"2. Direct prompt & SSE stream (no proxy hop)"| LLM
+  App -->|"3. Settle actual tokens / tool spend"| Gate
+  Gate -->|"TX# receipts & threshold alerts"| FinOps
+```
+
+**Try it in 60 seconds with zero AWS credentials:**
+
+```bash
+# Generate an offline executive HTML Margin Autopsy report from the built-in 5-tenant B2B dataset
+npx meterhold@latest replay --sample --html ./margin-autopsy.html
+
+# Or replay your own OpenAI Usage CSV, Anthropic, Langfuse, LiteLLM, or AWS Bedrock logs offline
+npx meterhold@latest replay ./openai-usage.csv --unit-revenue-usd 99 --html ./margin-autopsy.html
+```
+
 The hold operates against an **internal integer budget or tenant credit counter** in DynamoDB (`1 USD = 1_000_000` micro-USD). It is not a payment-card authorization or an invoice at the model provider.
 
 ## Scope and boundaries
 
+- **Zero-risk Shadow / Observe-Only rollout (`enforcement_mode = "shadow"`):** Observe real production traffic before flipping hard `429` cutoffs. Under global `ENFORCEMENT_MODE="shadow"` or per-tenant `"SHADOW"` state (`meterhold set-state`), over-cap, loop, and frozen requests admit `200` with `shadowMode: true`, `shadowDecision` (`WOULD_DENY` | `WOULD_DOWNGRADE`), and `shadowReason` (recording `wouldBlockMicroUsd` on `/status` and mirroring locally inside `RunTranche`) without mutating `ACTIVE` status on soft-warn—while keeping auth, validation, and paid-action deduplication (`DEDUPED_REPLAY` / `409 IN_FLIGHT_CONFLICT`) strictly enforced.
 - **Long-context cliff scaling included:** Rate-card entries support `longContextThresholdTokens`, `longContextInputMultiplierBps`, and `longContextOutputMultiplierBps` (`scaleLongContext` over `totalContextInputTokens`: `input + cacheRead + cacheWrite`), alongside `reasoning` token dimensions. Override defaults with `RATE_CARD_JSON` or `meterhold.config.json`.
 - **GAAP cost attribution (`costCategory`):** Tag holds as `"COGS"`, `"R_AND_D"`, or `"EVAL"` (omitted calls bucket into `unclassifiedSpentMicroUsd`) so settled spend reconciles cleanly and internal R&D/evaluation runs never pollute customer gross-margin reporting.
 - **Configurable hold leases (`leaseTtlSeconds`):** Tune reservation expiry per call (`60..900` seconds; default `900` / 15 minutes). Late settlements after lease reclamation record `settledAfterExpiry: true` on the ledger receipt.
@@ -67,9 +92,9 @@ Unknown models fail closed with `400 UNKNOWN_MODEL` unless the caller supplies `
 | :--- | :--- |
 | Models & paid tools | Default December 2026 flagship/fast pairs + long-context multipliers (`RATE_CARD_JSON`), plus paid tool rate cards & `x402` quotes |
 | Prompt cache & reasoning | `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` on both reserve and settle |
-| Your AWS account | Single on-demand DynamoDB table, 512 MB ARM64 Node.js 22 Lambda, EventBridge bus, 14-day CloudWatch logs |
+| Your AWS account | Single on-demand DynamoDB table, 512 MB ARM64 Node.js 22 Lambda, EventBridge bus, 14-day CloudWatch logs, opt-in `enable_ops_alarms` (`notBreaching`); deploy via Terraform or [AWS CDK v2](./docs/guides/aws-cdk-blueprint.md) |
 | Ingress | API Gateway HTTP API (`http_api`) by default, or IAM-signed Lambda Function URL (`function_url`) |
-| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`, `RunTranche`), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), `meterhold` on PyPI (zero-dependency Python 3.11+ SDK, `RunTranche`, `wrap_openai` / `wrap_anthropic` / `wrap_bedrock`), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
+| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`, `RunTranche`, OTel span helpers), `@meterhold/sdk/node` (`AsyncLocalStorage` HTTP/Fetch middleware), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), `meterhold` on PyPI (zero-dependency Python 3.11+ SDK, `RunTranche`, `MeterHoldAsgiMiddleware`, `@guard_agent_step`, `wrap_openai` / `wrap_anthropic` / `wrap_bedrock`), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
 
 ## Who it is for
 
@@ -119,11 +144,12 @@ Unguarded total: $65.2500
 Protected total: $0.0302
 ```
 
-Deploy to your AWS account:
+Deploy to your AWS account with Terraform (or use the single-page [TypeScript & Python AWS CDK v2 Blueprint](./docs/guides/aws-cdk-blueprint.md)):
 
 ```bash
 cd infra/terraform
 terraform init
+# Optional Day-1 observe-only rollout: add -var="enforcement_mode=shadow"
 terraform apply -var="environment=prod" -var="default_hard_cap_usd=500"
 ```
 
@@ -220,7 +246,7 @@ const { repo } = createMeterHold({ tableName: "meterhold", eventBusName: "meterh
 const local = new MeterHoldClient({ transport: inProcessTransport(repo) });
 ```
 
-`@meterhold/sdk` has zero runtime dependencies (`"dependencies": {}`), keeping browser and edge bundles free of `@aws-sdk/*`.
+`@meterhold/sdk` has zero runtime dependencies (`"dependencies": {}`), keeping browser and edge bundles free of `@aws-sdk/*` and `node:*` built-ins. Node.js servers (Express, Fastify, Hono, Next.js Route Handlers) can import `@meterhold/sdk/node` (`withMeterHoldContext`, `createMeterHoldMiddleware`, `withRequestContext`) to bind per-request `tenantId` / `costCategory` via `AsyncLocalStorage` so `gate.withCap(...)` and `@meterhold/sdk/ai` `meterholdMiddleware(gate, { model: "..." })` hydrate `tenantId` automatically without global cross-tenant bleed.
 
 ### Python 3.11+ SDK (`pip install meterhold`)
 
@@ -362,7 +388,7 @@ All monetary fields are integer micro-USD (`1 USD = 1_000_000`).
 }
 ```
 
-`200` returns `reservationId`, `approvedModel`, `estMicroUsd`, `downgraded`, `tenantStatus` (`"ACTIVE" | "THROTTLED"`), `expiresAt`, and `idempotent`. Retrying the same `idempotencyKey` and payload returns the original reservation idempotently.
+`200` returns `reservationId`, `approvedModel`, `estMicroUsd`, `downgraded`, `tenantStatus` (`"ACTIVE" | "THROTTLED" | "SHADOW"`), `expiresAt`, and `idempotent` (plus `shadowMode: true` and optional `shadowDecision`, `shadowReason`, `suggestedModel` during Shadow Mode). Retrying the same `idempotencyKey` and payload returns the original reservation idempotently.
 
 `POST /v1/settle`
 
@@ -396,7 +422,11 @@ A reservation is a single conditional DynamoDB write in your region rather than 
 
 ```bash
 node benchmarks/compare-overhead.mjs
+node benchmarks/burst-overshoot.mjs --markdown
+node benchmarks/tranche-amortization.mjs --markdown
 ```
+
+`burst-overshoot.mjs` demonstrates 20 concurrent `$1.00` reserves against a `$5.00` cap (`0` micro-USD overshoot on MeterHold's atomic ledger vs. naive async read-check-write overshoot), and `tranche-amortization.mjs` runs an identical 30-step multi-model agent workflow comparing per-step HTTP calls (`60` calls) against `RunTranche` (`>= 80%` call reduction with exact micro-USD spend parity).
 
 `CONFIRM_LIVE_AWS=1 pnpm smoke:live` provisions an isolated on-demand AWS stack, benchmarks steady-state and parallel burst behavior, and tears every resource down.
 
@@ -423,10 +453,10 @@ In the observed **2026-12-18** run on a **512 MB ARM64 Node.js 22 Lambda** in `u
 
 | Capability | Open-Source Core (`MIT`) | Commercial In-VPC Architecture ([Composite Logic](https://www.compositelogic.com/meterhold)) |
 | :--- | :--- | :--- |
-| Deployment boundary | 100% in your AWS account (`infra/terraform` / [`terraform-aws-meterhold`](https://github.com/meterhold/terraform-aws-meterhold)) | 100% in your AWS account (PR-delivered IaC; zero vendor prompt or prod IAM write custody) |
-| Atomic tenant, `runId`, and `rootRunId` holds | Included | Included |
+| Deployment boundary | 100% in your AWS account (`infra/terraform` / [`terraform-aws-meterhold`](https://github.com/meterhold/terraform-aws-meterhold) / [AWS CDK v2](./docs/guides/aws-cdk-blueprint.md)) | 100% in your AWS account (PR-delivered IaC; zero vendor prompt or prod IAM write custody) |
+| Atomic tenant, `runId`, and `rootRunId` holds + Shadow Mode | Included | Included |
 | Model tier-down, 3-turn loop salvage, `x402` tool holds & RFC 8785 action dedupe | Included | Included |
-| Operator CLI & stdio MCP (`--allow-write` off by default) | Included (`replay`, `status`, `set-cap`, `freeze`, `unfreeze`, `audit`, `mcp`) | Multi-account AWS Organizations FinOps rollups & RBAC workflows |
+| Operator CLI & stdio MCP (`--allow-write` off by default) | Included (`replay`, `status`, `set-cap`, `set-state`, `export-ledger`, `freeze`, `unfreeze`, `audit`, `mcp`) | Multi-account AWS Organizations FinOps rollups & RBAC workflows |
 | Multi-account EventBridge forwarding (`control_plane_event_bus_arn`) | Optional secondary bus ARN inside your AWS Org (`null` by default) | Pre-wired cross-account FinOps aggregation & anomaly routing |
 | B2B prepaid usage-credit wallets & Stripe Billing Meters / Credit Grants settlement | Structured DynamoDB receipt ready | Fixed-scope 48-Hour AI Margin Diagnostics & 10-Day In-VPC Production Rollouts |
 
@@ -443,20 +473,25 @@ pnpm -r build
 node packages/lambda-api/src/build.mjs
 CONFIRM_LIVE_AWS=1 pnpm smoke:live
 
-# Offline gross-margin replay, local dev, status, governance & AWS FinOps checks
-npx meterhold replay ./spend-logs.jsonl --unit-revenue-usd 99 --cap-usd 99 --revenue-map ./org-revenue.csv
+# Offline gross-margin replay, local dev (enforce or shadow), status, GAAP export & AWS FinOps checks
+npx meterhold replay --sample --html ./margin-autopsy.html
+npx meterhold replay ./spend-logs.jsonl --unit-revenue-usd 99 --cap-usd 99 --revenue-map ./org-revenue.csv --html ./margin-autopsy.html
 npx meterhold init --cursor --claude
-npx meterhold dev --port 8787 --trust-baggage
+npx meterhold dev --port 8787 --trust-baggage --enforcement-mode shadow
 npx meterhold status --tenant acme-corp --table meterhold-prod
 npx meterhold status --tenant acme-corp --endpoint https://xyz.lambda-url.us-east-1.on.aws --sigv4
 npx meterhold set-cap --tenant acme-corp --usd 250 --table meterhold-prod
+npx meterhold set-state --tenant acme-corp --state SHADOW --table meterhold-prod
+npx meterhold export-ledger --tenant acme-corp --table meterhold-prod --format csv
 npx meterhold freeze --tenant acme-corp --table meterhold-prod
 npx meterhold unfreeze --tenant acme-corp --table meterhold-prod
 npx meterhold mcp --table meterhold-prod
 npx meterhold audit --region us-east-1
 ```
 
-- `meterhold replay <file>` streams Normalized, LiteLLM SpendLogs, or AWS Bedrock Model Invocation `.jsonl`/`.csv` logs locally in constant memory with zero network calls, reconciling `COGS`, `R_AND_D`, `EVAL`, and `unclassified` spend and projecting recoverable customer gross margin (`--unit-revenue-usd` / `--seat-usd`, `--revenue-map`, `--cap-usd`, `--fallback`, `--soft-warn-pct`, `--json`).
+- `meterhold replay [<file> | --sample]` streams OpenAI Usage CSV/JSONL, Anthropic, Langfuse, LiteLLM SpendLogs, AWS Bedrock Model Invocation, or Normalized logs locally in constant memory with zero network calls, reconciling `COGS`, `R_AND_D`, `EVAL`, and `unclassified` spend and rendering terminal, `--json`, `--markdown`, or offline print-friendly `--html <out.html>` Margin Autopsy reports (`--unit-revenue-usd`, `--revenue-map`, `--cap-usd`, `--fallback`, `--soft-warn-pct`).
+- `meterhold export-ledger` paginates `TENANT#<id>#LEDGER#<period>` (`Query` only — zero `Scan`), reconciles settled spend against `CAP#<period>` (unfiltered or `--category COGS|R_AND_D|EVAL|UNCLASSIFIED`), and emits JSON or formula-injection-neutralized RFC 4180 CSV.
+- `meterhold set-state` toggles per-tenant `ACTIVE`, `THROTTLED`, `FROZEN`, or `SHADOW` governance state live without redeploying Lambda.
 - `meterhold status --sigv4` signs IAM requests against Lambda Function URLs or API Gateway HTTP APIs (auto-inferring target service and AWS region from the endpoint hostname when `--region` is omitted).
 - `meterhold init --cursor --claude` generates `meterhold.config.json`, `meterhold.auto.tfvars.json`, and **read-only** editor MCP configurations (`--allow-write` omitted by default).
 - `meterhold audit` runs a read-only AWS infrastructure cost check flagging redundant WAFv2 WebACLs, NAT Gateways missing S3/DynamoDB VPC Gateway Endpoints, and CloudWatch log groups without retention limits.
@@ -464,9 +499,9 @@ npx meterhold audit --region us-east-1
 ## Documentation & Architecture Decision Records
 
 - **[Documentation Hub & Integration Flowchart](./docs/README.md)**
-- **User Guides:** [Python 3.11+ SDK & FastAPI / Provider Wrappers](./docs/guides/python-sdk.md) · [`RunTranche` Sub-Leasing & DynamoDB Streams](./docs/guides/run-tranche-and-streams.md) · [Raw HTTP & `curl --aws-sigv4` Cookbook](./docs/guides/http-cookbook.md) · [Troubleshooting & Failure-Mode Truth Table](./docs/guides/troubleshooting.md)
+- **User Guides:** [Python 3.11+ SDK, Pure-ASGI FastAPI & `@guard_agent_step`](./docs/guides/python-sdk.md) · [`RunTranche` Sub-Leasing & DynamoDB Streams](./docs/guides/run-tranche-and-streams.md) · [AWS CDK v2 Blueprint (TypeScript & Python)](./docs/guides/aws-cdk-blueprint.md) · [Raw HTTP & `curl --aws-sigv4` Cookbook](./docs/guides/http-cookbook.md) · [Troubleshooting & Failure-Mode Truth Table](./docs/guides/troubleshooting.md)
 - **Operations, Security & Data Model:** [Security Review & Least-Privilege IAM](./docs/SECURITY_REVIEW.md) · [Single-Table DynamoDB Data Model](./docs/DATA_MODEL.md) · [Release Runbook](./docs/RELEASE_RUNBOOK.md) · [Runnable Examples](./examples/README.md)
-- **ADRs & Contracts:** [ADR-0001 (In-VPC Two-Phase DynamoDB Ledger)](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md) · [ADR-0002 (Polyglot Python SDK & `RunTranche`)](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md) · [OpenAPI 3.1](./openapi.yaml) · [CHANGELOG](./CHANGELOG.md) · [CONTRIBUTING](./CONTRIBUTING.md) · [llms.txt](./llms.txt) / [llms-full.txt](./llms-full.txt)
+- **ADRs & Contracts:** [ADR-0001 (In-VPC Two-Phase DynamoDB Ledger)](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md) · [ADR-0002 (Polyglot Python SDK & `RunTranche`)](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md) · [ADR-0003 (Roadmap & Schema Boundaries)](./docs/adr/0003-post-v0.5.1-roadmap-sequencing-and-schema-boundaries.md) · [OpenAPI 3.1](./openapi.yaml) · [CHANGELOG](./CHANGELOG.md) · [CONTRIBUTING](./CONTRIBUTING.md) · [llms.txt](./llms.txt) / [llms-full.txt](./llms-full.txt)
 
 ## License and trademarks
 

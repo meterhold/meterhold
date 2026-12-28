@@ -187,12 +187,12 @@ function loadOpenApiSpec(): { raw: string; doc: YamlMap } {
 }
 
 describe("openapi.yaml 3.1.0 contract", () => {
-  it("declares OpenAPI 3.1.0, version 0.5.1, required paths, status codes, security schemes, baggage header, and v0.4.0 fields", () => {
+  it("declares OpenAPI 3.1.0, version 0.6.0, required paths, status codes, security schemes, baggage header, and v0.6.0 shadow fields", () => {
     const { doc } = loadOpenApiSpec();
 
     expect(doc.openapi).toBe("3.1.0");
     const info = asMap(doc.info, "info");
-    expect(info.version).toBe("0.5.1");
+    expect(info.version).toBe("0.6.0");
     expect(info.version).toBe(SERVICE_VERSION);
 
     const paths = asMap(doc.paths, "paths");
@@ -243,6 +243,18 @@ describe("openapi.yaml 3.1.0 contract", () => {
       "ReserveResponse.properties",
     );
     expect(reserveResProps.tenantStatus).toBeDefined();
+    expect(reserveResProps.shadowMode).toBeDefined();
+    expect(reserveResProps.shadowDecision).toBeDefined();
+    expect(reserveResProps.shadowReason).toBeDefined();
+    expect(reserveResProps.suggestedModel).toBeDefined();
+
+    const tenantStatusEnum = asArray(asMap(schemas.TenantStatus, "TenantStatus").enum, "TenantStatus.enum");
+    expect(tenantStatusEnum).toContain("SHADOW");
+    const activeStatusEnum = asArray(
+      asMap(schemas.ActiveTenantStatus, "ActiveTenantStatus").enum,
+      "ActiveTenantStatus.enum",
+    );
+    expect(activeStatusEnum).toContain("SHADOW");
 
     const settleReqProps = asMap(asMap(schemas.SettleRequest, "SettleRequest").properties, "SettleRequest.properties");
     const receiptSummarySchema = asMap(
@@ -269,6 +281,9 @@ describe("openapi.yaml 3.1.0 contract", () => {
       "unclassifiedSpentMicroUsd",
       "blockedBurstMicroUsd",
       "deniedRequestsCount",
+      "wouldBlockMicroUsd",
+      "shadowDeniedCount",
+      "shadowDowngradedCount",
     ]) {
       expect(statusResProps[field]).toBeDefined();
     }
@@ -355,6 +370,45 @@ describe("openapi.yaml 3.1.0 contract", () => {
       "TenantStatusResponse.properties",
     );
     for (const key of Object.keys(statusBody)) {
+      expect(statusProps[key]).toBeDefined();
+    }
+
+    const shadowRepo = new InMemoryBudgetRepository({
+      defaultHardCapMicroUsd: 1_000,
+      enforcementMode: "shadow",
+      clock: { now: () => new Date("2026-12-17T00:00:00.000Z") },
+      ids: { newReservationId: () => "res_contract_shadow_1" },
+    });
+    const shadowHandler = createHandler({
+      repo: shadowRepo,
+      now: () => new Date("2026-12-17T00:00:00.000Z"),
+    });
+    const shadowReserve = await shadowHandler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/v1/reserve",
+      body: JSON.stringify({
+        tenantId: "acme-shadow",
+        model: "claude-sonnet-4-5",
+        maxOutputTokens: 2048,
+        estimatedInputTokens: 4096,
+      }),
+    });
+    expect(shadowReserve.statusCode).toBe(200);
+    const shadowReserveBody = JSON.parse(shadowReserve.body) as Record<string, unknown>;
+    expect(shadowReserveBody.shadowMode).toBe(true);
+    expect(shadowReserveBody.shadowDecision).toBe("WOULD_DENY");
+    for (const key of Object.keys(shadowReserveBody)) {
+      expect(reserveProps[key]).toBeDefined();
+    }
+
+    const shadowStatus = await shadowHandler({
+      requestContext: { http: { method: "GET" } },
+      rawPath: "/v1/tenants/acme-shadow/status",
+    });
+    expect(shadowStatus.statusCode).toBe(200);
+    const shadowStatusBody = JSON.parse(shadowStatus.body) as Record<string, unknown>;
+    expect(shadowStatusBody.wouldBlockMicroUsd).toBeGreaterThan(0);
+    for (const key of Object.keys(shadowStatusBody)) {
       expect(statusProps[key]).toBeDefined();
     }
   });
