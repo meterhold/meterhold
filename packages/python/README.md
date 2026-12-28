@@ -86,6 +86,33 @@ with gate.tranche(
 
 Async applications (`FastAPI`, `LangGraph`, `asyncio`) use `AsyncMeterHoldClient`, `async with gate.atranche(...)`, `wrap_async_openai`, and `wrap_async_anthropic`.
 
+## FastAPI / Starlette Pure-ASGI Middleware, LangGraph Step Guard & OpenTelemetry
+
+Drop into FastAPI, Starlette, LangGraph, or OpenTelemetry stacks with **zero extra dependencies** (`dependencies = []`):
+
+```python
+from meterhold import (
+    MeterHoldAsgiMiddleware,
+    guard_agent_step,
+    record_reserve_attributes,
+    record_settlement_attributes,
+)
+
+# 1) Pure-ASGI 3.0 middleware (isolates concurrent requests via ContextVar; HTTP 400 on spoofed baggage)
+app.add_middleware(
+    MeterHoldAsgiMiddleware,
+    extract_tenant=lambda scope: get_authenticated_tenant(scope),
+    parse_baggage=True,
+)
+
+# 2) Signature-preserving LangGraph / agent node decorator (works with RunTranche or MeterHoldClient)
+@guard_agent_step(gate, model="claude-sonnet-4-5", on_loop_or_run_cap="salvage-final-answer")
+async def researcher_node(state: AgentState) -> dict:
+    ...
+```
+
+> Record canonical `meterhold.*` span attributes (`meterhold.approved_model`, `meterhold.actual_micro_usd`, `meterhold.shadow_decision`, etc.) with `record_reserve_attributes(span, reserve_res)` and `record_settlement_attributes(span, receipt)` on any duck-typed OTel span.
+
 ## Low-Level Context-Managed Lease
 
 ```python

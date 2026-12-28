@@ -66,6 +66,11 @@ jobs:
       - name: Live polyglot contract harness
         run: pnpm run test:polyglot
 
+      - name: Verify burst overshoot & tranche amortization benchmarks
+        run: |
+          node benchmarks/burst-overshoot.mjs --markdown
+          node benchmarks/tranche-amortization.mjs --markdown
+
       - name: Bundle Lambda
         run: node packages/lambda-api/src/build.mjs
 

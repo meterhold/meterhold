@@ -1,6 +1,6 @@
 # @meterhold/sdk
 
-Zero-dependency (`"dependencies": {}`), browser- and edge-isolate-safe TypeScript SDK for MeterHold pre-execution LLM and paid-tool budget holds, single-flight `RunTranche` sub-leasing, streaming settlement (`wrapStream`), W3C `baggage`, RFC 8785 `hashStep`, and Vercel AI SDK middleware (`@meterhold/sdk/ai`).
+Zero-dependency (`"dependencies": {}`), browser- and edge-isolate-safe TypeScript SDK for MeterHold pre-execution LLM and paid-tool budget holds, Shadow / Observe-Only rollout parity, single-flight `RunTranche` sub-leasing, streaming settlement (`wrapStream`), W3C `baggage`, RFC 8785 `hashStep`, structural OpenTelemetry span helpers, Vercel AI SDK middleware (`@meterhold/sdk/ai`), and Node.js `AsyncLocalStorage` multi-tenant context (`@meterhold/sdk/node`).
 
 ## Installation
 
@@ -59,21 +59,38 @@ await tranche.withStep(
 await tranche.holdAction({ action: "exa.search", estMicroUsd: 10_000 }, () => runExaSearch());
 ```
 
-## Vercel AI SDK Middleware
+## Node.js Multi-Tenant Context (`@meterhold/sdk/node`) & Vercel AI SDK (`@meterhold/sdk/ai`)
+
+Isolate concurrent requests with `AsyncLocalStorage` (isolated to `@meterhold/sdk/node` so root `@meterhold/sdk` and `@meterhold/sdk/ai` stay Edge-safe), compose automatically with `meterholdMiddleware`, and attach zero-dep OpenTelemetry span attributes:
 
 ```ts
 import { meterholdMiddleware } from "@meterhold/sdk/ai";
+import { withRequestContext } from "@meterhold/sdk/node";
+import { recordReserveAttributes, recordSettlementAttributes } from "@meterhold/sdk";
 import { wrapLanguageModel } from "ai";
 
+// Ambient tenantId hydrates automatically from withRequestContext / createMeterHoldMiddleware
 const model = wrapLanguageModel({
   model: yourLanguageModel,
   middleware: meterholdMiddleware(gate, {
-    tenantId: "acme-corp",
     model: "claude-sonnet-4-5",
     onLoopOrRunCap: "salvage-final-answer",
   }),
 });
+
+export async function POST(request: Request) {
+  return withRequestContext(
+    request,
+    {
+      extractTenant: (req) => req.headers.get("x-authenticated-tenant") ?? undefined,
+      parseBaggage: true, // rejects mismatched meterhold-tenant with HTTP 400
+    },
+    () => runAgentWithModel(model),
+  );
+}
 ```
+
+> Use `recordReserveAttributes(span, reserveRes)` and `recordSettlementAttributes(span, receipt)` on any duck-typed OTel span (`setAttributes` / `setAttribute`) with zero `@opentelemetry/api` dependency.
 
 ## Documentation
 
