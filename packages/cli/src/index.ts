@@ -6,7 +6,7 @@ import { IDENTIFIER_PATTERN, PERIOD_PATTERN, type EnforcementMode, type TenantSt
 import { audit } from "./commands/audit.js";
 import { handleMcpLine, type McpOperator } from "./mcp.js";
 import { runDemo } from "./commands/demo.js";
-import { startDevServer, type DevServerOptions } from "./commands/dev.js";
+import { startDevServer, type DevServer, type DevServerOptions } from "./commands/dev.js";
 import {
   DynamoLedgerQueryAdapter,
   FormulaSafeCsvLedgerFormatter,
@@ -25,18 +25,69 @@ import {
   type ReconciledCapAttribute,
 } from "./commands/export-ledger.js";
 import { init } from "./commands/init.js";
-import { replay, type ReplayOptions, type ReplayReport, type ReplayResult } from "./commands/replay.js";
+import {
+  AnthropicUsageParser,
+  CsvRecordSource,
+  GenericSpendLogParser,
+  HtmlReplayRenderer,
+  JsonArrayRecordSource,
+  JsonReplayRenderer,
+  JsonlRecordSource,
+  LangfuseObservationParser,
+  LogRecordNormalizerChain,
+  MarkdownReplayRenderer,
+  OpenAiUsageParser,
+  SampleRecordSource,
+  TextReplayRenderer,
+  buildSampleReplayRecords,
+  escapeHtml,
+  normalizeModelId,
+  parseUtcTimestamp,
+  renderReplayHtml,
+  renderReplayMarkdown,
+  replay,
+  type LogFormatParser,
+  type NormalizedRecord,
+  type ReplayOptions,
+  type ReplayRecordSource,
+  type ReplayReport,
+  type ReplayReportRenderer,
+  type ReplayResult,
+  type ReplaySourceOutcome,
+} from "./commands/replay.js";
 import { dynamoOperator } from "./operator.js";
 import { resolveApiKey, status } from "./commands/status.js";
 
 export {
+  AnthropicUsageParser,
+  CsvRecordSource,
   DynamoLedgerQueryAdapter,
   FormulaSafeCsvLedgerFormatter,
+  GenericSpendLogParser,
+  HtmlReplayRenderer,
+  JsonArrayRecordSource,
   JsonLedgerFormatter,
+  JsonReplayRenderer,
+  JsonlRecordSource,
+  LangfuseObservationParser,
+  LogRecordNormalizerChain,
+  MarkdownReplayRenderer,
+  OpenAiUsageParser,
+  SampleRecordSource,
+  TextReplayRenderer,
+  buildSampleReplayRecords,
+  escapeHtml,
   exportLedger,
+  normalizeModelId,
+  parseUtcTimestamp,
+  renderReplayHtml,
+  renderReplayMarkdown,
   replay,
+  startDevServer,
 };
 export type {
+  DevServer,
+  DevServerOptions,
   ExportLedgerCategoryFilter,
   ExportLedgerFormat,
   ExportLedgerOptions,
@@ -47,10 +98,15 @@ export type {
   ExportLedgerTotals,
   LedgerOutputFormatter,
   LedgerQueryPort,
+  LogFormatParser,
+  NormalizedRecord,
   ReconciledCapAttribute,
   ReplayOptions,
+  ReplayRecordSource,
   ReplayReport,
+  ReplayReportRenderer,
   ReplayResult,
+  ReplaySourceOutcome,
 };
 
 export const PACKAGE_NAME = "meterhold";
@@ -61,7 +117,7 @@ Commands:
   init [--dir .] [--cursor] [--claude]
   dev [--port 8787] [--trust-baggage] [--auto-throttle-on-soft-warn] [--enforcement-mode enforce|shadow]
   demo
-  replay <file> [--unit-revenue-usd <n>] [--seat-usd <n>] [--revenue-map <csv>] [--cap-usd <n>] [--fallback <model>] [--soft-warn-pct <n>] [--json]
+  replay [<file> | --sample] [--html <path>] [--markdown] [--json] [--unit-revenue-usd <n>] [--seat-usd <n>] [--revenue-map <csv>] [--cap-usd <n>] [--fallback <model>] [--soft-warn-pct <n>]
   status --tenant <id> [--period YYYY-MM] [--endpoint <url> | --table <name>] [--api-key <key>] [--sigv4] [--region <region>]
   export-ledger --tenant <id> [--period YYYY-MM] --table <name> [--region <region>] [--format csv|json] [--category COGS|R_AND_D|EVAL|UNCLASSIFIED]
   set-cap --tenant <id> --usd <number> [--state ACTIVE|THROTTLED|FROZEN|SHADOW] [--period YYYY-MM] --table <name> [--region <region>]
@@ -113,6 +169,9 @@ interface ParsedCliValues {
   "cap-usd"?: string;
   fallback?: string;
   "soft-warn-pct"?: string;
+  sample?: boolean;
+  markdown?: boolean;
+  html?: string;
 }
 
 function resolveRegion(region: string | undefined): string {
@@ -153,6 +212,9 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         "cap-usd": { type: "string" },
         fallback: { type: "string" },
         "soft-warn-pct": { type: "string" },
+        sample: { type: "boolean", default: false },
+        markdown: { type: "boolean", default: false },
+        html: { type: "string" },
         help: { type: "boolean", default: false },
       },
     });
@@ -208,7 +270,7 @@ async function dispatch(
   if (command === "init") return writeInit(values, io);
   if (command === "dev") return runDev(values, io);
   if (command === "demo") return runDemoCommand(io);
-  if (command === "replay") return runReplay(positionals[1], values, io);
+  if (command === "replay") return runReplay(positionals.slice(1), values, io);
   if (command === "status") return runStatus(values, io);
   if (command === "export-ledger") return runExportLedger(values, io);
   if (
@@ -302,11 +364,16 @@ function parseNumericFlag(raw: string | undefined, flagName: string): { ok: true
   return { ok: true, value: num };
 }
 
-async function runReplay(file: string | undefined, values: ParsedCliValues, io: Io): Promise<number> {
-  if (!file) {
-    io.stderr("replay requires a log file path\n");
+async function runReplay(
+  replayPositionals: string[],
+  values: ParsedCliValues,
+  io: Io,
+): Promise<number> {
+  if (replayPositionals.length > 1) {
+    io.stderr("replay accepts at most one <file> positional argument\n");
     return 1;
   }
+  const file = replayPositionals[0];
   const unitRev = parseNumericFlag(values["unit-revenue-usd"], "--unit-revenue-usd");
   if (!unitRev.ok) {
     io.stderr(unitRev.error);
@@ -329,7 +396,8 @@ async function runReplay(file: string | undefined, values: ParsedCliValues, io: 
   }
 
   const result = await replay({
-    file,
+    ...(file === undefined ? {} : { file }),
+    sample: values.sample ?? false,
     ...(unitRev.value === undefined ? {} : { unitRevenueUsd: unitRev.value }),
     ...(seatRev.value === undefined ? {} : { seatUsd: seatRev.value }),
     ...(values["revenue-map"] === undefined ? {} : { revenueMapPath: values["revenue-map"] }),
@@ -337,6 +405,8 @@ async function runReplay(file: string | undefined, values: ParsedCliValues, io: 
     ...(values.fallback === undefined ? {} : { fallbackModel: values.fallback }),
     ...(softWarn.value === undefined ? {} : { softWarnPct: softWarn.value }),
     json: values.json ?? false,
+    markdown: values.markdown ?? false,
+    ...(values.html === undefined ? {} : { htmlPath: values.html }),
   });
 
   if (result.exitCode !== 0) {

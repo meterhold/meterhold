@@ -1,3 +1,6 @@
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 import { describe, expect, it } from "vitest";
@@ -145,5 +148,46 @@ describe("meterhold args", () => {
     } finally {
       ddbMock.restore();
     }
+  });
+
+  it("validates replay --sample, <file>, --markdown, --json, and --html flag combinations", async () => {
+    expect(USAGE).toContain("--sample");
+    expect(USAGE).toContain("--markdown");
+    expect(USAGE).toContain("--html");
+
+    for (const badArgv of [
+      ["replay"],
+      ["replay", "logs.jsonl", "--sample"],
+      ["replay", "--sample", "--json", "--markdown"],
+    ]) {
+      let stderr = "";
+      const code = await main(badArgv, {
+        stdout: () => undefined,
+        stderr: (text) => {
+          stderr += text;
+        },
+      });
+      expect(code).toBe(1);
+      expect(stderr.length).toBeGreaterThan(0);
+    }
+
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-args-replay-"));
+    const outHtml = path.join(dir, "out.html");
+    let stdout = "";
+    let stderr = "";
+    const okCode = await main(["replay", "--sample", "--html", outHtml, "--markdown"], {
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: (text) => {
+        stderr += text;
+      },
+    });
+    expect(okCode).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).toContain("# MeterHold AI Gross-Margin & Blast-Radius Replay");
+    const html = await readFile(outHtml, "utf8");
+    expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(html).toContain("<svg");
   });
 });

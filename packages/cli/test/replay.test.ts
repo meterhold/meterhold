@@ -1,15 +1,30 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_RATE_CARD } from "@meterhold/core";
-import { afterEach, describe, expect, it } from "vitest";
-import { normalizeModelId, parseUtcTimestamp, replay } from "../src/commands/replay.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  HtmlReplayRenderer,
+  LogRecordNormalizerChain,
+  buildSampleReplayRecords,
+  escapeHtml,
+  normalizeModelId,
+  parseUtcTimestamp,
+  renderReplayHtml,
+  renderReplayMarkdown,
+  replay,
+  type LogFormatParser,
+  type ReplayReport,
+} from "../src/commands/replay.js";
 import { main } from "../src/index.js";
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  vi.restoreAllMocks();
 });
 
 describe("meterhold replay", () => {
@@ -465,5 +480,294 @@ describe("meterhold replay", () => {
     // Row 3 (gpt-5.2): 20k*$2.5 + 5k*$10 = 100,000
     // Row 4 (constructor spend=1.25): 1,250,000
     expect(res.report?.baseline.totalMicroUsd).toBe(7_350_000);
+  });
+
+  it("runs built-in --sample deterministically with zero network calls and writes offline XSS-safe --html and --markdown reports", async () => {
+    globalThis.fetch = (async () => {
+      throw new Error("fetch network forbidden");
+    }) as unknown as typeof fetch;
+    vi.spyOn(http, "request").mockImplementation(() => {
+      throw new Error("http.request network forbidden");
+    });
+    vi.spyOn(http, "get").mockImplementation(() => {
+      throw new Error("http.get network forbidden");
+    });
+    vi.spyOn(https, "request").mockImplementation(() => {
+      throw new Error("https.request network forbidden");
+    });
+    vi.spyOn(https, "get").mockImplementation(() => {
+      throw new Error("https.get network forbidden");
+    });
+
+    const sampleLines = buildSampleReplayRecords();
+    expect(sampleLines.length).toBe(60);
+
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-sample-"));
+    const htmlPath1 = path.join(dir, "reports", "margin-autopsy.html");
+    const htmlPath2 = path.join(dir, "reports", "margin-autopsy-json.html");
+
+    const mdRes = await replay({
+      sample: true,
+      markdown: true,
+      htmlPath: htmlPath1,
+    });
+    expect(mdRes.exitCode).toBe(0);
+    expect(mdRes.htmlPath).toBe(htmlPath1);
+
+    const jsonRes = await replay({
+      sample: true,
+      json: true,
+      htmlPath: htmlPath2,
+    });
+    expect(jsonRes.exitCode).toBe(0);
+    expect(jsonRes.report).toEqual(mdRes.report);
+    expect(JSON.parse(jsonRes.text)).toEqual(jsonRes.report);
+
+    const report = mdRes.report;
+    expect(report).toBeDefined();
+    if (!report) return;
+
+    expect(report.totalRecords).toBe(60);
+    expect(report.skippedLines).toBe(0);
+    expect(report.loopObservability).toBe("observed");
+    expect(report.loops.observability).toBe("observed");
+    expect(report.loops.clustersDetected).toBeGreaterThanOrEqual(2);
+    expect(report.projected.salvagedLoops).toBeGreaterThan(0);
+    expect(report.projected.suppressedRetryCalls).toBeGreaterThan(0);
+    expect(report.projected.downgradedCalls).toBeGreaterThan(0);
+    expect(report.longContextCliffs.calls).toBeGreaterThan(0);
+    expect(report.baseline.negativeMarginTenantMonths).toBeGreaterThan(0);
+    expect(report.projected.recoverableMarginMicroUsd).toBeGreaterThan(0);
+    expect(report.baseline.rndMicroUsd).toBeGreaterThan(0);
+    expect(report.baseline.evalMicroUsd).toBeGreaterThan(0);
+    expect(
+      report.baseline.cogsMicroUsd +
+        report.baseline.rndMicroUsd +
+        report.baseline.evalMicroUsd +
+        report.baseline.unclassifiedMicroUsd,
+    ).toBe(report.baseline.totalMicroUsd);
+
+    const mdOnly = renderReplayMarkdown(report);
+    expect(mdOnly).toContain("# MeterHold AI Gross-Margin & Blast-Radius Replay");
+    expect(mdOnly).toMatch(/\|\s*Metric\s*\|/);
+    expect(mdOnly).toContain("globex-rag");
+    expect(mdOnly).toContain("initech-agents");
+    expect(mdRes.text).toContain(mdOnly);
+    expect(mdRes.text).toContain(htmlPath1);
+
+    const html = await readFile(htmlPath1, "utf8");
+    expect(html).toBe(renderReplayHtml(report));
+    expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(html).toContain("<svg");
+    expect(html).toContain("@media print");
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toMatch(/<script\b/i);
+    expect(html).not.toMatch(/<link\b/i);
+    expect(html).not.toMatch(/@import\s+url\(/i);
+
+    const xssPayload = `<script>alert(1)</script>"'&`;
+    expect(escapeHtml(xssPayload)).toBe("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&amp;");
+
+    const hostileReport: ReplayReport = {
+      ...report,
+      config: {
+        ...report.config,
+        fallbackModel: `model-${xssPayload}`,
+      },
+      topNegativeMarginTenantMonths: [
+        {
+          tenantId: `tenant-${xssPayload}`,
+          period: `2026-12-${xssPayload}`,
+          revenueMicroUsd: 99_000_000,
+          baselineCogsMicroUsd: 150_000_000,
+          projectedCogsMicroUsd: 90_000_000,
+          baselineMarginPct: -51.52,
+          projectedMarginPct: 9.09,
+        },
+      ],
+      disclaimer: `Disclaimer ${xssPayload}`,
+    };
+    const hostileHtml = new HtmlReplayRenderer().render(hostileReport);
+    expect(hostileHtml).not.toContain("<script>");
+    expect(hostileHtml).not.toMatch(/https?:\/\//i);
+    expect(hostileHtml).toContain("tenant-&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&amp;");
+    expect(hostileHtml).toContain("model-&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&amp;");
+    expect(hostileHtml).toContain("Disclaimer &lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&amp;");
+  });
+
+  it("LogRecordNormalizerChain isolates OpenAiUsageParser inclusive cached-token subtraction from AnthropicUsageParser disjoint fields and parses LangfuseObservationParser JSONL", async () => {
+    const chain = new LogRecordNormalizerChain();
+
+    // 1) OpenAI legacy Usage CSV row (n_context_tokens_total includes n_cached_context_tokens_total)
+    const openaiLegacyRaw = {
+      aggregation_timestamp: "1764547200",
+      organization_id: "org_123",
+      project_id: "proj_openai_1",
+      snapshot_id: "gpt-5.2-2026-12-01",
+      n_context_tokens_total: "100000",
+      n_cached_context_tokens_total: "80000",
+      n_generated_tokens_total: "2000",
+    };
+    expect(chain.selectParser(openaiLegacyRaw)?.name).toBe("openai-usage");
+    const openaiLegacy = chain.normalize(openaiLegacyRaw, DEFAULT_RATE_CARD);
+    expect(openaiLegacy).toMatchObject({
+      tenantId: "proj_openai_1",
+      model: "gpt-5.2",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      cacheWriteTokens: 0,
+      outputTokens: 2_000,
+    });
+
+    // 2) OpenAI Organization Usage API v1 row (input_tokens includes input_cached_tokens)
+    const openaiApiRaw = {
+      object: "organization.usage.completions.result",
+      start_time: 1764547200,
+      project_id: "proj_openai_2",
+      model: "gpt-5.2",
+      input_tokens: 100_000,
+      input_cached_tokens: 80_000,
+      output_tokens: 2_000,
+    };
+    expect(chain.selectParser(openaiApiRaw)?.name).toBe("openai-usage");
+    const openaiApi = chain.normalize(openaiApiRaw, DEFAULT_RATE_CARD);
+    expect(openaiApi).toMatchObject({
+      tenantId: "proj_openai_2",
+      model: "gpt-5.2",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      outputTokens: 2_000,
+    });
+
+    // 3) OpenAI Chat Completions JSONL row (prompt_tokens includes prompt_tokens_details.cached_tokens)
+    const openaiChatRaw = {
+      created: 1764547200,
+      user: "user_openai_3",
+      model: "gpt-5.2",
+      prompt_tokens: 100_000,
+      prompt_tokens_details: { cached_tokens: 80_000 },
+      completion_tokens: 2_000,
+    };
+    expect(chain.selectParser(openaiChatRaw)?.name).toBe("openai-usage");
+    const openaiChat = chain.normalize(openaiChatRaw, DEFAULT_RATE_CARD);
+    expect(openaiChat).toMatchObject({
+      tenantId: "user_openai_3",
+      model: "gpt-5.2",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      outputTokens: 2_000,
+    });
+
+    // 4) Anthropic Usage row (input_tokens, cache_read_input_tokens, cache_creation_input_tokens are strictly disjoint)
+    const anthropicRaw = {
+      bucket_start_time: "2026-12-01T00:00:00Z",
+      workspace_id: "ws_anthropic",
+      model: "claude-sonnet-4-5-20250929",
+      input_tokens: 20_000,
+      cache_read_input_tokens: 80_000,
+      cache_creation_input_tokens: 110_000,
+      output_tokens: 2_000,
+    };
+    expect(chain.selectParser(anthropicRaw)?.name).toBe("anthropic-usage");
+    const anthropicNorm = chain.normalize(anthropicRaw, DEFAULT_RATE_CARD);
+    expect(anthropicNorm).toMatchObject({
+      tenantId: "ws_anthropic",
+      model: "claude-sonnet-4-5",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      cacheWriteTokens: 110_000,
+      outputTokens: 2_000,
+    });
+
+    // 5) Langfuse Observation JSONL row (with prompt/completion payloads on raw.input / raw.output)
+    const langfuseRaw = {
+      observationId: "obs_01",
+      traceId: "trace_agent_77",
+      type: "TOOL",
+      name: "search_knowledge_base",
+      userId: "tenant_langfuse",
+      startTime: "2026-12-04T09:30:00Z",
+      model: "claude-sonnet-4-5",
+      input: [{ role: "user", content: "find contract clause" }],
+      output: { hits: 3 },
+      usageDetails: {
+        input: 12_000,
+        output: 800,
+        cache_read_input_tokens: 4_000,
+        reasoningTokens: 200,
+      },
+      calculatedTotalCost: 0.0522,
+    };
+    expect(chain.selectParser(langfuseRaw)?.name).toBe("langfuse-observation");
+    const langfuseNorm = chain.normalize(langfuseRaw, DEFAULT_RATE_CARD);
+    expect(langfuseNorm).toMatchObject({
+      tenantId: "tenant_langfuse",
+      model: "claude-sonnet-4-5",
+      runId: "trace_agent_77",
+      inputTokens: 12_000,
+      outputTokens: 800,
+      cacheReadTokens: 4_000,
+      reasoningTokens: 200,
+      explicitMicroUsd: 52_200,
+    });
+    expect(langfuseNorm?.stepFingerprint).toMatch(/^[0-9a-f]{32}$/);
+
+    // 6) Custom Open/Closed parser injection + end-to-end replay over mixed OpenAI CSV & Langfuse JSONL
+    const customParser: LogFormatParser = {
+      name: "custom-vendor",
+      canParse: (raw) => raw.vendor === "custom-x",
+      parse: () => ({
+        timestamp: new Date("2026-12-05T00:00:00Z"),
+        tenantId: "custom-tenant",
+        model: "gpt-5.2-mini",
+        inputTokens: 1_000,
+        outputTokens: 500,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        hasTokens: true,
+      }),
+    };
+    const extendedChain = new LogRecordNormalizerChain([customParser, ...chain.parsers]);
+    expect(extendedChain.normalize({ vendor: "custom-x" }, DEFAULT_RATE_CARD)?.tenantId).toBe(
+      "custom-tenant",
+    );
+
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-parsers-"));
+    const openaiCsvPath = path.join(dir, "openai-usage.csv");
+    await writeFile(
+      openaiCsvPath,
+      [
+        "aggregation_timestamp,organization_id,project_id,snapshot_id,n_context_tokens_total,n_cached_context_tokens_total,n_generated_tokens_total",
+        "1764547200,org_1,proj_1,gpt-5.2-2026-12-01,100000,80000,2000",
+      ].join("\n"),
+      "utf8",
+    );
+    const openaiReplay = await replay({ file: openaiCsvPath, unitRevenueUsd: 99, capUsd: 99 });
+    expect(openaiReplay.exitCode).toBe(0);
+    // 20k * $2.50/1M (50,000) + 80k * $0.25/1M (20,000) + 2k * $10/1M (20,000) = 90,000 micro-USD
+    // (Without inclusive subtraction it would have been 100k*$2.50 + 80k*$0.25 + 2k*$10 = 290,000!)
+    expect(openaiReplay.report?.baseline.totalMicroUsd).toBe(90_000);
+
+    const langfuseJsonlPath = path.join(dir, "langfuse-loop.jsonl");
+    const lfRows = [1, 2, 3, 4].map((turn) =>
+      JSON.stringify({
+        observationId: `obs_${turn}`,
+        traceId: "trace_retry_loop",
+        type: "GENERATION",
+        name: "retry_sql_agent",
+        userId: "lf_customer",
+        startTime: `2026-12-06T10:0${turn}:00Z`,
+        model: "claude-sonnet-4-5",
+        usageDetails: { input: 20_000, output: 2_000 },
+        metadata: { costCategory: "COGS" },
+      }),
+    );
+    await writeFile(langfuseJsonlPath, `${lfRows.join("\n")}\n`, "utf8");
+    const lfReplay = await replay({ file: langfuseJsonlPath, unitRevenueUsd: 99, capUsd: 99 });
+    expect(lfReplay.exitCode).toBe(0);
+    expect(lfReplay.report?.loopObservability).toBe("observed");
+    expect(lfReplay.report?.projected.salvagedLoops).toBe(1);
+    expect(lfReplay.report?.projected.suppressedRetryCalls).toBe(1);
   });
 });
