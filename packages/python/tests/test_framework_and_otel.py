@@ -324,6 +324,81 @@ class TestFrameworkAndOtel(unittest.IsolatedAsyncioTestCase):
             res_ac = await wrapped_async_client({"prompt": "secret"}, 7)
             self.assertEqual(res_ac["items"], 7)
 
+        # 4. kind="action" defaults actualMicroUsd to estMicroUsd on settlement and honors explicit actual_micro_usd overrides (sync & async)
+        action_sync_backend = FakeLedgerBackend()
+        action_sync_client = MeterHoldClient(transport=action_sync_backend)
+
+        @guard_agent_step(
+            action_sync_client,
+            step_name="exa.search",
+            kind="action",
+            est_micro_usd=6_500,
+            run_hard_cap_micro_usd=50_000,
+        )
+        def search_action(query: str) -> dict[str, Any]:
+            return {"results": [query]}
+
+        @guard_agent_step(
+            action_sync_client,
+            step_name="firecrawl.scrape",
+            kind="action",
+            est_micro_usd=9_000,
+            run_hard_cap_micro_usd=50_000,
+        )
+        def scrape_action_with_override(url: str) -> dict[str, Any]:
+            return {"url": url, "actual_micro_usd": 4_200}
+
+        with meterhold_context(tenant_id="acme", run_id="run-action-sync"):
+            self.assertEqual(search_action("pricing"), {"results": ["pricing"]})
+            self.assertEqual(
+                scrape_action_with_override("https://example.com"),
+                {"url": "https://example.com", "actual_micro_usd": 4_200},
+            )
+
+        self.assertEqual(len(action_sync_backend.settles), 2)
+        self.assertEqual(action_sync_backend.settles[0]["outcome"], "COMPLETED")
+        self.assertEqual(action_sync_backend.settles[0]["actualMicroUsd"], 6_500)
+        self.assertEqual(action_sync_backend.settles[1]["outcome"], "COMPLETED")
+        self.assertEqual(action_sync_backend.settles[1]["actualMicroUsd"], 4_200)
+
+        action_async_backend = FakeLedgerBackend()
+        action_async_client = AsyncMeterHoldClient(
+            async_transport=action_async_backend.async_transport()
+        )
+
+        @guard_agent_step(
+            action_async_client,
+            step_name="stripe.lookup",
+            kind="action",
+            est_micro_usd=3_750,
+            run_hard_cap_micro_usd=50_000,
+        )
+        async def async_action_default(customer_id: str) -> dict[str, Any]:
+            return {"customer_id": customer_id}
+
+        @guard_agent_step(
+            action_async_client,
+            step_name="stripe.metered",
+            kind="action",
+            est_micro_usd=8_000,
+            run_hard_cap_micro_usd=50_000,
+        )
+        async def async_action_recorded(customer_id: str) -> dict[str, Any]:
+            view = get_current_lease_view()
+            assert view is not None
+            view.record_usage(actual_micro_usd=1_900)
+            return {"customer_id": customer_id}
+
+        async with meterhold_context(tenant_id="acme", run_id="run-action-async"):
+            self.assertEqual(await async_action_default("cus_1"), {"customer_id": "cus_1"})
+            self.assertEqual(await async_action_recorded("cus_2"), {"customer_id": "cus_2"})
+
+        self.assertEqual(len(action_async_backend.settles), 2)
+        self.assertEqual(action_async_backend.settles[0]["outcome"], "COMPLETED")
+        self.assertEqual(action_async_backend.settles[0]["actualMicroUsd"], 3_750)
+        self.assertEqual(action_async_backend.settles[1]["outcome"], "COMPLETED")
+        self.assertEqual(action_async_backend.settles[1]["actualMicroUsd"], 1_900)
+
     def test_otel_record_reserve_and_settlement_attributes(self) -> None:
         batch_attrs: dict[str, Any] = {}
 

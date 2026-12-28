@@ -170,25 +170,37 @@ def _extract_result_usage(
     view: LeaseView[Any],
     result: Any,
     extract_usage: Callable[[Any], Mapping[str, Any] | None] | None,
+    *,
+    kind: Literal["llm", "action"] = "llm",
+    default_action_micro_usd: int | None = None,
 ) -> dict[str, int]:
+    usage: dict[str, int] = {}
     if view._recorded_usage is not None:
-        return dict(view._recorded_usage)
-    if extract_usage is not None:
+        usage = dict(view._recorded_usage)
+    elif extract_usage is not None:
         extracted = extract_usage(result)
-        return normalize_usage_dict(extracted if isinstance(extracted, Mapping) else None)
-    if isinstance(result, Mapping):
+        usage = normalize_usage_dict(extracted if isinstance(extracted, Mapping) else None)
+    elif isinstance(result, Mapping):
         nested = result.get("usage")
         usage = normalize_usage_dict(nested if isinstance(nested, Mapping) else None)
         usage.update(normalize_usage_dict(result))
-        return usage
-    raw_usage = getattr(result, "usage", None)
-    if isinstance(raw_usage, Mapping):
-        return normalize_usage_dict(raw_usage)
-    if raw_usage is not None:
-        usage_attrs = getattr(raw_usage, "__dict__", None)
-        if isinstance(usage_attrs, Mapping):
-            return normalize_usage_dict(usage_attrs)
-    return {}
+    else:
+        raw_usage = getattr(result, "usage", None)
+        if isinstance(raw_usage, Mapping):
+            usage = normalize_usage_dict(raw_usage)
+        elif raw_usage is not None:
+            usage_attrs = getattr(raw_usage, "__dict__", None)
+            if isinstance(usage_attrs, Mapping):
+                usage = normalize_usage_dict(usage_attrs)
+
+    if (
+        kind == "action"
+        and default_action_micro_usd is not None
+        and "actualMicroUsd" not in usage
+        and "actual_micro_usd" not in usage
+    ):
+        usage["actual_micro_usd"] = int(default_action_micro_usd)
+    return usage
 
 
 def _build_step_reserve_request(
@@ -442,7 +454,18 @@ def guard_agent_step(
                     _ACTIVE_LEASE_VIEW_VAR.reset(token)
 
                 if not view.lease.is_settled:
-                    usage = _extract_result_usage(view, result, extract_usage)
+                    raw_req_est = req.get("est_micro_usd")
+                    usage = _extract_result_usage(
+                        view,
+                        result,
+                        extract_usage,
+                        kind=kind,
+                        default_action_micro_usd=(
+                            int(raw_req_est)
+                            if isinstance(raw_req_est, int) and not isinstance(raw_req_est, bool)
+                            else None
+                        ),
+                    )
                     view.receipt = await view.lease.settle(usage)
                 return result
 
@@ -493,7 +516,18 @@ def guard_agent_step(
                 _ACTIVE_LEASE_VIEW_VAR.reset(token)
 
             if not view.lease.is_settled:
-                usage = _extract_result_usage(view, result, extract_usage)
+                raw_req_est = req.get("est_micro_usd")
+                usage = _extract_result_usage(
+                    view,
+                    result,
+                    extract_usage,
+                    kind=kind,
+                    default_action_micro_usd=(
+                        int(raw_req_est)
+                        if isinstance(raw_req_est, int) and not isinstance(raw_req_est, bool)
+                        else None
+                    ),
+                )
                 view.receipt = view.lease.settle(usage)
             return result
 
