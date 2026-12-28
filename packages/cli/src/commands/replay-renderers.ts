@@ -163,14 +163,14 @@ function buildCogsComparisonSvg(report: ReplayReport): string {
   const protectedCogs = report.projected.protectedCogsMicroUsd;
   const recoverable = report.projected.recoverableMarginMicroUsd;
   const maxVal = Math.max(1, baselineCogs, protectedCogs);
-  const maxBarPx = 380;
+  const maxBarPx = 360;
 
   const baseWidth = clampSvgWidth(baselineCogs, maxVal, maxBarPx);
   const protWidth = clampSvgWidth(protectedCogs, maxVal, maxBarPx);
   const recWidth = clampSvgWidth(recoverable, maxVal, maxBarPx);
 
   return [
-    `<svg viewBox="0 0 680 166" role="img" aria-label="Baseline versus MeterHold Protected Customer COGS" class="chart-svg">`,
+    `<svg viewBox="0 0 800 166" role="img" aria-label="Baseline versus MeterHold Protected Customer COGS" class="chart-svg">`,
     `  <text x="16" y="34" class="svg-label">Baseline Customer COGS</text>`,
     `  <rect x="200" y="16" width="${baseWidth}" height="26" rx="5" fill="#dc2626"></rect>`,
     `  <text x="${208 + baseWidth}" y="34" class="svg-value">${escapeHtml(formatUsd(baselineCogs))} (${escapeHtml(formatPct(report.baseline.grossMarginPct))} margin)</text>`,
@@ -188,7 +188,7 @@ function buildBleederTenantsSvg(report: ReplayReport): string {
   const rows = report.topNegativeMarginTenantMonths.slice(0, 5);
   if (rows.length === 0) {
     return [
-      `<svg viewBox="0 0 680 72" role="img" aria-label="No negative-margin tenant-months observed" class="chart-svg">`,
+      `<svg viewBox="0 0 800 72" role="img" aria-label="No negative-margin tenant-months observed" class="chart-svg">`,
       `  <text x="16" y="42" class="svg-label">Zero negative-margin tenant-months detected in replay window.</text>`,
       `</svg>`,
     ].join("\n");
@@ -208,7 +208,7 @@ function buildBleederTenantsSvg(report: ReplayReport): string {
   const totalHeight = 24 + rows.length * rowHeight;
   const maxBarPx = 340;
   const svgLines = [
-    `<svg viewBox="0 0 680 ${totalHeight}" role="img" aria-label="Top negative-margin tenant-months before and after MeterHold" class="chart-svg">`,
+    `<svg viewBox="0 0 800 ${totalHeight}" role="img" aria-label="Top negative-margin tenant-months before and after MeterHold" class="chart-svg">`,
   ];
 
   rows.forEach((row, idx) => {

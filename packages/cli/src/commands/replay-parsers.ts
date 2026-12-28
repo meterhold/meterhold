@@ -34,6 +34,12 @@ function hasDefinedProp(obj: Record<string, unknown>, key: string): boolean {
   return Object.hasOwn(obj, key) && obj[key] !== undefined;
 }
 
+function hasNonEmptyProp(obj: Record<string, unknown>, key: string): boolean {
+  if (!Object.hasOwn(obj, key)) return false;
+  const val = obj[key];
+  return val !== undefined && val !== null && val !== "";
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -226,52 +232,58 @@ export class OpenAiUsageParser implements LogFormatParser {
     if (
       isRecord(raw.usageDetails) ||
       isStringifiedJsonRecord(raw.usageDetails) ||
-      hasDefinedProp(raw, "observationId")
+      isRecord(raw.usage_details) ||
+      isStringifiedJsonRecord(raw.usage_details) ||
+      hasNonEmptyProp(raw, "observationId") ||
+      hasNonEmptyProp(raw, "observation_id")
     ) {
       return false;
     }
 
     if (
       raw.object === "organization.usage.completions.result" ||
-      hasDefinedProp(raw, "snapshot_id") ||
-      hasDefinedProp(raw, "n_context_tokens_total") ||
-      hasDefinedProp(raw, "n_generated_tokens_total") ||
-      hasDefinedProp(raw, "n_cached_context_tokens_total") ||
-      hasDefinedProp(raw, "input_cached_tokens") ||
-      hasDefinedProp(raw, "input_uncached_tokens") ||
-      hasDefinedProp(raw, "aggregation_timestamp")
+      hasNonEmptyProp(raw, "snapshot_id") ||
+      hasNonEmptyProp(raw, "n_context_tokens_total") ||
+      hasNonEmptyProp(raw, "n_generated_tokens_total") ||
+      hasNonEmptyProp(raw, "n_cached_context_tokens_total") ||
+      hasNonEmptyProp(raw, "input_cached_tokens") ||
+      hasNonEmptyProp(raw, "input_uncached_tokens") ||
+      hasNonEmptyProp(raw, "aggregation_timestamp")
     ) {
       return true;
     }
 
+    const usage = extractRecord(raw.usage);
+    const promptDetails = extractRecord(
+      firstDefined([raw.prompt_tokens_details, usage.prompt_tokens_details]),
+    );
+    const inputDetails = extractRecord(
+      firstDefined([raw.input_tokens_details, usage.input_tokens_details]),
+    );
     if (
-      (isRecord(raw.prompt_tokens_details) &&
-        hasDefinedProp(raw.prompt_tokens_details, "cached_tokens")) ||
-      (isRecord(raw.input_tokens_details) &&
-        hasDefinedProp(raw.input_tokens_details, "cached_tokens"))
+      hasNonEmptyProp(promptDetails, "cached_tokens") ||
+      hasNonEmptyProp(inputDetails, "cached_tokens") ||
+      hasNonEmptyProp(usage, "input_cached_tokens") ||
+      hasNonEmptyProp(usage, "input_uncached_tokens") ||
+      hasNonEmptyProp(usage, "prompt_tokens")
     ) {
       return true;
     }
 
-    if (isRecord(raw.usage)) {
-      const usage = raw.usage;
-      if (
-        (isRecord(usage.prompt_tokens_details) &&
-          hasDefinedProp(usage.prompt_tokens_details, "cached_tokens")) ||
-        (isRecord(usage.input_tokens_details) &&
-          hasDefinedProp(usage.input_tokens_details, "cached_tokens"))
-      ) {
-        return true;
-      }
-    }
-
+    const cacheCreation = extractRecord(firstDefined([raw.cache_creation, usage.cache_creation]));
     const hasOpenAiOrgFields =
-      hasDefinedProp(raw, "organization_id") || hasDefinedProp(raw, "num_model_requests");
+      hasNonEmptyProp(raw, "organization_id") || hasNonEmptyProp(raw, "num_model_requests");
     const hasAnthropicDisjointFields =
-      hasDefinedProp(raw, "workspace_id") ||
-      hasDefinedProp(raw, "bucket_start_time") ||
-      hasDefinedProp(raw, "cache_creation_input_tokens") ||
-      hasDefinedProp(raw, "cache_read_input_tokens");
+      hasNonEmptyProp(raw, "workspace_id") ||
+      hasNonEmptyProp(raw, "workspaceId") ||
+      hasNonEmptyProp(raw, "bucket_start_time") ||
+      hasNonEmptyProp(raw, "bucket_end_time") ||
+      hasNonEmptyProp(raw, "cache_creation_input_tokens") ||
+      hasNonEmptyProp(raw, "cache_read_input_tokens") ||
+      hasNonEmptyProp(usage, "cache_creation_input_tokens") ||
+      hasNonEmptyProp(usage, "cache_read_input_tokens") ||
+      hasNonEmptyProp(cacheCreation, "ephemeral_5m_input_tokens") ||
+      hasNonEmptyProp(cacheCreation, "ephemeral_1h_input_tokens");
 
     return hasOpenAiOrgFields && !hasAnthropicDisjointFields;
   }
@@ -280,14 +292,16 @@ export class OpenAiUsageParser implements LogFormatParser {
     const metadata = extractRecord(raw.metadata);
     const usageObj = extractRecord(raw.usage);
     const promptDetails = extractRecord(
-      raw.prompt_tokens_details ?? usageObj.prompt_tokens_details,
+      firstDefined([raw.prompt_tokens_details, usageObj.prompt_tokens_details]),
     );
-    const inputDetails = extractRecord(raw.input_tokens_details ?? usageObj.input_tokens_details);
+    const inputDetails = extractRecord(
+      firstDefined([raw.input_tokens_details, usageObj.input_tokens_details]),
+    );
     const completionDetails = extractRecord(
-      raw.completion_tokens_details ?? usageObj.completion_tokens_details,
+      firstDefined([raw.completion_tokens_details, usageObj.completion_tokens_details]),
     );
     const outputDetails = extractRecord(
-      raw.output_tokens_details ?? usageObj.output_tokens_details,
+      firstDefined([raw.output_tokens_details, usageObj.output_tokens_details]),
     );
     const amountObj = extractRecord(raw.amount);
 
@@ -681,25 +695,84 @@ export class AnthropicUsageParser implements LogFormatParser {
 
   canParse(raw: Record<string, unknown>): boolean {
     if (
-      hasDefinedProp(raw, "workspace_id") ||
-      hasDefinedProp(raw, "workspaceId") ||
-      hasDefinedProp(raw, "bucket_start_time") ||
-      hasDefinedProp(raw, "bucket_end_time")
+      isRecord(raw.usageDetails) ||
+      isStringifiedJsonRecord(raw.usageDetails) ||
+      isRecord(raw.usage_details) ||
+      isStringifiedJsonRecord(raw.usage_details) ||
+      hasNonEmptyProp(raw, "calculatedTotalCost") ||
+      hasNonEmptyProp(raw, "calculated_total_cost") ||
+      hasNonEmptyProp(raw, "observationId") ||
+      hasNonEmptyProp(raw, "observation_id")
+    ) {
+      return false;
+    }
+
+    const hasLangfuseTraceSpan =
+      (hasNonEmptyProp(raw, "traceId") || hasNonEmptyProp(raw, "trace_id")) &&
+      (raw.type === "GENERATION" ||
+        raw.type === "TOOL" ||
+        raw.type === "AGENT" ||
+        raw.type === "SPAN" ||
+        hasNonEmptyProp(raw, "parentObservationId") ||
+        hasNonEmptyProp(raw, "parent_observation_id"));
+    if (hasLangfuseTraceSpan) {
+      return false;
+    }
+
+    if (
+      hasNonEmptyProp(raw, "workspace_id") ||
+      hasNonEmptyProp(raw, "workspaceId") ||
+      hasNonEmptyProp(raw, "bucket_start_time") ||
+      hasNonEmptyProp(raw, "bucket_end_time")
     ) {
       return true;
     }
 
-    return (
-      hasDefinedProp(raw, "cache_creation_input_tokens") &&
-      !hasDefinedProp(raw, "n_context_tokens_total") &&
-      !hasDefinedProp(raw, "input_cached_tokens")
+    const usage = extractRecord(raw.usage);
+    const promptDetails = extractRecord(
+      firstDefined([raw.prompt_tokens_details, usage.prompt_tokens_details]),
     );
+    const inputDetails = extractRecord(
+      firstDefined([raw.input_tokens_details, usage.input_tokens_details]),
+    );
+    const hasOpenAiDiscriminators =
+      raw.object === "organization.usage.completions.result" ||
+      hasNonEmptyProp(raw, "snapshot_id") ||
+      hasNonEmptyProp(raw, "n_context_tokens_total") ||
+      hasNonEmptyProp(raw, "n_generated_tokens_total") ||
+      hasNonEmptyProp(raw, "n_cached_context_tokens_total") ||
+      hasNonEmptyProp(raw, "input_cached_tokens") ||
+      hasNonEmptyProp(raw, "input_uncached_tokens") ||
+      hasNonEmptyProp(raw, "aggregation_timestamp") ||
+      hasNonEmptyProp(usage, "input_cached_tokens") ||
+      hasNonEmptyProp(usage, "input_uncached_tokens") ||
+      hasNonEmptyProp(usage, "prompt_tokens") ||
+      hasNonEmptyProp(promptDetails, "cached_tokens") ||
+      hasNonEmptyProp(inputDetails, "cached_tokens");
+    if (hasOpenAiDiscriminators) {
+      return false;
+    }
+
+    const cacheCreation = extractRecord(firstDefined([raw.cache_creation, usage.cache_creation]));
+    if (
+      hasNonEmptyProp(raw, "cache_creation_input_tokens") ||
+      hasNonEmptyProp(usage, "cache_creation_input_tokens") ||
+      hasNonEmptyProp(usage, "cache_read_input_tokens") ||
+      hasNonEmptyProp(cacheCreation, "ephemeral_5m_input_tokens") ||
+      hasNonEmptyProp(cacheCreation, "ephemeral_1h_input_tokens")
+    ) {
+      return true;
+    }
+
+    return hasNonEmptyProp(usage, "input_tokens") && hasNonEmptyProp(usage, "output_tokens");
   }
 
   parse(raw: Record<string, unknown>, rateCard: RateCard): NormalizedRecord | null {
     const metadata = extractRecord(raw.metadata);
     const usage = extractRecord(raw.usage);
-    const cacheCreationObj = extractRecord(raw.cache_creation ?? usage.cache_creation);
+    const cacheCreationObj = extractRecord(
+      firstDefined([raw.cache_creation, usage.cache_creation]),
+    );
 
     const timestamp = parseUtcTimestamp(
       raw.timestamp ??
@@ -707,12 +780,14 @@ export class AnthropicUsageParser implements LogFormatParser {
         raw.start_time ??
         raw.startTime ??
         raw.created_at ??
+        raw.createdAt ??
+        raw.created ??
         raw.date ??
         raw.time,
     );
 
     const hasAnthropicBucketEnvelope =
-      hasDefinedProp(raw, "workspace_id") || hasDefinedProp(raw, "bucket_start_time");
+      hasNonEmptyProp(raw, "workspace_id") || hasNonEmptyProp(raw, "bucket_start_time");
 
     const tenantId =
       firstNonEmptyString([
@@ -728,8 +803,11 @@ export class AnthropicUsageParser implements LogFormatParser {
         raw.apiKeyId,
         raw.end_user,
         raw.user_id,
+        raw.userId,
         raw.user,
         metadata.user_api_key_user_id,
+        metadata.user_id,
+        metadata.userId,
         raw.organization_id,
       ]) ?? (hasAnthropicBucketEnvelope ? "anthropic-default" : undefined);
 

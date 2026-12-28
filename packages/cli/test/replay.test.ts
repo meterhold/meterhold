@@ -3,7 +3,7 @@ import https from "node:https";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DEFAULT_RATE_CARD } from "@meterhold/core";
+import { DEFAULT_RATE_CARD, totalContextInputTokens } from "@meterhold/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HtmlReplayRenderer,
@@ -769,5 +769,178 @@ describe("meterhold replay", () => {
     expect(lfReplay.report?.loopObservability).toBe("observed");
     expect(lfReplay.report?.projected.salvagedLoops).toBe(1);
     expect(lfReplay.report?.projected.suppressedRetryCalls).toBe(1);
+  });
+
+  it("parses standard nested raw.usage Anthropic Messages API JSONL logs additively without workspace_id or bucket_start_time", async () => {
+    const chain = new LogRecordNormalizerChain();
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-nested-anthropic-"));
+
+    // Standard Anthropic Messages API JSONL log with nested usage (no workspace_id / bucket_start_time)
+    const anthropicMessagesRecord = {
+      id: "msg_01NestedAnthropic",
+      type: "message",
+      role: "assistant",
+      timestamp: "2026-12-07T10:00:00Z",
+      tenantId: "acme-anthropic-messages",
+      model: "claude-sonnet-4-5-20250929",
+      usage: {
+        input_tokens: 20_000,
+        cache_read_input_tokens: 80_000,
+        cache_creation_input_tokens: 5_000,
+        output_tokens: 1_000,
+      },
+    };
+    expect(chain.selectParser(anthropicMessagesRecord)?.name).toBe("anthropic-usage");
+    const anthropicNorm = chain.normalize(anthropicMessagesRecord, DEFAULT_RATE_CARD);
+    expect(anthropicNorm).toMatchObject({
+      tenantId: "acme-anthropic-messages",
+      model: "claude-sonnet-4-5",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      cacheWriteTokens: 5_000,
+      outputTokens: 1_000,
+    });
+    expect(
+      totalContextInputTokens({
+        input: anthropicNorm?.inputTokens ?? 0,
+        cacheRead: anthropicNorm?.cacheReadTokens ?? 0,
+        cacheWrite: anthropicNorm?.cacheWriteTokens ?? 0,
+      }),
+    ).toBe(105_000);
+
+    // Plain nested Messages API usage without prompt-cache fields + ephemeral cache_creation breakdown
+    const plainAnthropicMsg = {
+      timestamp: "2026-12-07T10:05:00Z",
+      metadata: { user_id: "acme-anthropic-plain" },
+      model: "claude-sonnet-4-5-20250929",
+      usage: {
+        input_tokens: 15_000,
+        output_tokens: 500,
+      },
+    };
+    expect(chain.selectParser(plainAnthropicMsg)?.name).toBe("anthropic-usage");
+    expect(chain.normalize(plainAnthropicMsg, DEFAULT_RATE_CARD)).toMatchObject({
+      tenantId: "acme-anthropic-plain",
+      model: "claude-sonnet-4-5",
+      inputTokens: 15_000,
+      outputTokens: 500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    });
+
+    const ephemeralCacheMsg = {
+      timestamp: "2026-12-07T10:06:00Z",
+      tenantId: "acme-anthropic-ephemeral",
+      model: "claude-sonnet-4-5-20250929",
+      usage: {
+        input_tokens: 10_000,
+        cache_creation: {
+          ephemeral_5m_input_tokens: 4_000,
+          ephemeral_1h_input_tokens: 1_000,
+        },
+        output_tokens: 500,
+      },
+    };
+    expect(chain.selectParser(ephemeralCacheMsg)?.name).toBe("anthropic-usage");
+    expect(chain.normalize(ephemeralCacheMsg, DEFAULT_RATE_CARD)).toMatchObject({
+      inputTokens: 10_000,
+      cacheWriteTokens: 5_000,
+      outputTokens: 500,
+    });
+
+    const anthropicJsonlPath = path.join(dir, "anthropic-messages.jsonl");
+    await writeFile(
+      anthropicJsonlPath,
+      `${JSON.stringify(anthropicMessagesRecord)}\n`,
+      "utf8",
+    );
+    const anthropicReplay = await replay({
+      file: anthropicJsonlPath,
+      unitRevenueUsd: 99,
+      capUsd: 99,
+    });
+    expect(anthropicReplay.exitCode).toBe(0);
+    expect(anthropicReplay.report?.totalRecords).toBe(1);
+    expect(anthropicReplay.report?.skippedLines).toBe(0);
+    // 20k * $3/1M (60,000) + 80k * $0.30/1M (24,000) + 5k * $3.75/1M (18,750) + 1k * $15/1M (15,000) = 117,750 micro-USD
+    expect(anthropicReplay.report?.baseline.totalMicroUsd).toBe(117_750);
+  });
+
+  it("claims CSV-exported OpenAI rows with stringified prompt_tokens_details and input_tokens_details and subtracts inclusive cached tokens", async () => {
+    const chain = new LogRecordNormalizerChain();
+    const dir = await mkdtemp(path.join(tmpdir(), "meterhold-replay-csv-openai-details-"));
+
+    const openaiCsvStringifiedRow = {
+      timestamp: "2026-12-07T11:00:00Z",
+      tenantId: "acme-openai-csv",
+      model: "gpt-5.2",
+      prompt_tokens: "100000",
+      completion_tokens: "1000",
+      prompt_tokens_details: '{"cached_tokens":80000}',
+    };
+    expect(chain.selectParser(openaiCsvStringifiedRow)?.name).toBe("openai-usage");
+    expect(chain.normalize(openaiCsvStringifiedRow, DEFAULT_RATE_CARD)).toMatchObject({
+      tenantId: "acme-openai-csv",
+      model: "gpt-5.2",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      outputTokens: 1_000,
+    });
+
+    const openaiResponsesCsvRow = {
+      timestamp: "2026-12-07T11:05:00Z",
+      tenantId: "acme-openai-responses-csv",
+      model: "gpt-5.2",
+      input_tokens: "100000",
+      output_tokens: "1000",
+      input_tokens_details: '{"cached_tokens":80000}',
+    };
+    expect(chain.selectParser(openaiResponsesCsvRow)?.name).toBe("openai-usage");
+    expect(chain.normalize(openaiResponsesCsvRow, DEFAULT_RATE_CARD)).toMatchObject({
+      tenantId: "acme-openai-responses-csv",
+      model: "gpt-5.2",
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      outputTokens: 1_000,
+    });
+
+    const openaiDetailsCsvPath = path.join(dir, "openai-chat-details.csv");
+    await writeFile(
+      openaiDetailsCsvPath,
+      [
+        "timestamp,tenantId,model,prompt_tokens,completion_tokens,prompt_tokens_details",
+        '2026-12-07T11:00:00Z,acme-openai-csv,gpt-5.2,100000,1000,"{""cached_tokens"":80000}"',
+      ].join("\n"),
+      "utf8",
+    );
+    const openaiCsvReplay = await replay({
+      file: openaiDetailsCsvPath,
+      unitRevenueUsd: 99,
+      capUsd: 99,
+    });
+    expect(openaiCsvReplay.exitCode).toBe(0);
+    expect(openaiCsvReplay.report?.totalRecords).toBe(1);
+    expect(openaiCsvReplay.report?.skippedLines).toBe(0);
+    // 20k * $2.50/1M (50,000) + 80k * $0.25/1M (20,000) + 1k * $10/1M (10,000) = 80,000 micro-USD
+    // (Would wrongly be 100k * $2.50/1M + 1k * $10/1M = 260,000 if prompt_tokens_details fell through!)
+    expect(openaiCsvReplay.report?.baseline.totalMicroUsd).toBe(80_000);
+  });
+
+  it("maintains >=180px right-edge SVG label headroom across inline charts in renderReplayHtml", async () => {
+    const sampleRes = await replay({ sample: true });
+    expect(sampleRes.report).toBeDefined();
+    if (!sampleRes.report) return;
+    const html = renderReplayHtml(sampleRes.report);
+    const svgBlocks = [...html.matchAll(/<svg\s+viewBox="0 0 (\d+) \d+"[\s\S]*?<\/svg>/g)];
+    expect(svgBlocks.length).toBe(2);
+    for (const block of svgBlocks) {
+      const viewBoxWidth = Number(block[1]);
+      const valueLabels = [...block[0].matchAll(/<text\s+x="([\d.]+)"[^>]*class="svg-value"/g)];
+      expect(valueLabels.length).toBeGreaterThan(0);
+      for (const lbl of valueLabels) {
+        const textX = Number(lbl[1]);
+        expect(viewBoxWidth - textX).toBeGreaterThanOrEqual(180);
+      }
+    }
   });
 });
