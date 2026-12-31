@@ -1,0 +1,31 @@
+<Project>
+  <PropertyGroup>
+    <Version>0.6.0</Version>
+    <AssemblyVersion>0.6.0.0</AssemblyVersion>
+    <FileVersion>0.6.0.0</FileVersion>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisMode>Recommended</AnalysisMode>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <Features>strict</Features>
+
+    <!-- NuGet & SourceLink packaging hygiene -->
+    <Authors>Joshua Karr, Composite Logic LLC</Authors>
+    <Company>Composite Logic LLC</Company>
+    <Product>MeterHold</Product>
+    <Copyright>Copyright (c) Composite Logic LLC</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://meterhold.com</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/meterhold/meterhold.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PackageTags>meterhold;ai;llm;finops;budget;guardrails;openai;anthropic;bedrock;azure-openai;aot</PackageTags>
+  </PropertyGroup>
+</Project>

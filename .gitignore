@@ -45,3 +45,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+
+# .NET
+packages/dotnet/**/bin/
+packages/dotnet/**/obj/
+packages/dotnet/**/TestResults/
+packages/dotnet/artifacts/
+packages/dotnet/**/*.nupkg
+packages/dotnet/**/*.snupkg
+

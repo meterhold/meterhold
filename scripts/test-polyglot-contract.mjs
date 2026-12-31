@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startDevServer } from "../packages/cli/dist/commands/dev.js";
@@ -14,6 +15,25 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const pythonSrcDir = path.join(repoRoot, "packages", "python", "src");
 const pythonBin =
   process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
+const dotnetHarnessProject = path.join(
+  repoRoot,
+  "packages",
+  "dotnet",
+  "tests",
+  "MeterHold.PolyglotHarness",
+  "MeterHold.PolyglotHarness.csproj",
+);
+
+function resolveDotnetBinary() {
+  if (process.env.DOTNET_BIN) return process.env.DOTNET_BIN;
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const localDotnet = path.join(process.env.LOCALAPPDATA, "Microsoft", "dotnet", "dotnet.exe");
+    if (existsSync(localDotnet)) return localDotnet;
+  }
+  const probe = spawnSync("dotnet", ["--list-sdks"], { stdio: "pipe", encoding: "utf8" });
+  if (probe.status === 0 && probe.stdout.trim().length > 0) return "dotnet";
+  return null;
+}
 
 const TENANT_ID = "polyglot-tenant";
 
@@ -892,6 +912,7 @@ async function main() {
       (err) => err instanceof MeterHoldDeniedError && err.status === 400 && err.code === "VALIDATION_ERROR",
     );
 
+    let dotnetVerified = false;
     // 5. Live Shadow Mode server: direct reserves, paid-action dedupe preservation, and TS + Python RunTranche shadow parity
     const shadowServer = await startDevServer({
       port: 0,
@@ -905,6 +926,7 @@ async function main() {
       const shadowClient = new MeterHoldClient({ endpoint: shadowEndpoint });
       const tsShadowTenant = "shadow-ts-tenant";
       const pyShadowTenant = "shadow-py-tenant";
+      const dotnetShadowTenant = "shadow-dotnet-tenant";
 
       // Direct over-cap action reserve in TS + paid-action dedupe preservation
       const firstAction = await shadowClient.reserve({
@@ -990,8 +1012,71 @@ async function main() {
       }
       assert.equal(JSON.parse(pyShadowRes.stdout.trim()).ok, true);
 
-      // Verify integer conservation & meterhold.tranche.v1 shadow telemetry on both TS & Python shadow tenants
-      for (const shadowTenant of [tsShadowTenant, pyShadowTenant]) {
+      // Run .NET 8/10 SDK live polyglot harness (enforce + shadow + Extensions.AI streaming + anti-spoofing context)
+      const dotnetBin = resolveDotnetBinary();
+      const verifiedShadowTenants = [tsShadowTenant, pyShadowTenant];
+      if (dotnetBin !== null) {
+        const dotnetRes = await runPythonAsync(
+          dotnetBin,
+          ["run", "--project", dotnetHarnessProject, "-c", "Release"],
+          {
+            cwd: repoRoot,
+            env: {
+              ...process.env,
+              METERHOLD_ENDPOINT: endpoint,
+              METERHOLD_TENANT: TENANT_ID,
+              METERHOLD_SHADOW_ENDPOINT: shadowEndpoint,
+              METERHOLD_SHADOW_TENANT: dotnetShadowTenant,
+              METERHOLD_CTX_TENANT: "ctx-dotnet-tenant",
+            },
+          },
+        );
+        if (dotnetRes.status !== 0) {
+          throw new Error(
+            `.NET polyglot harness failed (exit ${dotnetRes.status}):\nSTDOUT:\n${dotnetRes.stdout}\nSTDERR:\n${dotnetRes.stderr}`,
+          );
+        }
+        const dotnetLines = dotnetRes.stdout.trim().split(/\r?\n/);
+        const dotnetSummary = JSON.parse(dotnetLines[dotnetLines.length - 1]);
+        assert.equal(dotnetSummary.ok, true);
+        dotnetVerified = true;
+        verifiedShadowTenants.push(dotnetShadowTenant);
+
+        // Verify .NET RunTranche persisted the 3rd meterhold.tranche.v1 receiptSummary and GAAP conservation still holds
+        const allTrancheRows = server.repo
+          .debugState()
+          .ledger.filter((row) => row.tenantId === TENANT_ID && row.receiptSummary !== undefined);
+        assert.equal(allTrancheRows.length, 3);
+        const dotnetTrancheSummary = JSON.parse(allTrancheRows[2].receiptSummary);
+        assert.equal(dotnetTrancheSummary.kind, "meterhold.tranche.v1");
+        assert.equal(dotnetTrancheSummary.stepsCompleted, 3);
+        assert.equal(dotnetTrancheSummary.downgradedSteps, 2);
+        assert.equal(dotnetTrancheSummary.salvaged, false);
+        assert.equal(dotnetTrancheSummary.models["gpt-5.2-mini"]?.calls, 1);
+        assert.equal(dotnetTrancheSummary.models["claude-haiku-4-5"]?.calls, 1);
+        assert.equal(dotnetTrancheSummary.models["action:crm.lookup"]?.calls, 1);
+
+        const finalStatusRes = await fetch(`${endpoint}/v1/tenants/${encodeURIComponent(TENANT_ID)}/status`);
+        assert.equal(finalStatusRes.status, 200);
+        const finalStatus = await finalStatusRes.json();
+        assert.equal(finalStatus.reservedMicroUsd, 0);
+        const finalBuckets =
+          (finalStatus.cogsSpentMicroUsd ?? 0) +
+          (finalStatus.rndSpentMicroUsd ?? 0) +
+          (finalStatus.evalSpentMicroUsd ?? 0) +
+          (finalStatus.unclassifiedSpentMicroUsd ?? 0);
+        assert.equal(finalBuckets, finalStatus.spentMicroUsd);
+        const finalLedgerSum = server.repo
+          .debugState()
+          .ledger.filter((row) => row.tenantId === TENANT_ID && row.outcome === "COMPLETED")
+          .reduce((acc, row) => acc + row.actualMicroUsd, 0);
+        assert.equal(finalLedgerSum, finalStatus.spentMicroUsd);
+      } else if (process.env.REQUIRE_DOTNET === "1") {
+        throw new Error("REQUIRE_DOTNET=1 but no .NET SDK was found on PATH");
+      }
+
+      // Verify integer conservation & meterhold.tranche.v1 shadow telemetry across TS, Python, and .NET shadow tenants
+      for (const shadowTenant of verifiedShadowTenants) {
         const shStatusRes = await fetch(
           `${shadowEndpoint}/v1/tenants/${encodeURIComponent(shadowTenant)}/status`,
         );
@@ -1023,7 +1108,7 @@ async function main() {
     }
 
     console.log(
-      `polyglot contract ok: spent=${statusBody.spentMicroUsd} micro-USD (COGS=${statusBody.cogsSpentMicroUsd}, R_AND_D=${statusBody.rndSpentMicroUsd}, EVAL=${statusBody.evalSpentMicroUsd}, unclassified=${statusBody.unclassifiedSpentMicroUsd}), reserved=${statusBody.reservedMicroUsd}, trancheReceipts=${trancheLedgerRows.length}, shadowAndContext=verified`,
+      `polyglot contract ok: spent=${statusBody.spentMicroUsd} micro-USD (COGS=${statusBody.cogsSpentMicroUsd}, R_AND_D=${statusBody.rndSpentMicroUsd}, EVAL=${statusBody.evalSpentMicroUsd}, unclassified=${statusBody.unclassifiedSpentMicroUsd}), reserved=${statusBody.reservedMicroUsd}, trancheReceipts=${trancheLedgerRows.length}, shadowAndContext=verified, dotnet=${dotnetVerified ? "verified" : "skipped"}`,
     );
   } finally {
     await server.close();
