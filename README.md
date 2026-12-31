@@ -332,7 +332,7 @@ builder.Services
     });
 ```
 
-See [packages/dotnet/README.md](./packages/dotnet/README.md) for standalone `await using` leases, `RunTranche.AsTransport()` bridging, `MeterHoldContextResolver` anti-spoofing W3C `baggage` handling, and OpenTelemetry wiring.
+See the full [.NET 8 & .NET 10 SDK Guide](./docs/guides/dotnet-sdk.md), [ADR-0004](./docs/adr/0004-dotnet-sdk-zero-dep-aot-and-extensions-ai.md), [packages/dotnet/README.md](./packages/dotnet/README.md), and the runnable [examples/dotnet-tranche-demo](./examples/dotnet-tranche-demo/Program.cs) walkthrough for standalone `await using` leases, `RunTranche.AsTransport()` bridging, `MeterHoldContextResolver` anti-spoofing W3C `baggage` handling, Azure OpenAI / AWS Bedrock wiring, and OpenTelemetry setup.
 
 ### Sub-millisecond `RunTranche` sub-leasing (TypeScript, Python & .NET)
 
