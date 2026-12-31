@@ -106,10 +106,11 @@ public sealed class TelemetryAndContextTests
         meterListener.SetMeasurementEventCallback<double>((inst, val, _, _) => doubleMeasurements.Enqueue((inst.Name, val)));
         meterListener.Start();
 
+        const string testResId = "res_otel_unique_test_1";
         var reserveResp = new ReserveResponse
         {
-            ReservationId = "res_1",
-            TenantId = "t-1",
+            ReservationId = testResId,
+            TenantId = "t-otel-unique",
             Period = "2026-12",
             RequestedModel = "gpt-5.2",
             ApprovedModel = "gpt-5.2-mini",
@@ -130,8 +131,8 @@ public sealed class TelemetryAndContextTests
 
         var receipt = new SettlementReceipt
         {
-            ReservationId = "res_1",
-            TenantId = "t-1",
+            ReservationId = testResId,
+            TenantId = "t-otel-unique",
             Period = "2026-12",
             RequestedModel = "gpt-5.2",
             ApprovedModel = "gpt-5.2-mini",
@@ -148,22 +149,24 @@ public sealed class TelemetryAndContextTests
             MeterHoldTelemetry.RecordSettlementMetrics(receipt);
         }
 
-        var acts = recordedActivities.ToArray();
+        var acts = recordedActivities
+            .Where(a => a.TagObjects.Any(kv => kv.Key == "meterhold.reservation_id" && Equals(kv.Value, testResId)))
+            .ToArray();
         Assert.Equal(2, acts.Length);
-        var reserveTags = acts[0].TagObjects.ToDictionary(kv => kv.Key, kv => kv.Value);
-        Assert.Equal("res_1", reserveTags["meterhold.reservation_id"]);
+        var reserveTags = acts.Single(a => a.OperationName == "meterhold.reserve").TagObjects.ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.Equal(testResId, reserveTags["meterhold.reservation_id"]);
         Assert.Equal("gpt-5.2", reserveTags["meterhold.requested_model"]);
         Assert.Equal("gpt-5.2-mini", reserveTags["meterhold.approved_model"]);
         Assert.Equal(true, reserveTags["meterhold.downgraded"]);
         Assert.Equal(12_000L, reserveTags["meterhold.est_micro_usd"]);
-        Assert.Equal("t-1", reserveTags["meterhold.tenant_id"]);
+        Assert.Equal("t-otel-unique", reserveTags["meterhold.tenant_id"]);
         Assert.Equal("COGS", reserveTags["meterhold.cost_category"]);
         Assert.Equal(true, reserveTags["meterhold.shadow_mode"]);
         Assert.Equal("WOULD_DOWNGRADE", reserveTags["meterhold.shadow_decision"]);
         Assert.Equal("THROTTLED_DOWNGRADE", reserveTags["meterhold.shadow_reason"]);
         Assert.Equal("gpt-5.2-mini", reserveTags["meterhold.suggested_model"]);
 
-        var settleTags = acts[1].TagObjects.ToDictionary(kv => kv.Key, kv => kv.Value);
+        var settleTags = acts.Single(a => a.OperationName == "meterhold.settle").TagObjects.ToDictionary(kv => kv.Key, kv => kv.Value);
         Assert.Equal(8_500L, settleTags["meterhold.actual_micro_usd"]);
         Assert.Equal(3_500L, settleTags["meterhold.prevented_micro_usd"]);
         Assert.Equal(false, settleTags["meterhold.settled_after_expiry"]);

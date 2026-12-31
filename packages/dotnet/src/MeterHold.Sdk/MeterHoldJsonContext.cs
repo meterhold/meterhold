@@ -20,6 +20,9 @@ namespace MeterHold.Sdk;
 [JsonSerializable(typeof(Usage))]
 [JsonSerializable(typeof(ContainerCredentialsResponse))]
 [JsonSerializable(typeof(string))]
+[JsonSerializable(typeof(long))]
+[JsonSerializable(typeof(int))]
+[JsonSerializable(typeof(bool))]
 [JsonSerializable(typeof(Dictionary<string, JsonElement>))]
 internal sealed partial class MeterHoldJsonContext : JsonSerializerContext
 {

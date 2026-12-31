@@ -312,6 +312,11 @@ public interface IMeterHoldClient
         HoldActionRequest request,
         Func<CancellationToken, Task<T>> action,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Opens a local <see cref="RunTranche"/> that amortizes high-frequency agent steps onto coarse server budget holds.
+    /// </summary>
+    RunTranche OpenTranche(TrancheOptions options);
 }
 
 /// <summary>
@@ -678,6 +683,14 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
             Receipt = receipt,
             ChargedMicroUsd = chargedMicroUsd,
         };
+    }
+
+    /// <inheritdoc />
+    public RunTranche OpenTranche(TrancheOptions options)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(options);
+        return new RunTranche(this, options, RateCard);
     }
 
     /// <inheritdoc />
