@@ -23,15 +23,15 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | `runHardCapMicroUsd` / `run_hard_cap_micro_usd` | *(Required)* | Hard ceiling for the entire agent run (e.g., `1_000_000` = `\$1.00`). |
 | `trancheMicroUsd` / `tranche_micro_usd` | `min(runHardCapMicroUsd, 250_000)` | Block hold size per DynamoDB reserve. Smaller blocks limit worst-case unbilled exposure on process crash; larger blocks reduce DynamoDB round trips. Sweet spot: `20–35%` of `runHardCapMicroUsd`. |
-| `maxRefills` / `max_refills` | `4` | Caps net-new spend refills. **Age-triggered replacement blocks** (flushing at `>= 60%` TTL to refund unused headroom before `GSI1` expiry) are **exempt** from `maxRefills`. |
+| `maxRefills` / `max_refills` / `MaxRefills` | `8` | Caps net-new spend refills. **Age-triggered replacement blocks** (flushing at `>= 60%` TTL to refund unused headroom before `GSI1` expiry) are **exempt** from `maxRefills`. |
 | `leaseTtlSeconds` / `lease_ttl_seconds` | `300` | `60..900s`. Must exceed the longest single LLM/tool step duration. |
 | `maxUnflushedMicroUsd` / `max_unflushed_micro_usd` | `ceil(0.5 * trancheMicroUsd)` | Opportunistic burn checkpoint threshold. |
 
 - **Block-shrink on tight monthly cap:** If a tenant's remaining monthly headroom is smaller than `trancheMicroUsd`, `RunTranche` automatically retries with a smaller shrunk block (or switches to fast-tier fallback if `tenantStatus === "THROTTLED"`).
-- **Concurrency safety:** Both TypeScript (`Promise` queue) and Python (`threading.Lock` on `RunTranche`, `asyncio.Lock` on `AsyncRunTranche`) serialize block reserves/checkpoints/refills behind a single-flight lock while **releasing the lock during upstream LLM/tool I/O** so `Promise.all` / `asyncio.gather` / threadpools run in parallel without over-reserving.
+- **Concurrency safety:** TypeScript (`Promise` queue), Python (`threading.Lock` on `RunTranche`, `asyncio.Lock` on `AsyncRunTranche`), and .NET (`SemaphoreSlim(1, 1)` on `RunTranche`) serialize block reserves/checkpoints/refills behind a single-flight lock while **releasing the lock during upstream LLM/tool I/O** so `Promise.all` / `asyncio.gather` / `Task.WhenAll` run in parallel without over-reserving.
 - **Opportunistic vs. strict durability:** Mid-run opportunistic checkpoints swallow transient `MeterHoldUnavailableError` (`503` / timeout) so completed LLM/tool outputs are never discarded (leaving `block.settled = false` for retry), while explicit `tranche.checkpoint()` and `tranche.close()` / `aclose()` stay strict and idempotently retryable per block reservation ID.
 
-## 3. TypeScript & Python Examples
+## 3. TypeScript, Python & .NET Examples
 
 ### TypeScript (`@meterhold/sdk`)
 
@@ -97,6 +97,48 @@ with gate.tranche(
     )
     tranche.hold_action({"action": "exa.search", "est_micro_usd": 10_000}, run_exa_search)
 ```
+
+### .NET 8 & .NET 10 (`MeterHold.Sdk`)
+
+```csharp
+await using var tranche = gate.OpenTranche(new TrancheOptions
+{
+    TenantId = "acme-corp",
+    RunId = "agent-run-42",
+    RootRunId = "workflow-9",         // optional hierarchical workflow envelope
+    MaxRootRunMicroUsd = 5_000_000,
+    RunHardCapMicroUsd = 1_000_000,
+    TrancheMicroUsd = 250_000,
+    CostCategory = CostCategory.Cogs,
+});
+
+var step = await tranche.WithStepAsync(
+    new TrancheStepRequest
+    {
+        Model = "claude-sonnet-4-5",
+        EstimatedInputTokens = 2_000,
+        MaxOutputTokens = 1_000,
+        StepFingerprint = StepHasher.HashStep("crm.upsert", """{"id":"1"}"""),
+        OnLoopOrRunCap = LoopPolicy.SalvageFinalAnswer,
+    },
+    async (view, ct) =>
+    {
+        var reply = await CallYourLlmAsync(view.ApprovedModel, disableTools: view.DisableTools, ct);
+        return new CapResult<string>(reply.Text, new Usage
+        {
+            InputTokens = reply.InputTokens,
+            OutputTokens = reply.OutputTokens,
+        });
+    });
+
+await tranche.HoldActionAsync(
+    new TrancheHoldActionRequest { Action = "exa.search", EstMicroUsd = 10_000 },
+    ct => RunExaSearchAsync(ct));
+
+await tranche.CloseAsync();
+```
+
+You can also pass `tranche.AsTransport()` into `new MeterHoldClient(new MeterHoldClientOptions { Transport = tranche.AsTransport() })` to back `MeterHoldChatClient` (`Microsoft.Extensions.AI`) transparently with a single `RunTranche` (see [examples/dotnet-tranche-demo/Program.cs](../../examples/dotnet-tranche-demo/Program.cs)).
 
 ## 4. Consuming `meterhold.tranche.v1` `receiptSummary` from DynamoDB Streams
 

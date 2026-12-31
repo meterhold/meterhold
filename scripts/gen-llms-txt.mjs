@@ -6,6 +6,7 @@ function readNormalized(filePath) {
 
 const readme = readNormalized("README.md");
 const pythonGuide = readNormalized("docs/guides/python-sdk.md");
+const dotnetGuide = readNormalized("docs/guides/dotnet-sdk.md");
 const trancheGuide = readNormalized("docs/guides/run-tranche-and-streams.md");
 const httpCookbook = readNormalized("docs/guides/http-cookbook.md");
 const troubleshooting = readNormalized("docs/guides/troubleshooting.md");
@@ -24,13 +25,15 @@ const llmsIndex = [
   "- [README](./README.md): Product overview, quick start, benchmarks, and CLI commands",
   "- [Documentation Hub](./docs/README.md): Persona-driven paths and integration decision flowchart",
   "- [Python 3.11+ SDK Guide](./docs/guides/python-sdk.md): Zero-dep pip install, wrap_openai/wrap_anthropic/wrap_bedrock, meterhold_context, FastAPI, SigV4",
-  "- [RunTranche & Streams Guide](./docs/guides/run-tranche-and-streams.md): Sub-millisecond TS/Python sub-leasing, checkpoints, salvage, and meterhold.tranche.v1 DynamoDB Streams receipts",
+  "- [.NET 8 & .NET 10 LTS SDK Guide](./docs/guides/dotnet-sdk.md): Zero-dep Native AOT MeterHold.Sdk, Microsoft.Extensions.AI DelegatingChatClient, AddMeterHold/ValidateOnStart DI, RunTranche, ActivitySource + Meter, pure-BCL SigV4",
+  "- [RunTranche & Streams Guide](./docs/guides/run-tranche-and-streams.md): Sub-millisecond TS/Python/.NET sub-leasing, checkpoints, salvage, and meterhold.tranche.v1 DynamoDB Streams receipts",
   "- [Raw HTTP & SigV4 Cookbook](./docs/guides/http-cookbook.md): Language-agnostic /v1/reserve, /v1/settle, /v1/tenants/{id}/status, and curl --aws-sigv4",
   "- [Troubleshooting & Failure Modes](./docs/guides/troubleshooting.md): Truth table for 503s, stream disconnects, worker crashes, late settlements, and top error fixes",
   "- [Security Review & IAM](./docs/SECURITY_REVIEW.md): Zero-prompt custody proof, exact least-privilege IAM JSON, and threat model",
   "- [DynamoDB Data Model](./docs/DATA_MODEL.md): Single-table PK/SK/GSI1 key patterns, GAAP bucket invariant, and LEDGER item JSON",
   "- [ADR-0001](./docs/adr/0001-in-vpc-two-phase-dynamodb-ledger-and-zero-proxy-custody.md): Two-phase DynamoDB ledger & GAAP semantics",
   "- [ADR-0002](./docs/adr/0002-polyglot-monorepo-python-sdk-and-checkpointed-run-tranche.md): Polyglot monorepo Python SDK & checkpointed RunTranche",
+  "- [ADR-0004](./docs/adr/0004-dotnet-sdk-zero-dep-aot-and-extensions-ai.md): Zero-dependency .NET 8 / .NET 10 LTS SDK, Native AOT & Microsoft.Extensions.AI",
   "- [OpenAPI 3.1 Contract](./openapi.yaml): Machine-readable HTTP wire schema",
   "- [Full Context Bundle](./llms-full.txt): Combined README, user guides, Terraform variables, and Zod schemas",
   "",
@@ -48,6 +51,10 @@ const llmsFull = [
   "## Python 3.11+ SDK & Provider Wrappers Guide",
   "",
   pythonGuide,
+  "",
+  "## .NET 8 & .NET 10 LTS SDK & Microsoft.Extensions.AI Guide",
+  "",
+  dotnetGuide,
   "",
   "## RunTranche Sub-Leasing & DynamoDB Streams Guide",
   "",
