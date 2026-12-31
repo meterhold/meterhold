@@ -30,7 +30,7 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
     private readonly string? _awsRegion;
     private readonly IAwsCredentialsProvider? _credentialsProvider;
     private readonly bool _ownsCredentialsProvider;
-    private bool _disposed;
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new <see cref="HttpMeterHoldTransport"/> from validated <see cref="MeterHoldClientOptions"/>.
@@ -76,6 +76,7 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
             _httpClient = new HttpClient(new SocketsHttpHandler
             {
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                AllowAutoRedirect = false,
             })
             {
                 Timeout = System.Threading.Timeout.InfiniteTimeSpan,
@@ -191,6 +192,13 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
+        if (tenantId is "." or ".." ||
+            tenantId.Contains('/', StringComparison.Ordinal) ||
+            tenantId.Contains('\\', StringComparison.Ordinal))
+        {
+            throw MeterHoldContext.ValidationError("tenantId contains invalid path characters");
+        }
+
         var escaped = Uri.EscapeDataString(tenantId);
         return SendJsonAsync(
             HttpMethod.Get,
@@ -205,12 +213,11 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         if (_ownsHttpClient)
         {
             _httpClient.Dispose();
@@ -259,7 +266,7 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
         bool allowRetry,
         CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         var maxAttempts = allowRetry ? 2 : 1;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
@@ -338,9 +345,23 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
 
     private Uri BuildRequestUri(string relativePath)
     {
-        var baseText = _baseUri.AbsoluteUri.TrimEnd('/');
-        return new Uri(baseText + relativePath, UriKind.Absolute);
+        var builder = new UriBuilder(_baseUri)
+        {
+            Query = string.Empty,
+            Fragment = string.Empty,
+        };
+        var basePath = builder.Path.TrimEnd('/');
+        builder.Path = basePath + relativePath;
+        return builder.Uri;
     }
+
+    private static bool IsReservedTransportHeader(string name) =>
+        string.Equals(name, "content-type", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "host", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "authorization", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "x-amz-date", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "x-amz-content-sha256", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "x-amz-security-token", StringComparison.OrdinalIgnoreCase);
 
     private async Task<HttpRequestMessage> BuildHttpRequestAsync(
         HttpMethod method,
@@ -362,27 +383,31 @@ public sealed class HttpMeterHoldTransport : IMeterHoldTransport, IDisposable
 
         foreach (var kv in _defaultHeaders)
         {
-            if (string.Equals(kv.Key, "content-type", StringComparison.OrdinalIgnoreCase))
+            if (IsReservedTransportHeader(kv.Key))
             {
                 continue;
             }
 
-            request.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
-            headersForSigning[kv.Key] = kv.Value;
+            if (request.Headers.TryAddWithoutValidation(kv.Key, kv.Value))
+            {
+                headersForSigning[kv.Key] = kv.Value;
+            }
         }
 
         if (perRequestHeaders is not null)
         {
             foreach (var kv in perRequestHeaders)
             {
-                if (string.Equals(kv.Key, "content-type", StringComparison.OrdinalIgnoreCase))
+                if (IsReservedTransportHeader(kv.Key))
                 {
                     continue;
                 }
 
                 request.Headers.Remove(kv.Key);
-                request.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
-                headersForSigning[kv.Key] = kv.Value;
+                if (request.Headers.TryAddWithoutValidation(kv.Key, kv.Value))
+                {
+                    headersForSigning[kv.Key] = kv.Value;
+                }
             }
         }
 

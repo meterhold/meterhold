@@ -47,28 +47,17 @@ public sealed class MeterHoldChatClient : DelegatingChatClient
         var (capRequest, effectiveMaxTokens) = BuildCapRequest(materialized, options);
 
         var view = await _meterHoldClient.OpenGovernedLeaseAsync(capRequest, cancellationToken).ConfigureAwait(false);
-        LogGovernanceDecision(capRequest.Model ?? string.Empty, view);
-
-        var effectiveOptions = BuildEffectiveChatOptions(options, view, effectiveMaxTokens);
 
         ChatResponse response;
         try
         {
+            LogGovernanceDecision(capRequest.Model ?? string.Empty, view);
+            var effectiveOptions = BuildEffectiveChatOptions(options, view, effectiveMaxTokens);
             response = await base.GetResponseAsync(materialized, effectiveOptions, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            try
-            {
-                using var cancelCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await view.Lease.CancelAsync(cancelCts.Token).ConfigureAwait(false);
-            }
-#pragma warning disable CA1031 // Preserve inner provider exception
-            catch
-            {
-                // Best-effort lease cancellation.
-            }
-#pragma warning restore CA1031
+            await CancelLeaseBestEffortAsync(view.Lease).ConfigureAwait(false);
             throw;
         }
 
@@ -90,10 +79,19 @@ public sealed class MeterHoldChatClient : DelegatingChatClient
         var (capRequest, effectiveMaxTokens) = BuildCapRequest(materialized, options);
 
         var view = await _meterHoldClient.OpenGovernedLeaseAsync(capRequest, cancellationToken).ConfigureAwait(false);
-        LogGovernanceDecision(capRequest.Model ?? string.Empty, view);
 
-        var effectiveOptions = BuildEffectiveChatOptions(options, view, effectiveMaxTokens);
-        var innerStream = base.GetStreamingResponseAsync(materialized, effectiveOptions, cancellationToken);
+        IAsyncEnumerable<ChatResponseUpdate> innerStream;
+        try
+        {
+            LogGovernanceDecision(capRequest.Model ?? string.Empty, view);
+            var effectiveOptions = BuildEffectiveChatOptions(options, view, effectiveMaxTokens);
+            innerStream = base.GetStreamingResponseAsync(materialized, effectiveOptions, cancellationToken);
+        }
+        catch
+        {
+            await CancelLeaseBestEffortAsync(view.Lease).ConfigureAwait(false);
+            throw;
+        }
 
         var wrapped = StreamWrapper.WrapAsync(
             view.Lease,
@@ -163,6 +161,7 @@ public sealed class MeterHoldChatClient : DelegatingChatClient
         if (view.DisableTools)
         {
             cloned.Tools = null;
+            cloned.ToolMode = null;
             cloned.MaxOutputTokens = Math.Min(effectiveMaxTokens, 512);
         }
 
@@ -200,6 +199,21 @@ public sealed class MeterHoldChatClient : DelegatingChatClient
         return total;
     }
 
+    private static async Task CancelLeaseBestEffortAsync(ReservationLease lease)
+    {
+        try
+        {
+            using var cancelCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await lease.CancelAsync(cancelCts.Token).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // Preserve inner provider exception
+        catch
+        {
+            // Best-effort lease cancellation.
+        }
+#pragma warning restore CA1031
+    }
+
     private static Usage? ExtractStreamingUsage(ChatResponseUpdate update)
     {
         if (update?.Contents is null)
@@ -207,15 +221,40 @@ public sealed class MeterHoldChatClient : DelegatingChatClient
             return null;
         }
 
+        long? input = null;
+        long? output = null;
+        long? cacheRead = null;
+        long? cacheWrite = null;
+        long? reasoning = null;
+        var found = false;
+
         foreach (var content in update.Contents)
         {
             if (content is UsageContent usageContent && usageContent.Details is not null)
             {
-                return ExtractUsage(usageContent.Details);
+                var extracted = ExtractUsage(usageContent.Details);
+                if (extracted is not null)
+                {
+                    found = true;
+                    if (extracted.InputTokens.HasValue) input = extracted.InputTokens;
+                    if (extracted.OutputTokens.HasValue) output = extracted.OutputTokens;
+                    if (extracted.CacheReadTokens.HasValue) cacheRead = extracted.CacheReadTokens;
+                    if (extracted.CacheWriteTokens.HasValue) cacheWrite = extracted.CacheWriteTokens;
+                    if (extracted.ReasoningTokens.HasValue) reasoning = extracted.ReasoningTokens;
+                }
             }
         }
 
-        return null;
+        return found
+            ? new Usage
+            {
+                InputTokens = input,
+                OutputTokens = output,
+                CacheReadTokens = cacheRead,
+                CacheWriteTokens = cacheWrite,
+                ReasoningTokens = reasoning,
+            }
+            : null;
     }
 
     private static int EstimateUpdateChars(ChatResponseUpdate update)
@@ -252,19 +291,42 @@ public sealed class MeterHoldChatClient : DelegatingChatClient
             return null;
         }
 
-        long? cacheRead = details.CachedInputTokenCount
-            ?? TryReadAdditionalCount(details, "CachedInputTokenCount", "cache_read_input_tokens", "cached_tokens");
-        long? cacheWrite = TryReadAdditionalCount(details, "CacheCreationInputTokenCount", "cache_creation_input_tokens", "cache_write_tokens");
-        long? reasoning = details.ReasoningTokenCount
+        // Per Microsoft.Extensions.AI.Abstractions UsageDetails contract:
+        // CachedInputTokenCount (and OpenAI cached_tokens) is INCLUDED in InputTokenCount,
+        // and ReasoningTokenCount (and reasoning_tokens) is INCLUDED in OutputTokenCount.
+        // MeterHold prices all 5 buckets additively (Input + Output + CacheRead + CacheWrite + Reasoning),
+        // so subtract inclusive sub-buckets to avoid double-billing and false long-context scaling.
+        long? inclusiveCacheRead = details.CachedInputTokenCount
+            ?? TryReadAdditionalCount(details, "CachedInputTokenCount", "cached_tokens");
+        long? exclusiveCacheRead = inclusiveCacheRead is null
+            ? TryReadAdditionalCount(details, "cache_read_input_tokens")
+            : null;
+        var cacheRead = inclusiveCacheRead ?? exclusiveCacheRead;
+
+        var cacheWrite = TryReadAdditionalCount(details, "CacheCreationInputTokenCount", "cache_creation_input_tokens", "cache_write_tokens");
+
+        long? inclusiveReasoning = details.ReasoningTokenCount
             ?? TryReadAdditionalCount(details, "ReasoningTokenCount", "reasoning_tokens");
+
+        long? nonCachedInput = details.InputTokenCount.HasValue
+            ? (inclusiveCacheRead.HasValue
+                ? Math.Max(0L, details.InputTokenCount.Value - inclusiveCacheRead.Value)
+                : details.InputTokenCount.Value)
+            : null;
+
+        long? nonReasoningOutput = details.OutputTokenCount.HasValue
+            ? (inclusiveReasoning.HasValue
+                ? Math.Max(0L, details.OutputTokenCount.Value - inclusiveReasoning.Value)
+                : details.OutputTokenCount.Value)
+            : null;
 
         return new Usage
         {
-            InputTokens = details.InputTokenCount,
-            OutputTokens = details.OutputTokenCount,
+            InputTokens = nonCachedInput,
+            OutputTokens = nonReasoningOutput,
             CacheReadTokens = cacheRead,
             CacheWriteTokens = cacheWrite,
-            ReasoningTokens = reasoning,
+            ReasoningTokens = inclusiveReasoning,
         };
     }
 

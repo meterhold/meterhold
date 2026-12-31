@@ -20,7 +20,7 @@ Enforce pre-execution integer micro-USD holds (`TENANT#{id}`), automatic flagshi
 
 ```mermaid
 flowchart LR
-  App["Your App / Agent\n(TypeScript or Python)"]
+  App["Your App / Agent\n(TypeScript, Python, or .NET)"]
   Gate["MeterHold Lambda + DynamoDB\nAtomic Micro-USD Ledger\n(Zero Prompts / Zero API Keys)"]
   LLM["OpenAI / Anthropic /\nBedrock / Paid Tools"]
   FinOps["Immutable LEDGER &\nEventBridge / CloudWatch"]
@@ -106,7 +106,7 @@ Unknown models fail closed with `400 UNKNOWN_MODEL` unless the caller supplies `
 | Prompt cache & reasoning | `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` on both reserve and settle |
 | Your AWS account | Single on-demand DynamoDB table, 512 MB ARM64 Node.js 22 Lambda, EventBridge bus, 14-day CloudWatch logs, opt-in `enable_ops_alarms` (`notBreaching`); deploy via Terraform or [AWS CDK v2](./docs/guides/aws-cdk-blueprint.md) |
 | Ingress | API Gateway HTTP API (`http_api`) by default, or IAM-signed Lambda Function URL (`function_url`) |
-| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`, `RunTranche`, OTel span helpers), `@meterhold/sdk/node` (`AsyncLocalStorage` HTTP/Fetch middleware), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), `meterhold` on PyPI (zero-dependency Python 3.11+ SDK, `RunTranche`, `MeterHoldAsgiMiddleware`, `@guard_agent_step`, `wrap_openai` / `wrap_anthropic` / `wrap_bedrock`), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
+| SDKs & protocols | `@meterhold/sdk` (`dependencies: {}`, `RunTranche`, OTel span helpers), `@meterhold/sdk/node` (`AsyncLocalStorage` HTTP/Fetch middleware), `@meterhold/sdk/ai` (Vercel AI SDK middleware), `@meterhold/aws` (in-process or SigV4), `meterhold` on PyPI (zero-dependency Python 3.11+ SDK, `RunTranche`, `MeterHoldAsgiMiddleware`, `@guard_agent_step`, `wrap_openai` / `wrap_anthropic` / `wrap_bedrock`), **`MeterHold.Sdk` & `MeterHold.Sdk.Extensions.AI`** (zero-dependency, Native AOT-safe .NET 8 / .NET 10 LTS SDK with `RunTranche`, `DelegatingChatClient`, `AddMeterHold` DI, `ActivitySource` + `Meter`, pure-BCL SigV4), stdio MCP (`meterhold mcp`), or raw JSON over HTTP |
 
 ## Who it is for
 
@@ -313,7 +313,34 @@ with meterhold_context(
 
 Streaming calls automatically merge split usage events (OpenAI `stream_options={"include_usage": True}` and Anthropic `message_start` + `message_delta`) and settle partial output tokens if the caller breaks or disconnects mid-stream.
 
-### Sub-millisecond `RunTranche` sub-leasing (TypeScript & Python)
+### .NET 8 & .NET 10 LTS SDK (`MeterHold.Sdk` & `MeterHold.Sdk.Extensions.AI`)
+
+`MeterHold.Sdk` has **zero third-party NuGet dependencies**, targets `net8.0;net10.0`, is Native AOT and IL-trimming verified (`System.Text.Json` source generation, `Int128` ceiling pricing, pure-BCL AWS SigV4 with ECS/EKS container credentials, and zero-dependency `ActivitySource` + `Meter` OpenTelemetry), and pairs with `MeterHold.Sdk.Extensions.AI` for 1-line `Microsoft.Extensions.AI` (`DelegatingChatClient`) middleware across OpenAI, Azure OpenAI, Anthropic, and AWS Bedrock:
+
+```csharp
+using MeterHold.Sdk;
+using MeterHold.Sdk.Extensions.AI;
+using Microsoft.Extensions.AI;
+
+builder.Services.AddMeterHold(options =>
+{
+    options.Endpoint = builder.Configuration["MeterHold:Endpoint"];
+    options.EnableAwsSigV4 = true; // Pure-BCL SigV4 (Lambda Function URL / API Gateway)
+    options.OnUnavailable = UnavailablePolicy.FailClosed;
+});
+
+builder.Services
+    .AddChatClient(innerProviderChatClient)
+    .UseMeterHold(new MeterHoldChatClientOptions
+    {
+        DefaultCostCategory = CostCategory.Cogs,
+        DefaultLoopPolicy = LoopPolicy.SalvageFinalAnswer,
+    });
+```
+
+See [packages/dotnet/README.md](./packages/dotnet/README.md) for standalone `await using` leases, `RunTranche.AsTransport()` bridging, `MeterHoldContextResolver` anti-spoofing W3C `baggage` handling, and OpenTelemetry wiring.
+
+### Sub-millisecond `RunTranche` sub-leasing (TypeScript, Python & .NET)
 
 Multi-step agent loops can amortize DynamoDB round trips into checkpointed block reservations (`kind: "action"`, `actionName: "meterhold.tranche"`) while enforcing sub-millisecond local step sub-leases, automatic fast-tier downgrade when a tenant enters `THROTTLED`, 6-step loop detection + single-shot salvage, and a `meterhold.tranche.v1` JSON `receiptSummary` persisted on the final settled ledger row.
 

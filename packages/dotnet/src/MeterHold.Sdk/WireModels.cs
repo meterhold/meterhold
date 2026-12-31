@@ -102,6 +102,14 @@ public sealed record ReserveRequest
     /// <summary>Optional per-request HTTP headers (for example <c>baggage</c>) excluded from JSON serialization.</summary>
     [JsonIgnore]
     public IReadOnlyDictionary<string, string>? Headers { get; init; }
+
+    /// <summary>Optional local loop/run-cap policy preserved across in-process transports (such as <c>RunTranche.AsTransport()</c>).</summary>
+    [JsonIgnore]
+    internal LoopPolicy? OnLoopOrRunCap { get; init; }
+
+    /// <summary>Optional fallback model preserved across in-process transports (such as <c>RunTranche.AsTransport()</c>).</summary>
+    [JsonIgnore]
+    internal string? FallbackModel { get; init; }
 }
 
 /// <summary>

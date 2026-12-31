@@ -225,7 +225,7 @@ public sealed class RunTranche : IAsyncDisposable
         _trancheMicroUsd = options.TrancheMicroUsd ?? Math.Min(TranchePricing.DefaultTrancheMaxMicroUsd, _runHardCapMicroUsd);
         _maxRefills = options.MaxRefills ?? TranchePricing.DefaultMaxRefills;
         _leaseTtlSeconds = options.LeaseTtlSeconds ?? TranchePricing.DefaultTrancheLeaseTtlSeconds;
-        _maxUnflushedMicroUsd = options.MaxUnflushedMicroUsd ?? (long)Math.Ceiling(0.5d * _trancheMicroUsd);
+        _maxUnflushedMicroUsd = options.MaxUnflushedMicroUsd ?? ((_trancheMicroUsd / 2L) + (_trancheMicroUsd & 1L));
         _ageFlushThreshold = TimeSpan.FromSeconds(AgeFlushRatio * _leaseTtlSeconds);
         _latestPeriod = PeriodFrom(_timeProvider.GetUtcNow());
         _shadowMode = options.ShadowMode;
@@ -405,6 +405,7 @@ public sealed class RunTranche : IAsyncDisposable
     /// <summary>
     /// Best-effort async disposal closing any open server blocks using a fresh bounded cleanup token.
     /// </summary>
+#pragma warning disable CA2213 // _mutex never allocates AvailableWaitHandle; leaving undisposed prevents ObjectDisposedException races with concurrent or in-flight steps
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -423,11 +424,8 @@ public sealed class RunTranche : IAsyncDisposable
             // Best-effort cleanup.
         }
 #pragma warning restore CA1031
-        finally
-        {
-            _mutex.Dispose();
-        }
     }
+#pragma warning restore CA2213
 
     /// <summary>
     /// Serializes a <see cref="TrancheSummaryV1"/> to JSON guaranteed to fit within <see cref="TranchePricing.TrancheSummaryMaxBytes"/> UTF-8 bytes.
@@ -466,7 +464,16 @@ public sealed class RunTranche : IAsyncDisposable
                 otherMicro += st.MicroUsd;
             }
 
-            var otherKey = kept.ContainsKey("other") ? "__other__" : "other";
+            var otherKey = "other";
+            if (kept.ContainsKey(otherKey))
+            {
+                otherKey = "__other__";
+                var suffix = 1;
+                while (kept.ContainsKey(otherKey))
+                {
+                    otherKey = string.Create(CultureInfo.InvariantCulture, $"__other_{suffix++}__");
+                }
+            }
             kept[otherKey] = new TrancheModelStats
             {
                 Calls = otherCalls,
@@ -557,6 +564,7 @@ public sealed class RunTranche : IAsyncDisposable
                 }
 
                 var salvageModel = ticket.ExpectedSalvageModel;
+                ValidateNonNegativeStepTokens(request);
                 var salvageTokens = new TokenCounts(
                     request.EstimatedInputTokens ?? 0,
                     request.MaxOutputTokens ?? request.MaxTokens ?? 512,
@@ -623,7 +631,8 @@ public sealed class RunTranche : IAsyncDisposable
         var loopDetected = false;
         if (!string.IsNullOrEmpty(request.StepFingerprint))
         {
-            var verdict = EvaluateLoop(_recentFingerprints, request.StepFingerprint, request.MaxIdenticalStepRepeats ?? 3);
+            var maxRepeats = ValidateMaxIdenticalStepRepeats(request.MaxIdenticalStepRepeats);
+            var verdict = EvaluateLoop(_recentFingerprints, request.StepFingerprint, maxRepeats);
             if (verdict is not null)
             {
                 if (!_shadowMode)
@@ -682,6 +691,8 @@ public sealed class RunTranche : IAsyncDisposable
             throw MeterHoldContext.ValidationError("model is required");
         }
 
+        ValidateNonNegativeStepTokens(request);
+
         var tokens = new TokenCounts(
             request.EstimatedInputTokens ?? 0,
             request.MaxOutputTokens ?? request.MaxTokens ?? TranchePricing.DefaultTrancheMaxOutputTokens,
@@ -707,7 +718,8 @@ public sealed class RunTranche : IAsyncDisposable
         var loopDetected = false;
         if (!string.IsNullOrEmpty(request.StepFingerprint))
         {
-            var verdict = EvaluateLoop(_recentFingerprints, request.StepFingerprint, request.MaxIdenticalStepRepeats ?? 3);
+            var maxRepeats = ValidateMaxIdenticalStepRepeats(request.MaxIdenticalStepRepeats);
+            var verdict = EvaluateLoop(_recentFingerprints, request.StepFingerprint, maxRepeats);
             if (verdict is not null)
             {
                 if (!_shadowMode)
@@ -1260,23 +1272,23 @@ public sealed class RunTranche : IAsyncDisposable
 
             if (!subLease.UsesUnscopedCapacity)
             {
-                _totalScopedActualMicroUsd += actualMicroUsd;
-                _unallocatedScopedActualMicroUsd += actualMicroUsd;
+                _totalScopedActualMicroUsd = SaturatingAdd(_totalScopedActualMicroUsd, actualMicroUsd);
+                _unallocatedScopedActualMicroUsd = SaturatingAdd(_unallocatedScopedActualMicroUsd, actualMicroUsd);
                 AllocatePendingActualsWithinReserved(includeRunScope: true);
             }
             else if (subLease.ScopedHoldMicroUsd == 0)
             {
-                _unallocatedUnscopedActualMicroUsd += actualMicroUsd;
+                _unallocatedUnscopedActualMicroUsd = SaturatingAdd(_unallocatedUnscopedActualMicroUsd, actualMicroUsd);
                 AllocatePendingActualsWithinReserved(includeRunScope: false);
             }
             else
             {
                 var scopedPortion = Math.Min(actualMicroUsd, subLease.ScopedHoldMicroUsd);
                 var unscopedPortion = actualMicroUsd - scopedPortion;
-                _totalScopedActualMicroUsd += scopedPortion;
-                _unallocatedScopedActualMicroUsd += scopedPortion;
+                _totalScopedActualMicroUsd = SaturatingAdd(_totalScopedActualMicroUsd, scopedPortion);
+                _unallocatedScopedActualMicroUsd = SaturatingAdd(_unallocatedScopedActualMicroUsd, scopedPortion);
                 AllocatePendingActualsWithinReserved(includeRunScope: true);
-                _unallocatedUnscopedActualMicroUsd += unscopedPortion;
+                _unallocatedUnscopedActualMicroUsd = SaturatingAdd(_unallocatedUnscopedActualMicroUsd, unscopedPortion);
                 AllocatePendingActualsWithinReserved(includeRunScope: false);
             }
         }
@@ -1332,7 +1344,8 @@ public sealed class RunTranche : IAsyncDisposable
             return;
         }
 
-        var neededDelta = Math.Max(1L, effectiveRequired - netOpenAvailable);
+        var delta128 = (Int128)effectiveRequired - (Int128)netOpenAvailable;
+        var neededDelta = delta128 <= 1 ? 1L : (delta128 >= long.MaxValue ? long.MaxValue : (long)delta128);
         var isInitialBlock = !_hasOpenedInitialBlock;
 
         if (!_shadowMode && !isInitialBlock && _ageReplacementCredits == 0 && _refillsUsed >= _maxRefills)
@@ -1672,14 +1685,45 @@ public sealed class RunTranche : IAsyncDisposable
 
     private long RemainingLocalRunHeadroom()
     {
-        var runRemaining = _runHardCapMicroUsd - _totalScopedActualMicroUsd - _inFlightScopedReservedMicroUsd;
+        var runRemaining = (Int128)_runHardCapMicroUsd - (Int128)_totalScopedActualMicroUsd - (Int128)_inFlightScopedReservedMicroUsd;
         if (_maxRootRunMicroUsd.HasValue)
         {
-            var rootRemaining = _maxRootRunMicroUsd.Value - _totalScopedActualMicroUsd - _inFlightScopedReservedMicroUsd;
-            return Math.Max(0L, Math.Min(runRemaining, rootRemaining));
+            var rootRemaining = (Int128)_maxRootRunMicroUsd.Value - (Int128)_totalScopedActualMicroUsd - (Int128)_inFlightScopedReservedMicroUsd;
+            var minRem = runRemaining < rootRemaining ? runRemaining : rootRemaining;
+            return minRem <= 0 ? 0L : (minRem >= long.MaxValue ? long.MaxValue : (long)minRem);
         }
 
-        return Math.Max(0L, runRemaining);
+        return runRemaining <= 0 ? 0L : (runRemaining >= long.MaxValue ? long.MaxValue : (long)runRemaining);
+    }
+
+    private static long SaturatingAdd(long a, long b)
+    {
+        var sum = (Int128)a + (Int128)b;
+        return sum >= long.MaxValue ? long.MaxValue : (sum <= 0 ? 0L : (long)sum);
+    }
+
+    private static void ValidateNonNegativeStepTokens(TrancheStepRequest request)
+    {
+        if (request.EstimatedInputTokens < 0 ||
+            request.MaxOutputTokens < 0 ||
+            request.MaxTokens < 0 ||
+            request.CacheReadTokens < 0 ||
+            request.CacheWriteTokens < 0 ||
+            request.ReasoningTokens < 0)
+        {
+            throw MeterHoldContext.ValidationError("token counts must be non-negative integers");
+        }
+    }
+
+    private static int ValidateMaxIdenticalStepRepeats(int? value)
+    {
+        var repeats = value ?? 3;
+        if (repeats < 2 || repeats > 10)
+        {
+            throw MeterHoldContext.ValidationError("maxIdenticalStepRepeats must be between 2 and 10");
+        }
+
+        return repeats;
     }
 
     private long BackendRunHeadroom()
@@ -2002,38 +2046,46 @@ public sealed class RunTranche : IAsyncDisposable
                     MaxIdenticalStepRepeats = request.MaxIdenticalStepRepeats,
                     Kind = request.Kind,
                     ActionName = request.ActionName,
+                    OnLoopOrRunCap = request.OnLoopOrRunCap ?? LoopPolicy.Throw,
+                    FallbackModel = request.FallbackModel,
                 };
 
-                var view = await tranche.RunExclusiveAsync(
-                    ct => tranche.AcquireSubLeaseAsync(stepReq, allowInlineSalvage: false, ct),
+                var response = await tranche.RunExclusiveAsync(
+                    async ct =>
+                    {
+                        var view = await tranche.AcquireSubLeaseAsync(stepReq, allowInlineSalvage: false, ct)
+                            .ConfigureAwait(false);
+
+                        string requestedModel;
+                        if (tranche._inFlightSubLeases.TryGetValue(view.ReservationId, out var sub))
+                        {
+                            requestedModel = sub.RequestedModel;
+                        }
+                        else
+                        {
+                            requestedModel = string.Equals(request.Kind, "action", StringComparison.Ordinal)
+                                ? (request.Model ?? $"action:{request.ActionName ?? "unknown"}")
+                                : (request.Model ?? string.Empty);
+                        }
+
+                        return new ReserveResponse
+                        {
+                            ReservationId = view.ReservationId,
+                            TenantId = tranche._options.TenantId,
+                            Period = tranche._latestPeriod,
+                            RequestedModel = requestedModel,
+                            ApprovedModel = view.ApprovedModel,
+                            EstMicroUsd = view.EstMicroUsd,
+                            Downgraded = view.Downgraded,
+                            TenantStatus = tranche._tenantStatus,
+                            ShadowMode = tranche._shadowMode ? true : null,
+                            ExpiresAt = view.ExpiresAt,
+                            Idempotent = false,
+                        };
+                    },
                     cancellationToken).ConfigureAwait(false);
 
-                string requestedModel;
-                if (tranche._inFlightSubLeases.TryGetValue(view.ReservationId, out var sub))
-                {
-                    requestedModel = sub.RequestedModel;
-                }
-                else
-                {
-                    requestedModel = string.Equals(request.Kind, "action", StringComparison.Ordinal)
-                        ? (request.Model ?? $"action:{request.ActionName ?? "unknown"}")
-                        : (request.Model ?? string.Empty);
-                }
-
-                return TransportResult.Success(new ReserveResponse
-                {
-                    ReservationId = view.ReservationId,
-                    TenantId = tranche._options.TenantId,
-                    Period = tranche._latestPeriod,
-                    RequestedModel = requestedModel,
-                    ApprovedModel = view.ApprovedModel,
-                    EstMicroUsd = view.EstMicroUsd,
-                    Downgraded = view.Downgraded,
-                    TenantStatus = tranche._tenantStatus,
-                    ShadowMode = tranche._shadowMode ? true : null,
-                    ExpiresAt = view.ExpiresAt,
-                    Idempotent = false,
-                });
+                return TransportResult.Success(response);
             }
             catch (MeterHoldDeniedException ex)
             {

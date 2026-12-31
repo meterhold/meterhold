@@ -82,6 +82,7 @@ const packageReadmes = [
   "packages/sdk/README.md",
   "packages/cli/README.md",
   "packages/python/README.md",
+  "packages/dotnet/README.md",
 ];
 
 for (const relFile of packageReadmes) {
@@ -112,6 +113,10 @@ const versionSources = [
 const pyprojectText = readFileSync(path.join(ROOT, "packages/python/pyproject.toml"), "utf8");
 const pyprojectMatch = pyprojectText.match(/^version\s*=\s*"([^"]+)"/m);
 versionSources.push(["packages/python/pyproject.toml", pyprojectMatch?.[1] ?? "<missing>"]);
+
+const dotnetPropsText = readFileSync(path.join(ROOT, "packages/dotnet/Directory.Build.props"), "utf8");
+const dotnetPropsMatch = dotnetPropsText.match(/<Version>([^<]+)<\/Version>/);
+versionSources.push(["packages/dotnet/Directory.Build.props", dotnetPropsMatch?.[1] ?? "<missing>"]);
 
 const openapiText = readFileSync(path.join(ROOT, "openapi.yaml"), "utf8");
 const openapiMatch = openapiText.match(/^\s*version:\s*["']?([^"'\r\n]+)["']?/m);

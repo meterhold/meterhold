@@ -96,6 +96,8 @@ public sealed record CapRequest
         CostCategory = CostCategory,
         LeaseTtlSeconds = LeaseTtlSeconds,
         Headers = Headers,
+        OnLoopOrRunCap = OnLoopOrRunCap,
+        FallbackModel = FallbackModel,
     };
 }
 
@@ -327,7 +329,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
     private readonly IMeterHoldTransport _transport;
     private readonly bool _ownsTransport;
     private readonly Action<Exception>? _onDegraded;
-    private bool _disposed;
+    private int _disposed;
 
     /// <inheritdoc />
     public UnavailablePolicy OnUnavailable { get; }
@@ -368,7 +370,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         bool skipRunScope = false,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(request);
 
         var hydrated = HydrateReserveRequest(request, skipRunScope);
@@ -403,7 +405,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         SettleRequest request,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(request);
 
         using var activity = MeterHoldTelemetry.StartSettleActivity();
@@ -432,7 +434,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         string tenantId,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
 
         var result = await _transport.GetStatusAsync(tenantId, cancellationToken).ConfigureAwait(false);
@@ -489,7 +491,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         CapRequest request,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(request);
 
         var ctx = MeterHoldContext.Current;
@@ -561,7 +563,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         Func<CancellationToken, Task<T>> action,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(action);
 
@@ -689,7 +691,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
     /// <inheritdoc />
     public RunTranche OpenTranche(TrancheOptions options)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(options);
         return new RunTranche(this, options, RateCard);
     }
@@ -697,12 +699,11 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         if (_ownsTransport && _transport is IDisposable disposableTransport)
         {
             disposableTransport.Dispose();

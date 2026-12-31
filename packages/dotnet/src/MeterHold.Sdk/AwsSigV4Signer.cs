@@ -81,9 +81,10 @@ public sealed class ContainerAwsCredentialsProvider : IAwsCredentialsProvider, I
     private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
 
-    private AwsCredentials? _cached;
-    private DateTimeOffset _refreshAt;
-    private bool _disposed;
+    private CachedCredentials? _cache;
+    private int _disposed;
+
+    private sealed record CachedCredentials(AwsCredentials Credentials, DateTimeOffset RefreshAt);
 
     /// <summary>
     /// Initializes a new <see cref="ContainerAwsCredentialsProvider"/>.
@@ -108,6 +109,7 @@ public sealed class ContainerAwsCredentialsProvider : IAwsCredentialsProvider, I
             _httpClient = new HttpClient(new SocketsHttpHandler
             {
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                AllowAutoRedirect = false,
             })
             {
                 Timeout = TimeSpan.FromSeconds(2),
@@ -180,22 +182,24 @@ public sealed class ContainerAwsCredentialsProvider : IAwsCredentialsProvider, I
     /// <inheritdoc />
     public async ValueTask<AwsCredentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         var now = _timeProvider.GetUtcNow();
-        var current = _cached;
-        if (current is not null && now < _refreshAt)
+        var snapshot = Volatile.Read(ref _cache);
+        if (snapshot is not null && now < snapshot.RefreshAt)
         {
-            return current;
+            return snapshot.Credentials;
         }
 
         await _refreshLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             now = _timeProvider.GetUtcNow();
-            if (_cached is not null && now < _refreshAt)
+            snapshot = Volatile.Read(ref _cache);
+            if (snapshot is not null && now < snapshot.RefreshAt)
             {
-                return _cached;
+                return snapshot.Credentials;
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Get, _credentialsUri);
@@ -216,7 +220,7 @@ public sealed class ContainerAwsCredentialsProvider : IAwsCredentialsProvider, I
             {
                 response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
             {
                 throw new MeterHoldUnavailableException(
                     "CONTAINER_CREDENTIALS_ERROR",
@@ -285,8 +289,7 @@ public sealed class ContainerAwsCredentialsProvider : IAwsCredentialsProvider, I
                 }
 
                 var resolved = new AwsCredentials(payload.AccessKeyId, payload.SecretAccessKey, sessionToken);
-                _cached = resolved;
-                _refreshAt = nextRefresh;
+                Volatile.Write(ref _cache, new CachedCredentials(resolved, nextRefresh));
                 return resolved;
             }
         }
@@ -297,20 +300,20 @@ public sealed class ContainerAwsCredentialsProvider : IAwsCredentialsProvider, I
     }
 
     /// <inheritdoc />
+#pragma warning disable CA2213 // _refreshLock never allocates AvailableWaitHandle; leaving undisposed prevents ObjectDisposedException races with in-flight callers
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-        _refreshLock.Dispose();
         if (_ownsHttpClient)
         {
             _httpClient.Dispose();
         }
     }
+#pragma warning restore CA2213
 }
 
 /// <summary>
@@ -479,7 +482,18 @@ public static partial class AwsSigV4Signer
         {
             foreach (var kv in headers)
             {
+                if (kv.Key.Contains('\r', StringComparison.Ordinal) || kv.Key.Contains('\n', StringComparison.Ordinal) ||
+                    kv.Value.Contains('\r', StringComparison.Ordinal) || kv.Value.Contains('\n', StringComparison.Ordinal))
+                {
+                    throw new MeterHoldConfigException("CR/LF characters are not permitted in signed HTTP headers.");
+                }
+
                 var lowerName = kv.Key.ToLowerInvariant();
+                if (lowerName is "authorization" or "host" or "x-amz-date" or "x-amz-content-sha256" or "x-amz-security-token")
+                {
+                    continue;
+                }
+
                 var collapsed = MultiSpaceRegex().Replace(kv.Value.Trim(), " ");
                 normalized[lowerName] = collapsed;
             }
@@ -487,7 +501,7 @@ public static partial class AwsSigV4Signer
 
         normalized["host"] = FormatHostHeader(requestUri);
         normalized["x-amz-date"] = amzDate;
-        normalized.TryAdd("x-amz-content-sha256", bodyHashHex);
+        normalized["x-amz-content-sha256"] = bodyHashHex;
         if (!string.IsNullOrEmpty(credentials.SessionToken))
         {
             normalized["x-amz-security-token"] = credentials.SessionToken;

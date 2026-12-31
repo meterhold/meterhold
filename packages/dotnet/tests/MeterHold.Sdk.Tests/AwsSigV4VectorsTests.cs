@@ -185,6 +185,37 @@ public sealed class AwsSigV4VectorsTests
 
         using var crlfProv = new ContainerAwsCredentialsProvider(new Uri("http://127.0.0.1/c"), () => "bad\r\ntoken", errHttp, ownsHttpClient: false);
         await Assert.ThrowsAsync<MeterHoldConfigException>(() => crlfProv.GetCredentialsAsync().AsTask());
+
+        // P1-4 regression: caller CancellationToken propagates OperationCanceledException (not MeterHoldUnavailableException)
+        using var cancelCts = new CancellationTokenSource();
+        cancelCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => errProv.GetCredentialsAsync(cancelCts.Token).AsTask());
+
+        // P1-8 regression: CR/LF in signed headers rejected, and caller Host / x-amz-content-sha256 overrides ignored
+        Assert.Throws<MeterHoldConfigException>(() =>
+            AwsSigV4Signer.SignRequest(
+                HttpMethod.Get,
+                new Uri("https://abc.execute-api.us-east-1.amazonaws.com/v1/status"),
+                new Dictionary<string, string> { ["X-Evil"] = "a\r\nb" },
+                ReadOnlySpan<byte>.Empty,
+                "us-east-1",
+                "execute-api",
+                creds));
+
+        var sanitized = AwsSigV4Signer.SignRequest(
+            HttpMethod.Get,
+            new Uri("https://abc.execute-api.us-east-1.amazonaws.com/v1/status"),
+            new Dictionary<string, string>
+            {
+                ["host"] = "spoofed.evil.com",
+                ["x-amz-content-sha256"] = "000000",
+            },
+            ReadOnlySpan<byte>.Empty,
+            "us-east-1",
+            "execute-api",
+            creds);
+        Assert.Equal("abc.execute-api.us-east-1.amazonaws.com", sanitized["host"]);
+        Assert.Equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", sanitized["x-amz-content-sha256"]);
     }
 
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider

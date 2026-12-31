@@ -13,7 +13,11 @@ namespace MeterHold.Sdk;
 public sealed record MeterHoldBaggageData(
     string? TenantId = null,
     string? RootRunId = null,
-    long? MaxRootRunMicroUsd = null);
+    long? MaxRootRunMicroUsd = null)
+{
+    /// <summary>Indicates whether duplicate conflicting <c>meterhold-tenant</c> members were seen during parsing.</summary>
+    internal bool HasConflictingTenants { get; init; }
+}
 
 /// <summary>
 /// Formats and parses W3C <c>baggage</c> header values for cross-service MeterHold root-run cap propagation.
@@ -72,6 +76,7 @@ public static class MeterHoldBaggage
         }
 
         string? tenantId = null;
+        var hasConflictingTenants = false;
         string? rootRunId = null;
         long? maxRootRunMicroUsd = null;
 
@@ -100,6 +105,11 @@ public static class MeterHoldBaggage
 
             if (rawKey.Equals(TenantKey, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(decoded))
             {
+                if (tenantId is not null && !string.Equals(tenantId, decoded, StringComparison.Ordinal))
+                {
+                    hasConflictingTenants = true;
+                }
+
                 tenantId = decoded;
             }
             else if (rawKey.Equals(RootRunKey, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(decoded))
@@ -115,7 +125,10 @@ public static class MeterHoldBaggage
             }
         }
 
-        return new MeterHoldBaggageData(tenantId, rootRunId, maxRootRunMicroUsd);
+        return new MeterHoldBaggageData(tenantId, rootRunId, maxRootRunMicroUsd)
+        {
+            HasConflictingTenants = hasConflictingTenants,
+        };
     }
 
     private static bool TryUnescapeStrict(string value, out string decoded)

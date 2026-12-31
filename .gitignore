@@ -50,6 +50,7 @@ __pycache__/
 packages/dotnet/**/bin/
 packages/dotnet/**/obj/
 packages/dotnet/**/TestResults/
+packages/dotnet/artifacts/
 packages/dotnet/**/*.nupkg
 packages/dotnet/**/*.snupkg
 

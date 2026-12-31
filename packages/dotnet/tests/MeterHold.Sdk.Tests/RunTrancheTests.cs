@@ -718,6 +718,85 @@ public sealed class RunTrancheTests
                 await multiBlock.CheckpointAsync(ct);
                 return 2;
             });
+
+        // 8. Negative tokens and invalid maxIdenticalStepRepeats fail closed with 400 VALIDATION_ERROR
+        var negTokEx = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            multiBlock.WithStepAsync(
+                new TrancheStepRequest { Model = "gpt-5.2-mini", EstimatedInputTokens = -50, CacheReadTokens = 200_000 },
+                (_, _) => Task.FromResult(new CapResult<string>("x"))));
+        Assert.Equal("VALIDATION_ERROR", negTokEx.Code);
+
+        var badRepeatEx = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            multiBlock.WithStepAsync(
+                new TrancheStepRequest { Model = "gpt-5.2-mini", StepFingerprint = "fp", MaxIdenticalStepRepeats = 1 },
+                (_, _) => Task.FromResult(new CapResult<string>("x"))));
+        Assert.Equal("VALIDATION_ERROR", badRepeatEx.Code);
+
+        // 9. P0-2 regression: DisposeAsync while step is in flight (TRANCHE_BUSY) does NOT dispose _mutex; step finishes and explicit CloseAsync still succeeds!
+        var raceTranche = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-dispose-race",
+            RunHardCapMicroUsd = 50_000,
+            TrancheMicroUsd = 50_000,
+        });
+        await raceTranche.WithStepAsync(
+            new TrancheStepRequest { Model = "gpt-5.2-mini", EstimatedInputTokens = 100, MaxOutputTokens = 100 },
+            async (_, _) =>
+            {
+                await raceTranche.DisposeAsync();
+                return new CapResult<string>("completed-after-busy-dispose", new Usage { ActualMicroUsd = 500 });
+            });
+        var finalReceipts = await raceTranche.CloseAsync();
+        Assert.Single(finalReceipts);
+
+        // 10. P1-6 regression: AsTransport() salvage sets salvaged=true in summary and blocks a second salvage turn
+        var salvageSummaries = new List<string>();
+        var summaryTransport = CreateSimpleTrancheTransport(
+            TenantBudgetStatus.Active,
+            onSettle: req =>
+            {
+                if (req.ReceiptSummary is not null)
+                {
+                    salvageSummaries.Add(req.ReceiptSummary);
+                }
+            });
+        using var summaryClient = new MeterHoldClient(new MeterHoldClientOptions { Transport = summaryTransport });
+        await using var tsTranche = summaryClient.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-transport-salvage-limit",
+            RunHardCapMicroUsd = 100_000,
+            TrancheMicroUsd = 50_000,
+        });
+        using var tsAdapted = new MeterHoldClient(new MeterHoldClientOptions { Transport = tsTranche.AsTransport() });
+        var repeatFp = StepHasher.HashStep("transport.loop");
+        for (var i = 0; i < 2; i++)
+        {
+            await tsAdapted.WithCapAsync(
+                new CapRequest { TenantId = "t1", Model = "gpt-5.2", EstimatedInputTokens = 100, MaxOutputTokens = 100, StepFingerprint = repeatFp },
+                (_, _) => Task.FromResult(new CapResult<int>(i, new Usage { InputTokens = 50, OutputTokens = 20 })));
+        }
+
+        // 3rd call uses ticket & salvages once
+        await tsAdapted.WithCapAsync(
+            new CapRequest { TenantId = "t1", Model = "gpt-5.2", EstimatedInputTokens = 100, MaxOutputTokens = 100, StepFingerprint = repeatFp, OnLoopOrRunCap = LoopPolicy.SalvageFinalAnswer },
+            (v, _) =>
+            {
+                Assert.True(v.IsSalvageTurn);
+                return Task.FromResult(new CapResult<string>("salvage-1", new Usage { InputTokens = 50, OutputTokens = 20 }));
+            });
+
+        // 4th call MUST fail with LOOP_DETECTED (one-salvage-per-tranche enforced over AsTransport!)
+        var secondDenied = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            tsAdapted.WithCapAsync(
+                new CapRequest { TenantId = "t1", Model = "gpt-5.2", EstimatedInputTokens = 100, MaxOutputTokens = 100, StepFingerprint = repeatFp, OnLoopOrRunCap = LoopPolicy.SalvageFinalAnswer },
+                (_, _) => Task.FromResult(new CapResult<string>("never"))));
+        Assert.Equal("LOOP_DETECTED", secondDenied.Code);
+
+        await tsTranche.CloseAsync();
+        var parsedSummary = JsonSerializer.Deserialize(Assert.Single(salvageSummaries), MeterHoldJsonContext.Default.TrancheSummaryV1)!;
+        Assert.True(parsedSummary.Salvaged);
     }
 
     private static ClientAndLeaseTests.FakeTransport CreateSimpleTrancheTransport(

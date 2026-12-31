@@ -154,7 +154,8 @@ public static class MeterHoldContextResolver
         var trimmedTenant = authenticatedTenantId.Trim();
         var baggage = MeterHoldBaggage.Parse(baggageHeader);
 
-        if (baggage.TenantId is not null && !string.Equals(baggage.TenantId, trimmedTenant, StringComparison.Ordinal))
+        if (baggage.HasConflictingTenants ||
+            (baggage.TenantId is not null && !string.Equals(baggage.TenantId, trimmedTenant, StringComparison.Ordinal)))
         {
             throw MeterHoldContext.ValidationError("baggage meterhold-tenant conflicts with authenticated tenantId");
         }

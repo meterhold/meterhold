@@ -79,7 +79,9 @@ public class MeterHoldException : Exception
     /// <summary>
     /// Attempts to read a non-empty string property from <see cref="Body"/>.
     /// </summary>
-    internal string? TryGetBodyString(string key)
+    /// <param name="key">JSON property name in <see cref="Body"/>.</param>
+    /// <returns>The non-empty string value if present; otherwise <see langword="null"/>.</returns>
+    public string? TryGetBodyString(string key)
     {
         if (Body.TryGetValue(key, out var element) && element.ValueKind == JsonValueKind.String)
         {
@@ -93,7 +95,9 @@ public class MeterHoldException : Exception
     /// <summary>
     /// Attempts to read an integer property from <see cref="Body"/>.
     /// </summary>
-    internal long? TryGetBodyInt64(string key)
+    /// <param name="key">JSON property name in <see cref="Body"/>.</param>
+    /// <returns>The integer value if present; otherwise <see langword="null"/>.</returns>
+    public long? TryGetBodyInt64(string key)
     {
         if (Body.TryGetValue(key, out var element) && element.ValueKind == JsonValueKind.Number)
         {

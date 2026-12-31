@@ -33,6 +33,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
       - name: Install
         run: pnpm install --frozen-lockfile --ignore-scripts
 
@@ -64,6 +70,8 @@ jobs:
         run: pnpm -r build
 
       - name: Live polyglot contract harness
+        env:
+          REQUIRE_DOTNET: "1"
         run: pnpm run test:polyglot
 
       - name: Verify burst overshoot & tranche amortization benchmarks
@@ -138,3 +146,62 @@ jobs:
               )
           print(f"verified {wheels[0].name}: py.typed present, zero mandatory deps, extras={sorted(extras)}")
           PY
+
+  dotnet-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Build .NET 8 & .NET 10 solution
+        run: dotnet build packages/dotnet/MeterHold.sln -c Release
+
+      - name: Run .NET unit & stress tests with coverage (net8.0 & net10.0)
+        run: dotnet test packages/dotnet/MeterHold.sln -c Release --no-build --settings packages/dotnet/coverlet.runsettings --collect:"XPlat Code Coverage"
+
+      - name: Pack NuGet packages (.nupkg & .snupkg)
+        run: |
+          dotnet pack packages/dotnet/src/MeterHold.Sdk/MeterHold.Sdk.csproj -c Release --no-build -o packages/dotnet/artifacts
+          dotnet pack packages/dotnet/src/MeterHold.Sdk.Extensions.AI/MeterHold.Sdk.Extensions.AI.csproj -c Release --no-build -o packages/dotnet/artifacts
+
+      - name: Verify MeterHold.Sdk .nupkg has zero third-party dependencies and net8.0 + net10.0 assets
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET, zipfile
+
+          pkgs = list(pathlib.Path("packages/dotnet/artifacts").glob("MeterHold.Sdk.0.*.nupkg"))
+          assert len(pkgs) == 1, f"expected 1 MeterHold.Sdk nupkg, found {pkgs}"
+          with zipfile.ZipFile(pkgs[0]) as zf:
+              names = set(zf.namelist())
+              assert "README.md" in names, "missing README.md in MeterHold.Sdk nupkg"
+              assert "lib/net8.0/MeterHold.Sdk.dll" in names, "missing net8.0 dll"
+              assert "lib/net8.0/MeterHold.Sdk.xml" in names, "missing net8.0 xml docs"
+              assert "lib/net10.0/MeterHold.Sdk.dll" in names, "missing net10.0 dll"
+              assert "lib/net10.0/MeterHold.Sdk.xml" in names, "missing net10.0 xml docs"
+              nuspecs = [n for n in names if n.endswith(".nuspec")]
+              assert len(nuspecs) == 1
+              root = ET.fromstring(zf.read(nuspecs[0]))
+              deps = [e for e in root.iter() if e.tag.endswith("dependency")]
+              assert len(deps) == 0, f"MeterHold.Sdk must have ZERO NuGet dependencies, found {[d.attrib for d in deps]}"
+          ai_pkgs = list(pathlib.Path("packages/dotnet/artifacts").glob("MeterHold.Sdk.Extensions.AI.0.*.nupkg"))
+          assert len(ai_pkgs) == 1, f"expected 1 MeterHold.Sdk.Extensions.AI nupkg, found {ai_pkgs}"
+          with zipfile.ZipFile(ai_pkgs[0]) as zf:
+              ai_names = set(zf.namelist())
+              assert "README.md" in ai_names
+              assert "lib/net8.0/MeterHold.Sdk.Extensions.AI.dll" in ai_names
+              assert "lib/net10.0/MeterHold.Sdk.Extensions.AI.dll" in ai_names
+              assert "lib/net10.0/MeterHold.Sdk.Extensions.AI.xml" in ai_names
+          print(f"verified {pkgs[0].name} (0 deps) and {ai_pkgs[0].name}: net8.0 + net10.0 DLLs, XML docs, README.md")
+          PY
+
+      - name: Verify IL Trimmer full-trim compatibility (zero IL2xxx/IL3xxx warnings)
+        run: |
+          dotnet publish packages/dotnet/tests/MeterHold.PolyglotHarness/MeterHold.PolyglotHarness.csproj \
+            -c Release -r linux-x64 --self-contained true \
+            -p:PublishTrimmed=true -p:TrimMode=full -p:TreatWarningsAsErrors=true \
+            -o packages/dotnet/artifacts/trimmed-harness

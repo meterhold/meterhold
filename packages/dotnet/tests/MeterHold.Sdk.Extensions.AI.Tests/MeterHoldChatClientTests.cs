@@ -98,8 +98,10 @@ public sealed class MeterHoldChatClientTests
         Assert.Equal("tenant-ai", capturedReserve?.TenantId);
         Assert.Equal(CostCategory.Cogs, capturedReserve?.CostCategory);
         Assert.NotNull(capturedSettle);
-        Assert.Equal(400L, capturedSettle!.InputTokens);
-        Assert.Equal(120L, capturedSettle.OutputTokens);
+        // Inclusive CachedInputTokenCount (100) and ReasoningTokenCount (25) MUST be subtracted from InputTokenCount (400) / OutputTokenCount (120)
+        // so MeterHold's additive 5-bucket pricing never double-bills cached or reasoning tokens!
+        Assert.Equal(300L, capturedSettle!.InputTokens);
+        Assert.Equal(95L, capturedSettle.OutputTokens);
         Assert.Equal(100L, capturedSettle.CacheReadTokens);
         Assert.Equal(25L, capturedSettle.ReasoningTokens);
     }
@@ -168,6 +170,7 @@ public sealed class MeterHoldChatClientTests
             ModelId = "gpt-5.2",
             MaxOutputTokens = 2_000,
             Tools = new List<AITool> { AIFunctionFactory.Create(() => "tool") },
+            ToolMode = ChatToolMode.RequireAny,
         }.WithMeterHold(new MeterHoldChatRequestMetadata
         {
             TenantId = "t1",
@@ -179,6 +182,7 @@ public sealed class MeterHoldChatClientTests
         Assert.Equal("Final salvage summary", resp.Text);
         Assert.Equal("gpt-5.2-mini", seenOptions?.ModelId);
         Assert.Null(seenOptions?.Tools);
+        Assert.Null(seenOptions?.ToolMode);
         Assert.Equal(512, seenOptions?.MaxOutputTokens);
     }
 
@@ -354,6 +358,98 @@ public sealed class MeterHoldChatClientTests
         Assert.Equal(new[] { SettlementOutcome.Cancelled, SettlementOutcome.Completed }, settleOutcomes);
         Assert.Contains(logger.Messages, m => m.Contains("downgraded", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(logger.Messages, m => m.Contains("salvage", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_CancelsLeaseOnSynchronousInnerThrow_AndMergesMultipleUsageContents_AndPreservesAnthropicExclusiveCache()
+    {
+        var settles = new List<SettleRequest>();
+        var seq = 0;
+        var transport = new StubTransport
+        {
+            OnReserve = (req, _) => Task.FromResult(TransportResult.Success(new ReserveResponse
+            {
+                ReservationId = $"res_p0_{++seq}",
+                TenantId = req.TenantId ?? "t1",
+                Period = "2026-12",
+                RequestedModel = req.Model ?? "",
+                ApprovedModel = req.Model ?? "",
+                EstMicroUsd = 1_000,
+                ExpiresAt = "2026-12-30T13:00:00Z",
+            })),
+            OnSettle = (req, _) =>
+            {
+                settles.Add(req);
+                return Task.FromResult(TransportResult.Success(new SettlementReceipt
+                {
+                    ReservationId = req.ReservationId,
+                    TenantId = "t1",
+                    Period = "2026-12",
+                    RequestedModel = "claude-haiku-4-5",
+                    ApprovedModel = "claude-haiku-4-5",
+                    ActualMicroUsd = 100,
+                    SettledAt = "2026-12-30T12:01:00Z",
+                }));
+            },
+        };
+
+        // 1. Synchronous throw when starting GetStreamingResponseAsync cancels lease cleanly
+        var throwingInner = new FakeChatClient
+        {
+            OnGetStreamingResponse = (_, _, _) => throw new InvalidOperationException("sync stream start boom"),
+        };
+        using var mhClient = new MeterHoldClient(new MeterHoldClientOptions { Transport = transport });
+        using var throwChat = new MeterHoldChatClient(throwingInner, mhClient);
+        var opts = new ChatOptions { ModelId = "claude-haiku-4-5" }.WithMeterHold(new MeterHoldChatRequestMetadata { TenantId = "t1" });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in throwChat.GetStreamingResponseAsync(new[] { new ChatMessage(ChatRole.User, "hi") }, opts))
+            {
+            }
+        });
+        Assert.Single(settles);
+        Assert.Equal(SettlementOutcome.Cancelled, settles[0].Outcome);
+
+        // 2. Multiple UsageContent items in one update + Anthropic-exclusive cache_read_input_tokens NOT subtracted from InputTokenCount
+        var multiUsageInner = new FakeChatClient
+        {
+            OnGetStreamingResponse = (_, _, ct) => MultiUsageStreamAsync(ct),
+        };
+        using var multiChat = new MeterHoldChatClient(multiUsageInner, mhClient);
+        await foreach (var _ in multiChat.GetStreamingResponseAsync(new[] { new ChatMessage(ChatRole.User, "hi") }, opts))
+        {
+        }
+
+        Assert.Equal(2, settles.Count);
+        Assert.Equal(500L, settles[1].InputTokens);
+        Assert.Equal(200L, settles[1].CacheReadTokens);
+        Assert.Equal(80L, settles[1].OutputTokens);
+    }
+
+    private static async IAsyncEnumerable<ChatResponseUpdate> MultiUsageStreamAsync(
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await Task.Yield();
+        yield return new ChatResponseUpdate
+        {
+            Contents = new List<AIContent>
+            {
+                new UsageContent(new UsageDetails
+                {
+                    InputTokenCount = 500,
+                    AdditionalCounts = new AdditionalPropertiesDictionary<long>
+                    {
+                        ["cache_read_input_tokens"] = 200,
+                    },
+                }),
+                new UsageContent(new UsageDetails
+                {
+                    OutputTokenCount = 80,
+                }),
+            },
+        };
     }
 
     private sealed class CapturingLogger<T> : Microsoft.Extensions.Logging.ILogger<T>

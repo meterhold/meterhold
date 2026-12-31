@@ -72,6 +72,12 @@ public sealed class TelemetryAndContextTests
         Assert.Equal(400, ex.StatusCode);
         Assert.Equal("VALIDATION_ERROR", ex.Code);
 
+        // Duplicate conflicting meterhold-tenant smuggling throws 400 VALIDATION_ERROR
+        var smuggleEx = Assert.Throws<MeterHoldDeniedException>(() =>
+            MeterHoldContextResolver.FromInboundRequest("tenant-1", "meterhold-tenant=evil-tenant, meterhold-tenant=tenant-1"));
+        Assert.Equal(400, smuggleEx.StatusCode);
+        Assert.Equal("VALIDATION_ERROR", smuggleEx.Code);
+
         // Explicit tenant mismatch with active context also throws 400 VALIDATION_ERROR
         var active = new MeterHoldContext { TenantId = "tenant-1" };
         var conflict = Assert.Throws<MeterHoldDeniedException>(() =>

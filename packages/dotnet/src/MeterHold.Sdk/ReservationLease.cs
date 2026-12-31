@@ -86,6 +86,9 @@ public sealed class ReservationLease : IAsyncDisposable
         Usage? usage = null,
         CancellationToken cancellationToken = default)
     {
+        TaskCompletionSource<SettlementReceipt>? createdTcs = null;
+        SettleRequest? request = null;
+
         lock (_sync)
         {
             if (_inflight is not null)
@@ -93,7 +96,7 @@ public sealed class ReservationLease : IAsyncDisposable
                 return _inflight;
             }
 
-            var request = new SettleRequest
+            request = new SettleRequest
             {
                 ReservationId = ReservationId,
                 Outcome = outcome,
@@ -109,9 +112,34 @@ public sealed class ReservationLease : IAsyncDisposable
                 PreSalvageStepEstMicroUsd = _extras?.PreSalvageStepEstMicroUsd,
             };
 
-            _inflight = _settleFunc(request, cancellationToken);
-            return _inflight;
+            createdTcs = new TaskCompletionSource<SettlementReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _inflight = createdTcs.Task;
         }
+
+        _ = ExecuteSettleAsync(request!, createdTcs!, cancellationToken);
+        return createdTcs!.Task;
+    }
+
+    private async Task ExecuteSettleAsync(
+        SettleRequest request,
+        TaskCompletionSource<SettlementReceipt> tcs,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var receipt = await _settleFunc(request, cancellationToken).ConfigureAwait(false);
+            tcs.TrySetResult(receipt);
+        }
+        catch (OperationCanceledException ex)
+        {
+            tcs.TrySetCanceled(ex.CancellationToken.CanBeCanceled ? ex.CancellationToken : cancellationToken);
+        }
+#pragma warning disable CA1031 // Propagate settlement failure to all callers awaiting _inflight
+        catch (Exception ex)
+        {
+            tcs.TrySetException(ex);
+        }
+#pragma warning restore CA1031
     }
 
     /// <summary>

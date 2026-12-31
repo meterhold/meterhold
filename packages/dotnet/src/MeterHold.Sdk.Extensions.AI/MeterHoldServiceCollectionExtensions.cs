@@ -33,6 +33,17 @@ public sealed class MeterHoldClientOptionsValidator : IValidateOptions<MeterHold
             {
                 errors.Add($"MeterHoldClientOptions.Endpoint '{options.Endpoint}' must be an absolute http/https URI.");
             }
+            else if (options.EnableAwsSigV4 || options.AwsCredentialsProvider is not null)
+            {
+                var (_, inferredRegion) = AwsSigV4Signer.InferEndpointTarget(uri);
+                var resolvedRegion = !string.IsNullOrWhiteSpace(options.AwsRegion)
+                    ? options.AwsRegion
+                    : inferredRegion ?? Environment.GetEnvironmentVariable("AWS_REGION") ?? Environment.GetEnvironmentVariable("AWS_DEFAULT_REGION");
+                if (string.IsNullOrWhiteSpace(resolvedRegion))
+                {
+                    errors.Add("MeterHoldClientOptions.AwsRegion (or AWS_REGION) is required for SigV4 when Endpoint is not an AWS API Gateway or Lambda Function URL.");
+                }
+            }
         }
 
         if (options.Timeout <= TimeSpan.Zero)
@@ -76,6 +87,10 @@ public static class MeterHoldServiceCollectionExtensions
         services.AddHttpClient(DefaultHttpClientName, client =>
         {
             client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+        }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            AllowAutoRedirect = false,
         });
 
         services.TryAddSingleton<IMeterHoldClient>(sp =>
@@ -109,6 +124,10 @@ public static class MeterHoldServiceCollectionExtensions
         services.AddHttpClient(optionsName, client =>
         {
             client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+        }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            AllowAutoRedirect = false,
         });
 
         services.AddKeyedSingleton<IMeterHoldClient>(serviceKey, (sp, _) =>

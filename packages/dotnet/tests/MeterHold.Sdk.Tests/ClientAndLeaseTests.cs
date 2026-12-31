@@ -345,6 +345,11 @@ public sealed class ClientAndLeaseTests
         var timeoutEx = await Assert.ThrowsAsync<MeterHoldUnavailableException>(() =>
             slowClient.ReserveAsync(new ReserveRequest { TenantId = "t1", Model = "gpt-5.2", MaxOutputTokens = 64 }));
         Assert.Equal("TIMEOUT", timeoutEx.Code);
+
+        // Path traversal in GetStatusAsync is rejected with 400 VALIDATION_ERROR
+        var traversalEx = await Assert.ThrowsAsync<MeterHoldDeniedException>(() => slowClient.GetStatusAsync(".."));
+        Assert.Equal("VALIDATION_ERROR", traversalEx.Code);
+        Assert.Equal(400, traversalEx.StatusCode);
     }
 
     internal static HttpResponseMessage JsonResponse(HttpStatusCode status, string json) =>
