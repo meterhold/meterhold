@@ -145,6 +145,46 @@ public sealed class AwsSigV4VectorsTests
         Assert.Equal("AKIA123", creds.AccessKeyId);
         Assert.Equal("SECRET456", creds.SecretAccessKey);
         Assert.Equal("TOK789", creds.SessionToken);
+
+        // Missing credentials -> MeterHoldConfigException
+        Assert.Throws<MeterHoldConfigException>(() => AwsCredentialsChain.Resolve(explicitProvider: null, getEnv: _ => null));
+
+        // Container env resolution succeeds and returns disposable ContainerAwsCredentialsProvider
+        var containerEnv = new Dictionary<string, string?>
+        {
+            ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = "/v2/creds/123",
+            ["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = "tok-abc",
+        };
+        var containerProv = Assert.IsType<ContainerAwsCredentialsProvider>(
+            AwsCredentialsChain.Resolve(explicitProvider: null, getEnv: k => containerEnv.GetValueOrDefault(k)));
+        containerProv.Dispose();
+
+        // Non-default port & query blank/plus encoding in SignRequest
+        var customSigned = AwsSigV4Signer.SignRequest(
+            HttpMethod.Get,
+            new Uri("http://localhost:8443/v1/tenants/t1/status?empty&space=a+b&z=1"),
+            new Dictionary<string, string> { ["X-Test"] = "  a   b  " },
+            ReadOnlySpan<byte>.Empty,
+            "us-east-1",
+            "execute-api",
+            creds,
+            DateTimeOffset.Parse("2026-12-30T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("localhost:8443", customSigned["host"]);
+        Assert.Equal("a b", customSigned["x-test"]);
+
+        // Container credentials HTTP error, bad JSON, missing fields, and CR/LF token guard
+        using var errHandler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        using var errHttp = new HttpClient(errHandler);
+        using var errProv = new ContainerAwsCredentialsProvider(new Uri("http://127.0.0.1/c"), null, errHttp, ownsHttpClient: false);
+        await Assert.ThrowsAsync<MeterHoldUnavailableException>(() => errProv.GetCredentialsAsync().AsTask());
+
+        using var badJsonHandler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bad") });
+        using var badJsonHttp = new HttpClient(badJsonHandler);
+        using var badJsonProv = new ContainerAwsCredentialsProvider(new Uri("http://127.0.0.1/c"), null, badJsonHttp, ownsHttpClient: false);
+        await Assert.ThrowsAsync<MeterHoldUnavailableException>(() => badJsonProv.GetCredentialsAsync().AsTask());
+
+        using var crlfProv = new ContainerAwsCredentialsProvider(new Uri("http://127.0.0.1/c"), () => "bad\r\ntoken", errHttp, ownsHttpClient: false);
+        await Assert.ThrowsAsync<MeterHoldConfigException>(() => crlfProv.GetCredentialsAsync().AsTask());
     }
 
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider

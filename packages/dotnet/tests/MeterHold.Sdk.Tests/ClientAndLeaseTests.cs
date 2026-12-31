@@ -278,6 +278,75 @@ public sealed class ClientAndLeaseTests
         Assert.Equal("trace-id=abc,meterhold-tenant=tenant-x,meterhold-root-run=wf-77,meterhold-root-cap=150000", capturedBaggage);
     }
 
+    [Fact]
+    public async Task HttpTransport_Maps4xxDenied_5xxInvalidJson_Timeout_NetworkError_AndConfigErrors()
+    {
+        Assert.Throws<MeterHoldConfigException>(() => new HttpMeterHoldTransport(new MeterHoldClientOptions { Endpoint = "" }));
+        Assert.Throws<MeterHoldConfigException>(() => new HttpMeterHoldTransport(new MeterHoldClientOptions { Endpoint = "ftp://bad" }));
+        Assert.Throws<MeterHoldConfigException>(() => new HttpMeterHoldTransport(new MeterHoldClientOptions { Endpoint = "https://ok.local", Timeout = TimeSpan.Zero }));
+        Assert.Throws<MeterHoldConfigException>(() => new HttpMeterHoldTransport(new MeterHoldClientOptions { Endpoint = "https://ok.local", MaxRetryDelay = TimeSpan.FromMilliseconds(-1) }));
+        Assert.Throws<MeterHoldConfigException>(() => new MeterHoldClient(new MeterHoldClientOptions()));
+
+        // Self-owned HttpClient lifecycle (construct + dispose cleanly)
+        using (var owned = new HttpMeterHoldTransport(new MeterHoldClientOptions
+        {
+            Endpoint = "https://meterhold.example.com",
+            Headers = new Dictionary<string, string> { ["X-Custom"] = "1" },
+        }))
+        {
+            Assert.NotNull(owned);
+        }
+
+        // 429 JSON error -> MeterHoldDeniedException
+        using var deniedHandler = new DelegateHttpHandler((_, _) =>
+            Task.FromResult(JsonResponse((HttpStatusCode)429, """{"error":"BUDGET_EXCEEDED","remainingMicroUsd":100}""")));
+        using var deniedHttp = new HttpClient(deniedHandler);
+        using var deniedClient = new MeterHoldClient(new MeterHoldClientOptions { Endpoint = "http://127.0.0.1:9999", HttpClient = deniedHttp });
+        var denied = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            deniedClient.ReserveAsync(new ReserveRequest { TenantId = "t1", Model = "gpt-5.2", MaxOutputTokens = 64 }));
+        Assert.Equal("BUDGET_EXCEEDED", denied.Code);
+        Assert.Equal(429, denied.StatusCode);
+
+        // 200 invalid JSON -> UNAVAILABLE
+        using var badJsonHandler = new DelegateHttpHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("not-json", Encoding.UTF8, "application/json") }));
+        using var badJsonHttp = new HttpClient(badJsonHandler);
+        using var badJsonClient = new MeterHoldClient(new MeterHoldClientOptions { Endpoint = "http://127.0.0.1:9999", HttpClient = badJsonHttp });
+        await Assert.ThrowsAsync<MeterHoldUnavailableException>(() =>
+            badJsonClient.ReserveAsync(new ReserveRequest { TenantId = "t1", Model = "gpt-5.2", MaxOutputTokens = 64 }));
+
+        // Network failure -> UNAVAILABLE
+        using var netFailHandler = new DelegateHttpHandler((_, _) => throw new HttpRequestException("connection refused"));
+        using var netFailHttp = new HttpClient(netFailHandler);
+        using var netFailClient = new MeterHoldClient(new MeterHoldClientOptions
+        {
+            Endpoint = "http://127.0.0.1:9999",
+            HttpClient = netFailHttp,
+            MaxRetryDelay = TimeSpan.Zero,
+        });
+        var netEx = await Assert.ThrowsAsync<MeterHoldUnavailableException>(() =>
+            netFailClient.GetStatusAsync("t1"));
+        Assert.Equal("UNAVAILABLE", netEx.Code);
+
+        // Timeout -> TIMEOUT
+        using var slowHandler = new DelegateHttpHandler(async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        using var slowHttp = new HttpClient(slowHandler);
+        using var slowClient = new MeterHoldClient(new MeterHoldClientOptions
+        {
+            Endpoint = "http://127.0.0.1:9999",
+            HttpClient = slowHttp,
+            Timeout = TimeSpan.FromMilliseconds(30),
+            MaxRetryDelay = TimeSpan.Zero,
+        });
+        var timeoutEx = await Assert.ThrowsAsync<MeterHoldUnavailableException>(() =>
+            slowClient.ReserveAsync(new ReserveRequest { TenantId = "t1", Model = "gpt-5.2", MaxOutputTokens = 64 }));
+        Assert.Equal("TIMEOUT", timeoutEx.Code);
+    }
+
     internal static HttpResponseMessage JsonResponse(HttpStatusCode status, string json) =>
         new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
 

@@ -381,9 +381,10 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         if (!result.Ok || result.Value is null)
         {
             var code = result.ErrorCode ?? "UNAVAILABLE";
-            MeterHoldTelemetry.RecordReserveMetrics(response: null, elapsedMs, result.StatusCode >= 500 || result.StatusCode == 0 ? "unavailable" : "denied");
+            var isUnavailable = IsUnavailableFailure(result.StatusCode, code);
+            MeterHoldTelemetry.RecordReserveMetrics(response: null, elapsedMs, isUnavailable ? "unavailable" : "denied");
             activity?.SetStatus(ActivityStatusCode.Error, code);
-            if (result.StatusCode >= 500 || result.StatusCode == 0)
+            if (isUnavailable)
             {
                 throw new MeterHoldUnavailableException(code, result.StatusCode, result.ErrorBody);
             }
@@ -412,7 +413,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         {
             var code = result.ErrorCode ?? "UNAVAILABLE";
             activity?.SetStatus(ActivityStatusCode.Error, code);
-            if (result.StatusCode >= 500 || result.StatusCode == 0)
+            if (IsUnavailableFailure(result.StatusCode, code))
             {
                 throw new MeterHoldUnavailableException(code, result.StatusCode, result.ErrorBody);
             }
@@ -438,7 +439,7 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
         if (!result.Ok || result.Value is null)
         {
             var code = result.ErrorCode ?? "UNAVAILABLE";
-            if (result.StatusCode >= 500 || result.StatusCode == 0)
+            if (IsUnavailableFailure(result.StatusCode, code))
             {
                 throw new MeterHoldUnavailableException(code, result.StatusCode, result.ErrorBody);
             }
@@ -789,6 +790,12 @@ public sealed class MeterHoldClient : IMeterHoldClient, IDisposable
             Lease = lease,
         };
     }
+
+    private static bool IsUnavailableFailure(int statusCode, string code) =>
+        statusCode < 400 ||
+        statusCode >= 500 ||
+        string.Equals(code, "UNAVAILABLE", StringComparison.Ordinal) ||
+        string.Equals(code, "TIMEOUT", StringComparison.Ordinal);
 
     private static long ResolveActionEstimate(HoldActionRequest request)
     {

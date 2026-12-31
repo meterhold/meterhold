@@ -434,6 +434,292 @@ public sealed class RunTrancheTests
         Assert.Equal("TRANCHE_CLOSED", closedEx.Code);
     }
 
+    [Fact]
+    public async Task RunTranche_SupportsUnscopedSalvageOnRunCap_TransportSalvage_Checkpoint_AndBusyGuard()
+    {
+        var reserveRequests = new List<ReserveRequest>();
+        var transport = new ClientAndLeaseTests.FakeTransport
+        {
+            OnReserve = (req, _) =>
+            {
+                reserveRequests.Add(req);
+                return Task.FromResult(TransportResult.Success(new ReserveResponse
+                {
+                    ReservationId = $"blk_{reserveRequests.Count}",
+                    TenantId = req.TenantId ?? "t1",
+                    Period = "2026-12",
+                    RequestedModel = "action:meterhold.tranche",
+                    ApprovedModel = "action:meterhold.tranche",
+                    EstMicroUsd = req.EstMicroUsd ?? 0,
+                    TenantStatus = TenantBudgetStatus.Active,
+                    ExpiresAt = "2026-12-30T13:00:00Z",
+                }));
+            },
+            OnSettle = (req, _) => Task.FromResult(TransportResult.Success(new SettlementReceipt
+            {
+                ReservationId = req.ReservationId,
+                TenantId = "t1",
+                Period = "2026-12",
+                RequestedModel = "action:meterhold.tranche",
+                ApprovedModel = "action:meterhold.tranche",
+                ActualMicroUsd = req.ActualMicroUsd ?? 0,
+                SettledAt = "2026-12-30T12:05:00Z",
+            })),
+            OnGetStatus = (tenantId, _) => Task.FromResult(TransportResult.Success(new TenantStatus
+            {
+                TenantId = tenantId,
+                Period = "2026-12",
+                HardCapMicroUsd = 1_000_000,
+                SpentMicroUsd = 10_000,
+                ReservedMicroUsd = 0,
+                RemainingMicroUsd = 990_000,
+                Status = TenantBudgetStatus.Active,
+            })),
+        };
+
+        using var client = new MeterHoldClient(new MeterHoldClientOptions { Transport = transport });
+
+        // Config validation errors
+        Assert.Throws<MeterHoldDeniedException>(() => client.OpenTranche(new TrancheOptions { TenantId = "", RunId = "r", RunHardCapMicroUsd = 100 }));
+        Assert.Throws<MeterHoldDeniedException>(() => client.OpenTranche(new TrancheOptions { TenantId = "t", RunId = "r", RunHardCapMicroUsd = 0 }));
+        Assert.Throws<MeterHoldDeniedException>(() => client.OpenTranche(new TrancheOptions { TenantId = "t", RunId = "r", RunHardCapMicroUsd = 100, LeaseTtlSeconds = 10 }));
+        Assert.Throws<MeterHoldDeniedException>(() => client.OpenTranche(new TrancheOptions { TenantId = "t", RunId = "r", RunHardCapMicroUsd = 100, RootRunId = "root-only" }));
+
+        await using var tranche = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-salvage-cap",
+            RunHardCapMicroUsd = 5_000,
+            TrancheMicroUsd = 5_000,
+            FallbackModel = "gpt-5.2-mini",
+        });
+
+        // Exhaust almost entire 5_000 cap, verify TRANCHE_BUSY while step is in flight
+        await tranche.WithStepAsync(
+            new TrancheStepRequest { Model = "gpt-5.2-mini", EstimatedInputTokens = 1_000, MaxOutputTokens = 1_000 },
+            async (_, _) =>
+            {
+                var busy = await Assert.ThrowsAsync<MeterHoldDeniedException>(() => tranche.CloseAsync());
+                Assert.Equal("TRANCHE_BUSY", busy.Code);
+                return new CapResult<string>("step-1", new Usage { ActualMicroUsd = 4_900 });
+            });
+
+        // Next expensive step exceeds remaining 100 micro-USD run cap -> triggers unscoped salvage block!
+        var rescued = await tranche.WithStepAsync(
+            new TrancheStepRequest
+            {
+                Model = "gpt-5.2",
+                EstimatedInputTokens = 2_000,
+                MaxOutputTokens = 1_000,
+                OnLoopOrRunCap = LoopPolicy.SalvageFinalAnswer,
+            },
+            (view, _) =>
+            {
+                Assert.True(view.IsSalvageTurn);
+                Assert.Equal("gpt-5.2-mini", view.ApprovedModel);
+                return Task.FromResult(new CapResult<string>("unscoped-salvage", new Usage { InputTokens = 500, OutputTokens = 100 }));
+            });
+        Assert.Equal("unscoped-salvage", rescued.Output);
+        // Verify second server block omitted runId (unscoped salvage capacity)
+        Assert.True(reserveRequests.Count >= 2);
+        Assert.Null(reserveRequests[^1].RunId);
+
+        // Verify AsTransport forwards GetStatusAsync cleanly
+        using var adaptedClient = new MeterHoldClient(new MeterHoldClientOptions { Transport = tranche.AsTransport() });
+        var st = await adaptedClient.GetStatusAsync("t1");
+        Assert.Equal("t1", st.TenantId);
+
+        await tranche.CheckpointAsync();
+        await tranche.CloseAsync();
+    }
+
+    [Fact]
+    public async Task RunTranche_EnforcesMaxRefills_RootRunCap_ActionLoops_AndAsTransportSalvage()
+    {
+        var transport = CreateSimpleTrancheTransport(TenantBudgetStatus.Active);
+        using var client = new MeterHoldClient(new MeterHoldClientOptions { Transport = transport });
+
+        // 1. MaxRefills = 0 denies refill beyond initial block
+        await using (var noRefill = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-no-refill",
+            RunHardCapMicroUsd = 100_000,
+            TrancheMicroUsd = 10_000,
+            MaxRefills = 0,
+        }))
+        {
+            await noRefill.HoldActionAsync(
+                new TrancheHoldActionRequest { Action = "a.1", EstMicroUsd = 9_000, ActualMicroUsd = 9_000 },
+                _ => Task.FromResult(1));
+
+            var refillErr = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+                noRefill.HoldActionAsync(
+                    new TrancheHoldActionRequest { Action = "a.2", EstMicroUsd = 5_000 },
+                    _ => Task.FromResult(2)));
+            Assert.Equal("RUN_BUDGET_EXCEEDED", refillErr.Code);
+            Assert.Equal("MAX_REFILLS_EXCEEDED", refillErr.TryGetBodyString("reason"));
+        }
+
+        // 2. RootRun cap & Action loop detection & action retryable throw
+        await using (var rootTranche = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-root-child",
+            RunHardCapMicroUsd = 100_000,
+            RootRunId = "root-wf-1",
+            MaxRootRunMicroUsd = 20_000,
+            TrancheMicroUsd = 10_000,
+        }))
+        {
+            // Action throws with RetryableOnThrow -> releases hold cleanly
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                rootTranche.HoldActionAsync<int>(
+                    new TrancheHoldActionRequest { Action = "flaky.tool", EstMicroUsd = 5_000, RetryableOnThrow = true },
+                    _ => throw new InvalidOperationException("retryable")));
+
+            // Repeated action fingerprint triggers LOOP_DETECTED on 3rd turn
+            var actFp = StepHasher.HashStep("paid.search", """{"q":"same"}""");
+            await rootTranche.HoldActionAsync(
+                new TrancheHoldActionRequest { Action = "paid.search", EstMicroUsd = 4_000, ActualMicroUsd = 4_000, StepFingerprint = actFp },
+                _ => Task.FromResult(1));
+            await rootTranche.HoldActionAsync(
+                new TrancheHoldActionRequest { Action = "paid.search", EstMicroUsd = 4_000, ActualMicroUsd = 4_000, StepFingerprint = actFp },
+                _ => Task.FromResult(2));
+            var actLoop = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+                rootTranche.HoldActionAsync(
+                    new TrancheHoldActionRequest { Action = "paid.search", EstMicroUsd = 4_000, StepFingerprint = actFp },
+                    _ => Task.FromResult(3)));
+            Assert.Equal("LOOP_DETECTED", actLoop.Code);
+
+            // Exceeding root cap denies with RUN_BUDGET_EXCEEDED
+            var rootExceeded = await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+                rootTranche.HoldActionAsync(
+                    new TrancheHoldActionRequest { Action = "big.tool", EstMicroUsd = 15_000 },
+                    _ => Task.FromResult(4)));
+            Assert.Equal("RUN_BUDGET_EXCEEDED", rootExceeded.Code);
+        }
+
+        // 3. AsTransport() pending salvage ticket round-trip via MeterHoldClient.WithCapAsync
+        await using var salvageTranche = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-transport-salvage",
+            RunHardCapMicroUsd = 100_000,
+            TrancheMicroUsd = 50_000,
+        });
+        using var adaptedClient = new MeterHoldClient(new MeterHoldClientOptions { Transport = salvageTranche.AsTransport() });
+        var loopFp = StepHasher.HashStep("chat.loop");
+        for (var i = 0; i < 2; i++)
+        {
+            await adaptedClient.WithCapAsync(
+                new CapRequest { TenantId = "t1", Model = "gpt-5.2", EstimatedInputTokens = 200, MaxOutputTokens = 200, StepFingerprint = loopFp },
+                (_, _) => Task.FromResult(new CapResult<int>(i, new Usage { InputTokens = 100, OutputTokens = 50 })));
+        }
+
+        // 3rd call hits LOOP_DETECTED on AsTransport, which mints a salvageIdempotencyKey ticket consumed by WithCapAsync!
+        var transportSalvaged = await adaptedClient.WithCapAsync(
+            new CapRequest
+            {
+                TenantId = "t1",
+                Model = "gpt-5.2",
+                EstimatedInputTokens = 200,
+                MaxOutputTokens = 200,
+                StepFingerprint = loopFp,
+                OnLoopOrRunCap = LoopPolicy.SalvageFinalAnswer,
+            },
+            (view, _) =>
+            {
+                Assert.True(view.IsSalvageTurn);
+                Assert.Equal("gpt-5.2-mini", view.ApprovedModel);
+                return Task.FromResult(new CapResult<string>("transport-salvaged!", new Usage { InputTokens = 100, OutputTokens = 40 }));
+            });
+        Assert.Equal("transport-salvaged!", transportSalvaged.Output);
+
+        // 4. Headroom-overflow downgrade (primary gpt-5.2 exceeds remaining headroom, fallback gpt-5.2-mini fits!)
+        await using var headroomTranche = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-headroom-down",
+            RunHardCapMicroUsd = 4_000,
+            TrancheMicroUsd = 4_000,
+        });
+        var downgradedStep = await headroomTranche.WithStepAsync(
+            new TrancheStepRequest { Model = "gpt-5.2", EstimatedInputTokens = 1_000, MaxOutputTokens = 1_000 },
+            (view, _) =>
+            {
+                Assert.True(view.Downgraded);
+                Assert.Equal("gpt-5.2-mini", view.ApprovedModel);
+                return Task.FromResult(new CapResult<string>("downgraded-headroom", new Usage { InputTokens = 500, OutputTokens = 200 }));
+            });
+        Assert.Equal("downgraded-headroom", downgradedStep.Output);
+
+        // 5. Shadow-mode WOULD_DOWNGRADE counter when throttled or headroom tight
+        var throttledShadowTransport = CreateSimpleTrancheTransport(TenantBudgetStatus.Throttled, shadowMode: true);
+        using var throttledShadowClient = new MeterHoldClient(new MeterHoldClientOptions { Transport = throttledShadowTransport });
+        await using var shadowDownTranche = throttledShadowClient.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t-sh-down",
+            RunId = "run-sh-down",
+            RunHardCapMicroUsd = 50_000,
+            TrancheMicroUsd = 50_000,
+            ShadowMode = true,
+        });
+        await shadowDownTranche.WithStepAsync(
+            new TrancheStepRequest { Model = "gpt-5.2", EstimatedInputTokens = 1_000, MaxOutputTokens = 1_000 },
+            (view, _) =>
+            {
+                Assert.False(view.Downgraded);
+                Assert.Equal("gpt-5.2", view.ApprovedModel);
+                return Task.FromResult(new CapResult<string>("ok", new Usage { InputTokens = 100, OutputTokens = 50 }));
+            });
+
+        // 6. AsTransport action hold + missing reservationId error + unknown sub-reservation 404
+        var rawTransport = headroomTranche.AsTransport();
+        var missingId = await rawTransport.SettleAsync(new SettleRequest { ReservationId = "" });
+        Assert.False(missingId.Ok);
+        Assert.Equal(400, missingId.StatusCode);
+
+        var notFound = await rawTransport.SettleAsync(new SettleRequest { ReservationId = "tranche_sub_9999" });
+        Assert.False(notFound.Ok);
+        Assert.Equal(404, notFound.StatusCode);
+
+        // 7. Checkpoint while a step is in flight across 2 open blocks + step validation mismatches
+        await using var multiBlock = client.OpenTranche(new TrancheOptions
+        {
+            TenantId = "t1",
+            RunId = "run-multi-checkpoint",
+            RunHardCapMicroUsd = 100_000,
+            TrancheMicroUsd = 20_000,
+            MaxUnflushedMicroUsd = 100_000,
+        });
+        await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            multiBlock.WithStepAsync(
+                new TrancheStepRequest { TenantId = "wrong-tenant", Model = "gpt-5.2-mini" },
+                (_, _) => Task.FromResult(new CapResult<string>("x"))));
+        await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            multiBlock.WithStepAsync(
+                new TrancheStepRequest { RunId = "wrong-run", Model = "gpt-5.2-mini" },
+                (_, _) => Task.FromResult(new CapResult<string>("x"))));
+        await Assert.ThrowsAsync<MeterHoldDeniedException>(() =>
+            multiBlock.WithStepAsync(
+                new TrancheStepRequest { Model = "" },
+                (_, _) => Task.FromResult(new CapResult<string>("x"))));
+
+        // Step 1 allocates 18_000 out of block 1 (20_000)
+        await multiBlock.HoldActionAsync(
+            new TrancheHoldActionRequest { Action = "step.a", EstMicroUsd = 18_000, ActualMicroUsd = 18_000 },
+            _ => Task.FromResult(1));
+        // Step 2 needs 10_000 -> opens block 2 (20_000); call CheckpointAsync while step 2 is in flight -> flushes block 1!
+        await multiBlock.HoldActionAsync(
+            new TrancheHoldActionRequest { Action = "step.b", EstMicroUsd = 10_000, ActualMicroUsd = 10_000 },
+            async ct =>
+            {
+                await multiBlock.CheckpointAsync(ct);
+                return 2;
+            });
+    }
+
     private static ClientAndLeaseTests.FakeTransport CreateSimpleTrancheTransport(
         TenantBudgetStatus status,
         bool shadowMode = false,

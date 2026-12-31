@@ -65,6 +65,97 @@ public sealed class MicroUsdAndErrorsTests
         Assert.NotNull(roundTrip);
         Assert.Equal(CostCategory.RAndD, roundTrip!.CostCategory);
         Assert.Equal("t-1", roundTrip.TenantId);
+
+        // Exercise all wire enum converters round-trip + invalid JSON rejection
+        var shadowResp = new ReserveResponse
+        {
+            ReservationId = "r-shadow",
+            TenantId = "t-1",
+            Period = "2026-12",
+            RequestedModel = "gpt-5.2",
+            ApprovedModel = "gpt-5.2",
+            TenantStatus = TenantBudgetStatus.Shadow,
+            ShadowMode = true,
+            ShadowDecision = ShadowDecision.WouldDeny,
+            ShadowReason = ShadowReason.RunBudgetExceeded,
+            ExpiresAt = "2026-12-30T13:00:00Z",
+        };
+        var shadowJson = JsonSerializer.Serialize(shadowResp, MeterHoldJsonContext.Default.ReserveResponse);
+        Assert.Contains("\"tenantStatus\":\"SHADOW\"", shadowJson, StringComparison.Ordinal);
+        Assert.Contains("\"shadowDecision\":\"WOULD_DENY\"", shadowJson, StringComparison.Ordinal);
+        Assert.Contains("\"shadowReason\":\"RUN_BUDGET_EXCEEDED\"", shadowJson, StringComparison.Ordinal);
+        var shadowParsed = JsonSerializer.Deserialize(shadowJson, MeterHoldJsonContext.Default.ReserveResponse)!;
+        Assert.Equal(TenantBudgetStatus.Shadow, shadowParsed.TenantStatus);
+        Assert.Equal(ShadowDecision.WouldDeny, shadowParsed.ShadowDecision);
+        Assert.Equal(ShadowReason.RunBudgetExceeded, shadowParsed.ShadowReason);
+
+        var settleReq = new SettleRequest
+        {
+            ReservationId = "r-1",
+            Outcome = SettlementOutcome.FailedRetryable,
+        };
+        var settleJson = JsonSerializer.Serialize(settleReq, MeterHoldJsonContext.Default.SettleRequest);
+        Assert.Contains("\"outcome\":\"FAILED_RETRYABLE\"", settleJson, StringComparison.Ordinal);
+        Assert.Equal(
+            SettlementOutcome.FailedRetryable,
+            JsonSerializer.Deserialize(settleJson, MeterHoldJsonContext.Default.SettleRequest)!.Outcome);
+
+        // Invalid enum wire tokens fail cleanly with JsonException
+        Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize("""{"tenantId":"t","costCategory":"BOGUS"}""", MeterHoldJsonContext.Default.ReserveRequest));
+        Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize("""{"reservationId":"r","outcome":"BOGUS"}""", MeterHoldJsonContext.Default.SettleRequest));
+        Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize("""{"reservationId":"r","tenantStatus":"BOGUS"}""", MeterHoldJsonContext.Default.ReserveResponse));
+        Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize("""{"reservationId":"r","shadowDecision":"BOGUS"}""", MeterHoldJsonContext.Default.ReserveResponse));
+        Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize("""{"reservationId":"r","shadowReason":"BOGUS"}""", MeterHoldJsonContext.Default.ReserveResponse));
+
+        // Exception constructors & ToString coverage
+        Assert.Equal("INTERNAL", new MeterHoldException().Code);
+        Assert.Equal("msg", new MeterHoldException("msg").Message);
+        Assert.Equal("msg2", new MeterHoldException("msg2", new InvalidOperationException()).Message);
+        Assert.Equal("CONFIG_ERROR", new MeterHoldConfigException().Code);
+        Assert.Equal("cfg", new MeterHoldConfigException("cfg", new InvalidOperationException()).Message);
+        Assert.Equal("UNAVAILABLE", new MeterHoldUnavailableException().Code);
+        Assert.Equal("unavail", new MeterHoldUnavailableException("unavail").Message);
+        Assert.Equal("unavail2", new MeterHoldUnavailableException("unavail2", new InvalidOperationException()).Message);
+        Assert.Equal("DENIED", new MeterHoldDeniedException().Code);
+        Assert.Equal("den", new MeterHoldDeniedException("den").Message);
+        Assert.Equal("den2", new MeterHoldDeniedException("den2", new InvalidOperationException()).Message);
+        Assert.Contains("micro-USD", MicroUsd.FromMicroUsd(1_000).ToString(), StringComparison.Ordinal);
+
+        // Cover every enum wire mapping
+        foreach (var cat in Enum.GetValues<CostCategory>())
+        {
+            Assert.True(WireEnumMappings.TryParseCostCategory(cat.ToWire(), out var parsed));
+            Assert.Equal(cat, parsed);
+        }
+
+        foreach (var status in Enum.GetValues<TenantBudgetStatus>())
+        {
+            Assert.True(WireEnumMappings.TryParseTenantBudgetStatus(status.ToWire(), out var parsed));
+            Assert.Equal(status, parsed);
+        }
+
+        foreach (var dec in Enum.GetValues<ShadowDecision>())
+        {
+            Assert.True(WireEnumMappings.TryParseShadowDecision(dec.ToWire(), out var parsed));
+            Assert.Equal(dec, parsed);
+        }
+
+        foreach (var reason in Enum.GetValues<ShadowReason>())
+        {
+            Assert.True(WireEnumMappings.TryParseShadowReason(reason.ToWire(), out var parsed));
+            Assert.Equal(reason, parsed);
+        }
+
+        foreach (var outcome in Enum.GetValues<SettlementOutcome>())
+        {
+            Assert.True(WireEnumMappings.TryParseSettlementOutcome(outcome.ToWire(), out var parsed));
+            Assert.Equal(outcome, parsed);
+        }
     }
 
     [Fact]
